@@ -106,6 +106,9 @@
 # stopped first): see removal(), reported `removed`. `publish`, `unpublish` and `copy` (host failover
 # §5, on a host with SBX_SHARED, whose inventory then says `limits.shared`): see distribution(), in
 # --once runs only and outside this lock; the inventory's `copying` lists the copies in progress.
+# With SBX_SHARED the inventory also carries `fence` (host failover §6.4): the terms a takeover of
+# this host's workspaces is bounded by, the Ceph session settings (SBX_CEPH_*) and the worker's own
+# (microvm-worker -fence-times); see fence_report().
 #
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
@@ -293,6 +296,14 @@
 #   SBX_AGENT_JOURNAL_TIMEOUT_S  1 to 3600, default 60 (empty is the default too): the bound on one
 #                            journal read of the egress step (its cursor check too); see the egress
 #                            step above
+#   SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S  optional, whole numbers of seconds, at
+#                            least 1: the CephFS MDS session_timeout and session_autoclose of the
+#                            file system SBX_SHARED is on, as the operator read them there
+#   SBX_CEPH_BLOCKLIST_ON_TIMEOUT  optional, 1 or 0: whether that cluster blocklists a client whose
+#                            session times out (mds_session_blocklist_on_timeout)
+#                            The three are reported, with SBX_SHARED, in the inventory's `fence`; an
+#                            unset one is left out of it, and a host that has not set all three gets
+#                            no failover (host failover §6.4)
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -519,6 +530,13 @@ check_settings() {
   : "${SBX_AGENT_JOURNAL_TIMEOUT_S:=60}"
   [[ "$SBX_AGENT_JOURNAL_TIMEOUT_S" =~ ^[1-9][0-9]{0,3}$ ]] && ((SBX_AGENT_JOURNAL_TIMEOUT_S <= 3600)) ||
     refuse 'SBX_AGENT_JOURNAL_TIMEOUT_S must be a whole number of seconds from 1 to 3600'
+  # The Ceph session settings the inventory's fence reports (fence_report); unset is left out.
+  for v in SBX_CEPH_SESSION_TIMEOUT_S SBX_CEPH_SESSION_AUTOCLOSE_S; do
+    [[ -z "${!v:-}" || "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] ||
+      refuse "$v must be a whole number of seconds, at least 1, without a leading zero (the CephFS MDS setting, as read on the cluster)"
+  done
+  [[ -z "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" || "$SBX_CEPH_BLOCKLIST_ON_TIMEOUT" == 0 || "$SBX_CEPH_BLOCKLIST_ON_TIMEOUT" == 1 ]] ||
+    refuse 'SBX_CEPH_BLOCKLIST_ON_TIMEOUT must be 1 (the cluster blocklists a client whose session times out) or 0 (it does not)'
 }
 
 # agent_guard RECORD: why this host's bounds (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS,
@@ -705,6 +723,38 @@ memory_report() {
         memfileMismatch: ($m | split("\n") | map(select(length > 0)) | unique)}' >"$WORK/memory.json"
 }
 
+# fence_report: the inventory's `fence` (host failover §6.4) into FENCE, as a JSON object: the terms
+# a takeover of this host's workspaces is bounded by. sessionTimeoutS, sessionAutocloseS and
+# blocklistOnTimeout are SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S and
+# SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset; selfFenceS, fsyncS,
+# detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them
+# with the worker defaults (probe_env), so they are what this host's workers run with. A worker that
+# cannot say (none, an older build without the flag, a setting it refuses, a line that is not the
+# four whole numbers) leaves its four out, with an error line.
+fence_report() {
+  local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' out rc=0
+  local -a PROBE_ENV
+  if [[ ! -x "$bin" ]]; then
+    error "fence terms: no worker binary at $bin (SBX_WORKER_BIN): the inventory's fence leaves the worker's out"
+  else
+    probe_env
+    out="$(env "${PROBE_ENV[@]}" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
+    if ((rc == 0)) && terms="$(jq -ce '{selfFenceS, fsyncS, detectS, flushS}
+        | select(all(.[]; type == "number" and . >= 1 and . == floor))' <<<"$out" 2>/dev/null)"; then
+      :
+    else
+      terms='{}'
+      error "fence terms: microvm-worker -fence-times exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
+    fi
+  fi
+  FENCE="$(jq -cn --arg t "${SBX_CEPH_SESSION_TIMEOUT_S:-}" --arg a "${SBX_CEPH_SESSION_AUTOCLOSE_S:-}" \
+    --arg b "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" --argjson w "$terms" '
+    (if $t == "" then {} else {sessionTimeoutS: ($t | tonumber)} end)
+    + (if $a == "" then {} else {sessionAutocloseS: ($a | tonumber)} end)
+    + (if $b == "" then {} else {blocklistOnTimeout: ($b == "1")} end)
+    + $w')"
+}
+
 # The snapshots this host holds, by manifest hash, as template-build.sh's records name them, each
 # with whether its worker's unit is running (the control plane counts running workers against
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
@@ -715,10 +765,12 @@ memory_report() {
 # make room; false (SBX_AGENT_PREEMPT=0, #1211) opts the host out, and it is never asked. copying
 # lists the builds this host is copying now (copy_builds: from before the copy starts until its record
 # is written or its failure reported), so the control plane never unpublishes a dist copy under a
-# running copy; sent by either unit's inventory, empty when none.
+# running copy; sent by either unit's inventory, empty when none. fence (fence_report) is sent only
+# with SBX_SHARED: a host without shared storage has no workspace another host could take over.
 inventory() {
-  local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver=''
+  local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver='' FENCE=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
+  [[ -z "${SBX_SHARED:-}" ]] || fence_report
   secs="$(start_seconds)"
   # The hash of this host's registry, not its name: enough for the control plane to recognise an
   # image written with it (#1141). It is a hash of the name, not the name -- the inventory
@@ -745,11 +797,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s}' \
+    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s%s}' \
       "$(copying_list)" "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
       "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
-      "${SBX_SHARED:+,\"shared\":true}" \
+      "${SBX_SHARED:+,\"shared\":true}" "${FENCE:+,\"fence\":$FENCE}" \
       "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null

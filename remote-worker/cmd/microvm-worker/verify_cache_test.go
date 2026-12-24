@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +84,7 @@ func TestVerifySnapshotSeedsTheCacheTheWorkerReads(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "state", "c.json")
 	get := envOf(map[string]string{"SH_VERIFY_CACHE_PATH": cache})
 	var out bytes.Buffer
-	if rc := runCLI([]string{"-verify-snapshot", img}, get, &out); rc != 0 {
+	if rc := runCLI([]string{"-verify-snapshot", img}, get, io.Discard, &out); rc != 0 {
 		t.Fatalf("rc = %d: %s", rc, out.String())
 	}
 	if !strings.Contains(out.String(), "verified (manifest sha256:") {
@@ -125,18 +126,18 @@ func TestVerifySnapshotFailsOnADriftedSnapshotAndUsage(t *testing.T) {
 	}
 	cache := filepath.Join(t.TempDir(), "c.json")
 	var out bytes.Buffer
-	if rc := runCLI([]string{"-verify-snapshot", img}, envOf(map[string]string{"SH_VERIFY_CACHE_PATH": cache}), &out); rc != 1 {
+	if rc := runCLI([]string{"-verify-snapshot", img}, envOf(map[string]string{"SH_VERIFY_CACHE_PATH": cache}), io.Discard, &out); rc != 1 {
 		t.Errorf("drifted: rc = %d, want 1: %s", rc, out.String())
 	}
 	if !strings.Contains(out.String(), "rootfs drifted") {
 		t.Errorf("output: %s", out.String())
 	}
 	for _, args := range [][]string{{"-verify-snapshot"}, {"-nope"}, {"-verify-snapshot", img, "extra"}, {"positional"}} {
-		if rc := runCLI(args, envOf(nil), &bytes.Buffer{}); rc != 2 {
+		if rc := runCLI(args, envOf(nil), io.Discard, &bytes.Buffer{}); rc != 2 {
 			t.Errorf("%q: rc = %d, want 2", args, rc)
 		}
 	}
-	if rc := runCLI([]string{"-verify-snapshot", img}, envOf(map[string]string{"SH_VERIFY_CACHE": "maybe"}), &bytes.Buffer{}); rc != 2 {
+	if rc := runCLI([]string{"-verify-snapshot", img}, envOf(map[string]string{"SH_VERIFY_CACHE": "maybe"}), io.Discard, &bytes.Buffer{}); rc != 2 {
 		t.Errorf("a bad SH_VERIFY_CACHE: rc = %d, want 2", rc)
 	}
 }

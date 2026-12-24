@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -701,7 +702,7 @@ func TestRunCLIProbeRestoreUsage(t *testing.T) {
 		{"-probe-restore", "/a", "-verify-snapshot", "/b"},
 	} {
 		var stderr bytes.Buffer
-		if code := runCLI(args, envOf(nil), &stderr); code != 2 {
+		if code := runCLI(args, envOf(nil), io.Discard, &stderr); code != 2 {
 			t.Errorf("runCLI(%q) = %d, want 2", args, code)
 		}
 	}

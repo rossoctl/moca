@@ -1003,10 +1003,10 @@ func diagStatsMux(statsFn func() vmpool.Stats, sessionStatsFn func() session.Sta
 }
 
 func main() {
-	// Arguments select a one-shot mode (runCLI: -verify-snapshot DIR); the worker itself
+	// Arguments select a one-shot mode (runCLI: -verify-snapshot DIR, -probe-restore DIR, -fence-times); the worker itself
 	// takes none, it is configured by its environment.
 	if len(os.Args) > 1 {
-		os.Exit(runCLI(os.Args[1:], os.Getenv, os.Stderr))
+		os.Exit(runCLI(os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
 	}
 	// Opt-in profiling. OFF unless SH_DIAG_PPROF names a bind address, because pprof
 	// serves goroutine dumps, heap contents and command lines to anyone who can reach
