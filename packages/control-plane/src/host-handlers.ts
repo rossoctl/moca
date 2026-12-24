@@ -1551,11 +1551,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         if (!build || build.status !== 'queued') return doc; // another host took it
         got = true;
         // A rebuild claimed by a host that already holds the snapshot it rebuilds: the host will
-        // find it already built, so this is no rebuild, and its report supersedes nothing.
+        // find it already built, so this is no rebuild, and its report supersedes nothing. Held as
+        // placement judges it (heldBy): by the old build's pin when it has one, so a host holding
+        // only a copy of a build pinned elsewhere is no holder, and its report supersedes the
+        // build and moves the pin to it, the host with the bytes.
         const of = build.rebuildOf
           ? doc.builds.find((z) => (z.handle ?? z.buildId) === build.rebuildOf)
           : undefined;
-        const held = of !== undefined && deps.hosts?.get(host)?.holds[of.buildId] !== undefined;
+        const holds = deps.hosts?.get(host)?.holds ?? {};
+        const held =
+          of !== undefined &&
+          heldBy([{ id: host, holds }], of.buildId, (await pinsOf(deps, [doc])).get(of.buildId))
+            .length > 0;
         return {
           ...doc,
           builds: doc.builds.map((y) =>

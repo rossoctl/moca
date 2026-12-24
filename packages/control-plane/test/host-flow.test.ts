@@ -708,6 +708,55 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     expect(after.find((x) => x.handle === first)).toMatchObject({ status: 'retired' });
   });
 
+  it("a copy holder that claims the rebuild is not 'held' by the claim: its report supersedes, and the pin moves to it (host failover §6.2)", async () => {
+    const d = await setup();
+    const first = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build: first }, { event: 'built', ...records() }),
+      d,
+    );
+    // host-1, the pin, holds it no more; host-2 already holds a copy when it claims the rebuild.
+    await inventory(d, 'host-1', []);
+    await inventory(d, 'host-2', [HASH]);
+    expect((await createAgain(d)).status).toBe(202);
+    const second = (
+      (await HANDLERS.hostClaimBuilds!(asHost('host-2', {}, { max: 1 }), d)).body as Body
+    ).builds[0].build as string;
+    const claim = (await d.templates!.get(ID))!.builds.find((x) => x.handle === second)!.claim;
+    expect(claim).toEqual({ host: 'host-2', at: Math.floor(NOW_MS / 1000) });
+    // host-2 finds the snapshot already there and reports it: a rebuild, superseding the twin.
+    const r = (
+      await HANDLERS.hostBuildReport!(
+        asHost('host-2', { build: second }, { event: 'built', ...records() }),
+        d,
+      )
+    ).body as Body;
+    expect(r).toEqual({ status: 'registered', buildId: HASH });
+    const after = (await d.templates!.get(ID))!.builds;
+    expect(after.find((x) => x.handle === first)).toMatchObject({ status: 'retired' });
+    // Pinned to its new builder, host-2, which holds the bytes: placed there.
+    await HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+    const w = (await HANDLERS.hostWanted!(asHost('host-2'), d)).body as Body;
+    expect(w.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+  });
+
+  it("the claim is 'held' when the claiming host is the old build's pin, or the build is unpinned", async () => {
+    const d = await setup();
+    const first = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build: first }, { event: 'built', ...records() }),
+      d,
+    );
+    await inventory(d, 'host-1', []);
+    expect((await createAgain(d)).status).toBe(202);
+    // The pin (its builder) holds it again by the claim: the "already built" short cut.
+    await inventory(d, 'host-1', [HASH]);
+    const second = await claimAndBuild(d);
+    expect(
+      (await d.templates!.get(ID))!.builds.find((x) => x.handle === second)!.claim,
+    ).toMatchObject({ held: true });
+  });
+
   it('rejects a rebuild when the fresh host the build is pinned to holds the snapshot by its report', async () => {
     const d = await setup();
     const first = await claimAndBuild(d);
