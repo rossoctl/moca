@@ -710,9 +710,6 @@ describe('the host agent flow (§6.1, §8.2)', () => {
 
   it('rejects a rebuild when the fresh host the build is pinned to holds the snapshot by its report', async () => {
     const d = await setup();
-    const owners = new MemoryBuildOwners();
-    await owners.ensure(HASH, 'host-2');
-    d.buildOwners = owners;
     const first = await claimAndBuild(d);
     await HANDLERS.hostBuildReport!(
       asHost('host-1', { build: first }, { event: 'built', ...records() }),
@@ -720,22 +717,69 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     );
     await inventory(d, 'host-1', []);
     await createAgain(d);
-    const second = await claimAndBuild(d);
+    const second = (
+      (await HANDLERS.hostClaimBuilds!(asHost('host-2', {}, { max: 1 }), d)).body as Body
+    ).builds[0].build as string;
     expect((await d.templates!.get(ID))!.builds.find((x) => x.handle === second)).toMatchObject({
       rebuildOf: first,
     });
-    // Another host reports the snapshot before the rebuild's report: the first build is usable
-    // there, so T.unique, and nothing is superseded.
-    await inventory(d, 'host-2', [HASH]);
+    // The host the first build is pinned to (its builder) reports the snapshot again before the
+    // rebuild's report: the first build is usable there, so T.unique, and nothing is superseded.
+    await inventory(d, 'host-1', [HASH]);
     const r = (
       await HANDLERS.hostBuildReport!(
-        asHost('host-1', { build: second }, { event: 'built', ...records() }),
+        asHost('host-2', { build: second }, { event: 'built', ...records() }),
         d,
       )
     ).body as Body;
     expect(r).toEqual({ status: 'rejected', rule: 'T.unique' });
     const after = (await d.templates!.get(ID))!.builds;
     expect(after.find((x) => x.handle === first)).toMatchObject({ status: 'registered' });
+  });
+
+  it("with worker tokens off, a twin supersede on another host is placed there, whatever the heal's record names (host failover §6.2)", async () => {
+    const d = await setup();
+    const owners = new MemoryBuildOwners();
+    d.buildOwners = owners;
+    const first = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build: first }, { event: 'built', ...records() }),
+      d,
+    );
+    // Held and leased on host-1, whose poll heals the record: {host-1, 0}.
+    await inventory(d, 'host-1', [HASH]);
+    await HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id: ID }, body: {} }), d);
+    const w1 = (await HANDLERS.hostWanted!(asHost('host-1'), d)).body as Body;
+    expect(w1.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+    expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+    // host-1 goes away (silent past HOST_STALE_S): the same inputs are admitted as a rebuild, which
+    // host-2 claims, builds under the same manifest hash and registers, superseding the twin.
+    d.hosts!.get('host-1')!.at = NOW_MS / 1000 - 400;
+    await inventory(d, 'host-2', []);
+    expect((await createAgain(d)).status).toBe(202);
+    const second = (
+      (await HANDLERS.hostClaimBuilds!(asHost('host-2', {}, { max: 1 }), d)).body as Body
+    ).builds[0].build as string;
+    await inventory(d, 'host-2', [HASH]);
+    const r = (
+      await HANDLERS.hostBuildReport!(
+        asHost('host-2', { build: second }, { event: 'built', ...records() }),
+        d,
+      )
+    ).body as Body;
+    expect(r).toEqual({ status: 'registered', buildId: HASH });
+    const builds = (await d.templates!.get(ID))!.builds;
+    expect(builds.find((x) => x.handle === first)).toMatchObject({ status: 'retired' });
+    // The record still names host-1 (nothing moves it with tokens off), but the pin is the
+    // builder, host-2: the moved lease's worker is placed there, and a new lease is admitted.
+    expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+    const w2 = (await HANDLERS.hostWanted!(asHost('host-2'), d)).body as Body;
+    expect(w2.run.map((e: Body) => e.buildId)).toEqual([HASH]);
+    const lease = await HANDLERS.activateTemplate!(
+      ctx({ principal: bob, params: { id: ID }, body: {} }),
+      d,
+    );
+    expect(lease.status).toBe(200);
   });
 
   it("moves the superseded build's live leases to the rebuild, so its holder's worker keeps running", async () => {
@@ -781,12 +825,14 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     // Its builder (the pin) holds it no more; host-2's copy is never placed.
     await inventory(d, 'host-1', []);
     await inventory(d, 'host-2', [HASH]);
-    // Pinned to host-2 by an ownership record: held there, so reused.
+    // Pinned to host-2 by an ownership record, read with worker tokens on: held there, so reused.
     const owners = new MemoryBuildOwners();
     await owners.ensure(HASH, 'host-2');
     d.buildOwners = owners;
+    d.config.workerTokens = true;
     expect((await createAgain(d)).body).toMatchObject({ reused: true, buildId: HASH });
-    d.buildOwners = undefined;
+    // With tokens off the record is no pin: pinned to its builder, host-1, so not reused.
+    d.config.workerTokens = undefined;
     const again = await createAgain(d);
     expect(again.status).toBe(202);
     expect(again.body).not.toHaveProperty('reused');
@@ -1571,16 +1617,23 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
     expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 4 });
   });
 
-  it("reads the records once, for placement's pins, and ensures only the builds it heals", async () => {
-    const owners = new MemoryBuildOwners();
-    const d = await placed(owners);
-    const all = vi.spyOn(owners, 'all');
-    const ensure = vi.spyOn(owners, 'ensure');
-    await wanted(d, 'host-1');
-    expect(all).toHaveBeenCalledTimes(1);
-    expect(ensure).toHaveBeenCalledTimes(1);
-    expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
-  });
+  it.each([
+    [true, 1],
+    [undefined, 0],
+  ])(
+    "reads the records for placement's pins only with worker tokens on (%s: %i), and ensures only the builds it heals",
+    async (tokens, reads) => {
+      const owners = new MemoryBuildOwners();
+      const d = await placed(owners);
+      d.config.workerTokens = tokens;
+      const all = vi.spyOn(owners, 'all');
+      const ensure = vi.spyOn(owners, 'ensure');
+      await wanted(d, 'host-1');
+      expect(all).toHaveBeenCalledTimes(reads);
+      expect(ensure).toHaveBeenCalledTimes(1);
+      expect(ensure).toHaveBeenCalledWith(HASH, 'host-1');
+    },
+  );
 
   it('writes no record for a build another host built (pinned there, so not placed here), or that has no claim', async () => {
     for (const claim of [{ host: 'host-2', at: 0 }, undefined]) {

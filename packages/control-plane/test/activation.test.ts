@@ -4816,11 +4816,26 @@ describe("placement's owner pin (host failover §6.2)", () => {
       const owners = new MemoryBuildOwners();
       await owners.ensure(hash('a'), 'h1');
       expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
-      const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
+      const d = makeDeps({ buildOwners: owners });
+      d.config.workerTokens = true;
+      const pins = await pinsOf(d, catalog());
       expect([...pins].sort()).toEqual([
         [hash('a'), 'h2'],
         [hash('b'), 'h1'],
       ]);
+    });
+
+    it('with worker tokens off, pins every build to its builder: the records are not read', async () => {
+      const owners = new MemoryBuildOwners();
+      await owners.ensure(hash('a'), 'h1');
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      const all = vi.spyOn(owners, 'all');
+      const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
+      expect([...pins].sort()).toEqual([
+        [hash('a'), 'h1'],
+        [hash('b'), 'h1'],
+      ]);
+      expect(all).not.toHaveBeenCalled();
     });
 
     it('pins every build to its builder with no ownership store, reading nothing', async () => {
@@ -4837,8 +4852,10 @@ describe("placement's owner pin (host failover §6.2)", () => {
       expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
       vi.spyOn(owners, 'all').mockRejectedValue(new Error('redis down'));
       const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const d = makeDeps({ buildOwners: owners });
+      d.config.workerTokens = true;
       try {
-        const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
+        const pins = await pinsOf(d, catalog());
         expect([...pins].sort()).toEqual([
           [hash('a'), 'h1'],
           [hash('b'), 'h1'],

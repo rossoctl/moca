@@ -656,7 +656,8 @@ Probe exit 2 (unusable) is not always bad bytes: the reason, the probe's last li
   `SBX_WORKER_BIN`.
 
 A held copy is a standby. Placement keeps each build on its owner, the host its ownership record
-names, else the host that built it; a copy's host runs the build only once a move names it. Until
+names (read with `SH_WORKER_TOKENS=1` only), else the host that built it; a copy's host runs the
+build only once a move names it. Until
 then it gets no worker token for the build (`403 this host does not own this build`).
 
 **Unpublishing.** Once a build is retired and every host has removed its local copy

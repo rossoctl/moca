@@ -2011,17 +2011,20 @@ function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * Placement's pins (host failover §6.2): each registered, host-managed build to the one host
  * place() may put it on, the owner its record names, else its builder (claim.host); a build with
- * neither is unpinned (placed on any holder, as before). Without an ownership store, every build
- * is pinned to its builder. A failed read of the records pins every build to its builder, logged
- * once per call: placement stands, as on a deployment without the records, and the next pass reads
- * them again.
+ * neither is unpinned (placed on any holder, as before). The records are read only with worker
+ * tokens on: only a token carries the epoch that fences a move, so with tokens off nothing moves a
+ * record, and the heal's `{builder, 0}` (written with tokens on or off) is never moved either, not
+ * by a twin supersede that makes another host the builder of the same build id. So with tokens off,
+ * and without an ownership store, every build is pinned to its builder. A failed read of the
+ * records pins every build to its builder, logged once per call: placement stands, as on a
+ * deployment without the records, and the next pass reads them again.
  */
 export async function pinsOf(
   deps: CpDeps,
   docs: readonly TemplateDoc[],
 ): Promise<Map<string, string>> {
   let owners: Map<string, { host: string }> | undefined;
-  if (deps.buildOwners) {
+  if (deps.buildOwners && deps.config.workerTokens === true) {
     try {
       owners = await deps.buildOwners.all();
     } catch (e) {

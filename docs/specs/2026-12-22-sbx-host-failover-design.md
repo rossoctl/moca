@@ -47,8 +47,8 @@ wanted answer's `publish`, `copy` and `unpublish`; `microvm-worker -probe-restor
 codes, a second probe failure in a row making a host `incompatible`; `COPY_RETRY_S`; the disk rule
 counts the copies pending on the host; `unpublish` waits for the inventories' `copying`; a token for
 the builder or an assigned host holding the build, never after `incompatible`, and the assignee
-never writes the ownership record. §6.2: placement pins a build to its owner, else its builder, and
-preemption follows the pin. §10 item 3 built.
+never writes the ownership record. §6.2: placement pins a build to its owner (with worker tokens
+on), else its builder, and preemption follows the pin. §10 item 3 built.
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -325,7 +325,11 @@ agent; they release or keep ownership as placement decides, and none of them is 
 **Placement's pin, as built (plan 3).** Every placement (the wanted pass, readiness and a lease's
 admission; `pinsOf` in `host-handlers.ts`) reads the records and pins each registered, host-managed
 build to one host: the owner its record names, else its builder (`claim.host`); a build with
-neither is unpinned and placed on any holder, as before. A pinned build's only candidate is its pin,
+neither is unpinned and placed on any holder, as before. The records are read only with worker
+tokens on (`SH_WORKER_TOKENS`): only a token carries the epoch that fences a move, so with tokens off
+nothing moves a record, and the heal's `{builder, 0}` would go stale when a rebuild of the same
+inputs on another host supersedes its twin under the same build id. With tokens off every build is
+pinned to its builder. A pinned build's only candidate is its pin,
 when that host holds it, even if another holder runs it: a build whose pin does not hold it (or is
 not fresh) is `not_held`. Preemption follows the pin, so room is made only on the pinned host
 (`planPreemption`). A failed read of the records pins every build to its builder, logged, and the
