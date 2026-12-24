@@ -2323,7 +2323,9 @@ async function distributionOf(
             };
             const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
             if (a) {
-              if (copyRelisted(a, t)) got.push(entry);
+              // Found here, written by another pass: listed as copiesFor lists one, but a `disk`
+              // failure, whose relisting needs the room copiesFor judges, waits for the next pass.
+              if (copyRelisted(a, t) && a.failed?.code !== 'disk') got.push(entry);
               return b;
             }
             got.push(entry);

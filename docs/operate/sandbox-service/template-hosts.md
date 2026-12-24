@@ -581,9 +581,11 @@ host's own leftover temp copies first, never another host's.
 room: its `diskFreeGb`, less its pending copies, less the
 build's size in GiB (rounded up), less `SH_COPY_DISK_MARGIN_GB` (default 10), must be at least its
 `diskFloorGb` (`SBX_DISK_FLOOR_GB`). Its pending copies are, in GiB, the registered builds
-assigned to it that it does not hold yet and whose assignment records no failure (a failed one is
-not counted, even while it is listed again for a retry), plus those assigned to it earlier in the
-same pass. A copy never evicts anything. A host that does not fit gets
+assigned to it that it does not hold yet and that are listed now or will be once their retry wait
+is over: no failure recorded, or one other than `incompatible` (never listed again) and `disk`;
+plus a `disk` failure once it is listed again, and those assigned to it earlier in the same pass.
+A `disk` failure is listed again only once its retry wait is over and the host has room for it by
+the same rule. A copy never evicts anything. A host that does not fit gets
 no copy, the control plane logs `copy not assigned: build <id> to host <host>: ...` with the
 figures (the same line at most hourly), and the next wanted-state pass tries again, so a host that
 frees space picks the copy up. Each host needs room for a local copy of every build it holds; the

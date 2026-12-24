@@ -5518,9 +5518,10 @@ paths:
                       not hold them, and whose inventory is fresh. A build with no assignment for
                       the host is assigned (the control plane's own record, written before it is
                       listed) only when the copy fits: `diskFreeGb` less its pending copies (the
-                      registered builds assigned to it that it does not hold yet and whose
-                      assignment records no failure, a failed one not counted even while listed
-                      again for a retry, plus those assigned to it earlier in the same answer),
+                      registered builds assigned to it that it does not hold yet and that are
+                      listed now or will be once their retry wait is over: no failure recorded, or
+                      one other than `incompatible` and `disk`; a `disk` failure once it is listed
+                      again; plus those assigned to it earlier in the same answer),
                       less the build's size in GiB (rounded up), less
                       SH_COPY_DISK_MARGIN_GB (default 10), is at least its `diskFloorGb`, both from
                       its last inventory. A copy never evicts anything: one that does not fit is not

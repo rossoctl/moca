@@ -191,15 +191,20 @@ export interface NotAssigned {
 /**
  * `copy`, for a shared host that is not the builder and does not hold the build, of each
  * registered, host-managed build with a dist copy:
- * - `listed`: the build has an assignment for this host that is listed again (copyRelisted);
+ * - `listed`: the build has an assignment for this host that is listed again (copyRelisted), and,
+ *   after a `disk` failure, only while the host is eligible again (copyEligible, the other pending
+ *   copies counted): the host had no room for it, and the backoff alone does not make room;
  * - `assign`: it has none and the host is eligible (copyEligible): the caller writes the
  *   assignment, then lists it;
  * - `notAssigned`: it has none and the host is not eligible: one log line each, retried next pass.
- * Eligibility counts the copies pending on the host (assigned, not failed, not held yet) and those
- * assigned earlier in this pass, so several copies judged against one reported free figure never
- * overcommit the disk together.
- * A retired build gets nothing (an assignment made before it retired is not copied), and a host
- * that is not `shared` gets nothing, though its assignments are kept.
+ * Eligibility counts the copies pending on the host, which the reported free disk does not count
+ * yet: every assignment of a build it does not hold that is listed now or will be once its backoff
+ * passes (no failure, or one other than `incompatible` and `disk`), a `disk` failure once it is
+ * listed again, and those assigned earlier in this pass. So several copies judged against one
+ * reported free figure never overcommit the disk together, a failed copy's retry included.
+ * Existing assignments are judged before new ones. A retired build gets nothing (an assignment
+ * made before it retired is not copied), and a host that is not `shared` gets nothing, though its
+ * assignments are kept.
  */
 export function copiesFor(
   docs: readonly TemplateDoc[],
@@ -234,12 +239,24 @@ export function copiesFor(
       });
     }
   }
+  // Listed again on its backoff alone, so it lands on disk as a new copy does: no failure, or one
+  // that is neither `incompatible` (never listed again) nor `disk` (counted once listed, below).
+  const pendingOf = (a: CopyAssignment) =>
+    a.failed === undefined || (a.failed.code !== 'incompatible' && a.failed.code !== 'disk');
   let pendingGb = 0;
-  for (const { entry, a } of candidates) if (a && !a.failed) pendingGb += sizeGbOf(entry.sizeBytes);
+  for (const { entry, a } of candidates)
+    if (a && pendingOf(a)) pendingGb += sizeGbOf(entry.sizeBytes);
   for (const { entry, a } of candidates) {
-    if (a) {
-      if (copyRelisted(a, nowS)) out.listed.push(entry);
-    } else if (copyEligible(st, entry.sizeBytes, marginGb, pendingGb)) {
+    if (!a || !copyRelisted(a, nowS)) continue;
+    if (a.failed?.code === 'disk') {
+      if (!copyEligible(st, entry.sizeBytes, marginGb, pendingGb)) continue;
+      pendingGb += sizeGbOf(entry.sizeBytes);
+    }
+    out.listed.push(entry);
+  }
+  for (const { entry, a } of candidates) {
+    if (a) continue;
+    if (copyEligible(st, entry.sizeBytes, marginGb, pendingGb)) {
       out.assign.push(entry);
       pendingGb += sizeGbOf(entry.sizeBytes);
     } else {

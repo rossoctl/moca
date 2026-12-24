@@ -646,12 +646,51 @@ describe('copiesFor counts the copies pending on the host (host failover §5)', 
     expect(ids(c.notAssigned)).toEqual([B[2]]);
   });
 
-  it('does not count a failed assignment as pending', () => {
-    const failed = { code: 'disk' as const, reason: 'full', at: NOW_S };
-    const doc = docOf(twelve(B[0]!, { 'host-b': { at: NOW_S, failed } }), twelve(B[1]!));
-    const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 42 }), NOW_S, 10);
-    expect(ids(c.assign)).toEqual([B[1]]);
+  it('does not count a disk failure waiting out its backoff, nor an incompatible one, as pending', () => {
+    for (const code of ['disk', 'incompatible'] as const) {
+      const failed = { code, reason: 'r', at: NOW_S };
+      const doc = docOf(twelve(B[0]!, { 'host-b': { at: NOW_S, failed } }), twelve(B[1]!));
+      const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 42 }), NOW_S, 10);
+      expect(c.listed).toEqual([]);
+      expect(ids(c.assign)).toEqual([B[1]]);
+    }
     expect(sizeGbOf(12 * GiB)).toBe(12);
+  });
+
+  it('counts a failed copy that its backoff will list again: 60 GiB free, floor 20, margin 10, two 25 GiB builds', () => {
+    const big = (buildId: string, copies?: TemplateBuild['copies']) => ({
+      ...twelve(buildId, copies),
+      dist: { snapshot: `s${buildId.slice(7, 8)}`, sizeBytes: 25 * GiB, at: NOW_S },
+    });
+    for (const code of ['copy_failed', 'hash_mismatch'] as const) {
+      const failed = { code, reason: 'r', at: NOW_S };
+      const doc = docOf(big(B[0]!, { 'host-b': { at: NOW_S - 9, failed } }), big(B[1]!));
+      // X waits out its backoff, so it is not listed, but it will be: 60 - 25 - 25 - 10 = 0 < 20.
+      const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 60 }), NOW_S, 10);
+      expect(c.listed).toEqual([]);
+      expect(c.assign).toEqual([]);
+      expect(ids(c.notAssigned)).toEqual([B[1]]);
+      expect(c.notAssigned[0]!.line).toContain('25 GiB pending');
+      // Past its backoff it is listed again, still alone.
+      const later = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 60 }), NOW_S + 600, 10);
+      expect(ids(later.listed)).toEqual([B[0]]);
+      expect(later.assign).toEqual([]);
+    }
+  });
+
+  it('lists a disk failure past its backoff again only while the host has room for it, then counts it', () => {
+    const failed = { code: 'disk' as const, reason: 'full', at: NOW_S - 600 };
+    const doc = docOf(twelve(B[0]!, { 'host-b': { at: NOW_S - 700, failed } }), twelve(B[1]!));
+    // 41 - 12 - 10 = 19 < 20: no room, so not listed again (and not pending: B[1] is judged alone).
+    const tight = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 41 }), NOW_S, 10);
+    expect(tight.listed).toEqual([]);
+    expect(ids(tight.notAssigned)).toEqual([B[1]]);
+    expect(tight.notAssigned[0]!.line).not.toContain('pending');
+    // 50 - 12 - 10 = 28 >= 20: listed again, and pending: 50 - 12 - 12 - 10 = 16 < 20 for B[1].
+    const room = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 50 }), NOW_S, 10);
+    expect(ids(room.listed)).toEqual([B[0]]);
+    expect(room.assign).toEqual([]);
+    expect(room.notAssigned[0]!.line).toContain('12 GiB pending');
   });
 });
 

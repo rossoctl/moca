@@ -293,8 +293,10 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
 - **Disk**: a host is assigned a copy only if
   `diskFreeGb − pending − ceil(sizeBytes / 2^30) − SH_COPY_DISK_MARGIN_GB ≥ diskFloorGb`, both
   figures from that host's last inventory (`diskFloorGb` is the agent's `SBX_DISK_FLOOR_GB`).
-  `pending` is the GiB of the copies already assigned to the host that have not landed and not
-  failed, plus those assigned earlier in the same pass, which the reported free disk does not count
+  `pending` is the GiB of the copies already assigned to the host that have not landed and are
+  listed now or will be once their backoff passes (no failure, or one other than `incompatible` and
+  `disk`), a `disk` failure once it is listed again (only while the host is eligible for it by this
+  rule), plus those assigned earlier in the same pass, which the reported free disk does not count
   yet, so several copies judged against one reported figure never overcommit it. The size is the
   one the builder measured and sent with `published`: `vmpool.Manifest` has no size field
   (`snapshot.go:46`), and a measured size covers snapshots sealed before this feature too. A host
