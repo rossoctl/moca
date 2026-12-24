@@ -15,7 +15,9 @@ EnvironmentFile=/etc/sbx/host-agent.env
 Environment=SBX_ENV_DIR=/etc/sbx
 Environment=SBX_SRV=/srv/sbx
 ExecStart=/usr/local/libexec/sbx-shared-root.sh recover
-# The script bounds each step: the cut (30 s), the wait (SBX_SHARED_STALE_S: 60 s by default, at
-# most 600), the mount (120 s) and the probe (SBX_SHARED_PROBE_S, 10 s by default). This is above
-# their sum at the wait's maximum, and bounds a run that hangs anyway.
+# The script bounds each step, and abandons a child that outlives its bound: the lock wait
+# (SBX_SHARED_PROBE_S + 10, at most 40 s), the cut (30), the wait (SBX_SHARED_STALE_S: 60 by default,
+# at most 600), the detach (30), the mount (120) and the probe (SBX_SHARED_PROBE_S: 10 by default, at
+# most 30): 850 s at their maxima, under this. The script's check counts a recovering state older
+# than this as stuck (stale).
 TimeoutStartSec=15min

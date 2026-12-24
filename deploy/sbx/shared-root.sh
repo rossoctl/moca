@@ -15,20 +15,28 @@
 # `unknown`, as is a host without SBX_SHARED.
 #
 # recover, in this order (each step one JSON line, {"sharedRoot":<step>,...}):
+#   0. take the state lock (fd 9), waiting at most SBX_SHARED_PROBE_S + 10 s (a check holds it for
+#      a probe); without it, nothing is done and the requests stay (the path unit fires again);
 #   1. close the gate: remove ok, then write recovering (its reason from the requests);
-#   2. cut: `umount -f` of the mount that holds SBX_SHARED (found in mountinfo; its maj:min noted).
-#      Its MNT_FORCE abort runs whatever umount answers: 32 (busy, files are still open) is the abort
-#      sent, not a failure (Task 8: the stuck calls returned within 2 s). Nothing mounted: no cut;
+#   2. cut: `umount -f` of the network mount (ceph, nfs, nfs4) that holds SBX_SHARED, found in
+#      mountinfo with its maj:min and source. Its MNT_FORCE abort runs whatever umount answers: 32
+#      (busy, files still open) is the abort sent (Task 8: the stuck calls returned within 2 s), 0 an
+#      unmount. Anything else, or no answer within 30 s, is `stale`, cut_failed, once the writers
+#      are stopped: nothing stopped them writing. Nothing mounted (the worker's own cut unmounted
+#      it, or a local filesystem holds SBX_SHARED): no cut;
 #   3. stop the writers, without blocking: every shared worker (its env file in
 #      $SBX_ENV_DIR/workers says SH_WORKSPACE_SHARED=1), and sbx-host-agent.service when a --once run
 #      holds $SBX_SRV/.dist.lock (its publish writes the shared root);
-#   4. wait up to SBX_SHARED_STALE_S (default 60, 0-600) for their cgroups (the worker's slice
-#      sbx.slice/sbx-<id>.slice, which holds its VMs too) to say `populated 0`. The wait reads only
-#      cgroup files: a stat of a dead mount could hang this script too. A process left at the bound
-#      is `stale`, `processes_left: <units>`, and recovery stops;
-#   5. detach: `umount -l` every mount of the old maj:min (jail binds first, the root last). The
-#      number is used only here, before anything new is mounted: the kernel reuses a freed anonymous
-#      device number, so a good fresh mount can have the same one (Task 8: 0:947, twice);
+#   4. wait up to SBX_SHARED_STALE_S (default 60, 1-600) by the clock for their cgroups (the
+#      worker's slice sbx.slice/sbx-<id>.slice, which holds its VMs too) to say `populated 0`. The wait
+#      reads only cgroup files: a stat of a dead mount could hang this script too. A process left at
+#      the bound is `stale`, `processes_left: <units>`, and recovery stops;
+#   5. detach: `umount -l` every mount of the old superblock, the latest first (jail binds, then the
+#      root): a network type, the old source and, when the root was still mounted at the cut, the old
+#      maj:min. All three, since the kernel reuses a freed anonymous number at once (Task 8: a good
+#      fresh mount came back as the same 0:947; a pod's token tmpfs can land on it too). With the root
+#      already gone, the source is the fstab's or the one last seen mounted ($STATE/.source). The
+#      number is never used to judge the new mount;
 #   6. mount, unless one already holds SBX_SHARED (the provisioner's loop may win the race: it is
 #      accepted only by the probe below):
 #      - the provisioner's own boot script, SBX_MOUNT_SCRIPT (default
@@ -41,20 +49,26 @@
 #        the options (the key) from the file itself, so the key is never in an argv, an environment or
 #        a log; noshare makes a new client instance whatever still holds the old one;
 #      - neither: `unreachable`, no_mount_config (the operator mounts, and the next check opens the
-#        gate). A failed mount: `unreachable`, mount_failed;
-#   7. probe: write, fsync and read back $SBX_SHARED/.probe-<SBX_HOST_ID>-agent, in the background,
-#      abandoned after SBX_SHARED_PROBE_S (default 10, 0-3600) and never waited on past that (a probe
-#      stuck on a dead mount is never killable). A failure is `stale`, probe_failed: the fresh mount
-#      does not write. A late fsync result is never trusted (§6.7);
-#   8. remove every request (all concern the old mount: no shared worker runs between the gate's
-#      close and its open), then write ok, last.
-# Every way out removes the requests, so the path unit does not fire again on the same ones. On a
-# root already `stale`, recover changes nothing but that.
+#        gate). A failed mount, or none within 120 s: `unreachable`, mount_failed;
+#   7. probe: write, fsync and read back $SBX_SHARED/.probe-<SBX_HOST_ID>-agent, abandoned after
+#      SBX_SHARED_PROBE_S (default 10, 0-30). A failure is `stale`, probe_failed: the fresh mount does
+#      not write. A late fsync result is never trusted (§6.7);
+#   8. write ok, last; then remove the requests seen before it (all concern the old mount: no shared
+#      worker runs between the gate's close and its open).
+# Every way out writes its state first and then removes the requests it saw, so the path unit does
+# not fire again on them. On a root already `stale`, recover changes nothing but that.
+#
+# Each child that can block in D state on a dead mount (umount, mount, the provisioner's script, the
+# probe) runs in the background with the state lock's fd closed, and is abandoned at its bound: it
+# never holds the lock, and this script never waits on it past the bound (GNU timeout would: it
+# waits for a child that does not die). A child so abandoned stays in the unit's cgroup until it
+# ends; check turns a recovering state older than RECOVER_BOUND_S (the unit's TimeoutStartSec) into
+# `stale`, recovery_stuck.
 #
 # check (in the agent's private mount namespace: it never mounts or unmounts, it asks the recovery
 # unit to):
-#   - ok, stale: nothing. recovering: nothing while the recovery unit runs or a request waits;
-#     otherwise a recovery died, and the state is recomputed as for no state;
+#   - ok, stale: nothing. recovering: stale when older than the bound; nothing while the recovery
+#     unit runs or a request waits; otherwise a recovery died, and the state is recomputed;
 #   - no state, unreachable (or a dead recovery): the probe passes on a mounted root: ok. Otherwise,
 #     while a shared worker's slice is still populated, nothing (its own fence ends it). With none:
 #     `unreachable` (not_mounted or probe_failed; no_mount_config with neither the script nor
@@ -62,24 +76,41 @@
 #     SBX_SHARED_RETRY_S (default 60, 0-3600): recover then cuts what is left, mounts and probes.
 #
 # SBX_SHARED_FSTAB (optional) names the operator's fstab file: mode 0600, owned by the running user
-# (root, in the unit), exactly one entry, of type ceph, nfs or nfs4, whose mount point holds
-# SBX_SHARED (and is the mount that holds it, when one does). Anything else is a bad setting.
+# (root, in the unit), exactly one entry, of type ceph (noshare is a ceph option), whose mount point
+# is the mount that holds SBX_SHARED. Anything else is a bad setting.
 #
 # Exit 0 whatever recover or check found (it is in the state file and the log); 2 for a bad setting
-# or mode. Never prints the key: the fstab's fields read here are its mount point and type.
+# or mode. A bad setting on recover first closes the gate (`unreachable`, bad_setting) and drops the
+# requests, so the path unit does not fire until its start limit; on check it changes nothing.
+# Never prints the key: the fstab's fields read here are its source, mount point and type.
 # Test seams: SBX_SHARED_STATE, SBX_SYS_ROOT (default /: /proc/self/mountinfo, /sys/fs/cgroup),
-# SBX_MOUNT_SCRIPT, and umount, mount, systemctl, flock, dd and sleep on PATH. Bash 3.2-clean.
+# SBX_MOUNT_SCRIPT, SBX_SHARED_CUT_S (0-30, default 30) and SBX_SHARED_MOUNT_S (0-120, default 120),
+# and umount, mount, systemctl, flock, dd, sleep and date on PATH. Bash 3.2-clean.
 set -euo pipefail
 export LC_ALL=C
 
 PLAIN_PATH_RE='^/[A-Za-z0-9._/-]*[A-Za-z0-9._-]$'
 HOST_ID_RE='^[a-z0-9][a-z0-9-]{0,30}$'
-SECS_RE='^(0|[1-9][0-9]{0,2})$'
-CUT_BOUND_S=30   # umount -f; Task 8: 3-11 ms
-MOUNT_BOUND_S=120 # a mount of an unreachable cluster fails at the client's mount_timeout (60 s)
+NET_RE='^(ceph|nfs|nfs4)$'
+DETACH_S=30 # every lazy detach together; each returns at once unless the system is wedged
+# The unit's TimeoutStartSec (15 min): above the lock wait (40) + cut (30) + wait (600) + detach (30)
+# + mount (120) + probe (30) = 850 s at the settings' maxima.
+RECOVER_BOUND_S=900
 
 say() { printf '%s\n' "$*"; }
-refuse() { echo "sbx-shared-root: $*" >&2; exit 2; }
+GATE_ON_REFUSE=''
+# refuse WHY: exit 2. On recover, once the state directory is known, the gate is closed and the
+# requests dropped first (see the header).
+refuse() {
+  echo "sbx-shared-root: $*" >&2
+  if [[ -n "$GATE_ON_REFUSE" ]]; then
+    local seen
+    seen="$(requests)"
+    set_state unreachable "bad_setting: $*" || true
+    drop_seen "$seen"
+  fi
+  exit 2
+}
 # log STEP [KEY VALUE]...: one JSON line, {"sharedRoot":STEP,KEY:VALUE,...}.
 log() {
   local a=(--arg sharedRoot "$1")
@@ -87,16 +118,14 @@ log() {
   while (($# >= 2)); do a+=(--arg "$1" "$2"); shift 2; done
   jq -nc "${a[@]}" '$ARGS.named'
 }
-
-# bounded SECS CMD...: CMD under timeout when this host has it (GNU coreutils), else as it is.
-bounded() {
-  local s="$1"
-  shift
-  if command -v timeout >/dev/null; then timeout -k 5 "$s" "$@"; else "$@"; fi
-}
-
 mode_owner() { stat -c '%a %u' "$1" 2>/dev/null || stat -f '%Lp %u' "$1"; }
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
+# unescape S: mountinfo's octal escapes (\040 a space, \011, \012, \134) decoded.
+unescape() { printf '%b' "${1//\\/\\0}"; }
+secs() { # secs NAME VALUE MAX MIN: VALUE, whole seconds in [MIN, MAX], or refuse
+  [[ "$2" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (($2 >= $4 && $2 <= $3)) ||
+    refuse "$1 must be whole seconds, $4 to $3, without a leading zero (it is '$2')"
+}
 
 MODE="${1:-}"
 [[ $# -le 1 ]] || refuse "usage: sbx-shared-root.sh recover|check|status"
@@ -116,6 +145,12 @@ current_state() {
   local s
   for s in stale recovering unreachable ok; do [[ ! -e "$STATE/$s" ]] || { printf '%s' "$s"; return 0; }; done
 }
+since_of() { # since_of STATE: its since, or empty
+  local o
+  o="$(jq -r '.since | numbers' "$STATE/$1" 2>/dev/null || true)"
+  [[ "$o" =~ ^[0-9]+$ ]] && printf '%s' "$o"
+  return 0
+}
 
 status() {
   local s
@@ -131,76 +166,13 @@ if [[ "$MODE" == status ]]; then
   exit 0
 fi
 
-# --- settings (recover, check) ----------------------------------------------------------------------
-if [[ -z "${SBX_SHARED:-}" ]]; then
-  # The feature is off: nothing to recover. A request (none should exist) is dropped, so the path
-  # unit does not fire again.
-  [[ "$MODE" != recover ]] || rm -f "$STATE"/recover-*
-  log off why 'SBX_SHARED is unset'
-  exit 0
-fi
-[[ "$SBX_SHARED" =~ $PLAIN_PATH_RE ]] || refuse "SBX_SHARED='$SBX_SHARED' must be a plain absolute path"
-[[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"
-STALE_S="${SBX_SHARED_STALE_S:-60}" PROBE_S="${SBX_SHARED_PROBE_S:-10}" RETRY_S="${SBX_SHARED_RETRY_S:-60}"
-[[ "$STALE_S" =~ $SECS_RE ]] && ((STALE_S <= 600)) || refuse 'SBX_SHARED_STALE_S must be whole seconds, 0 to 600, without a leading zero'
-for v in PROBE_S RETRY_S; do
-  [[ "${!v}" =~ ^(0|[1-9][0-9]{0,3})$ ]] && ((${!v} <= 3600)) || refuse "SBX_SHARED_$v must be whole seconds, 0 to 3600, without a leading zero"
-done
-ENV_DIR="${SBX_ENV_DIR:-/etc/sbx}" SRV="${SBX_SRV:-/srv/sbx}"
-MOUNT_SCRIPT="${SBX_MOUNT_SCRIPT:-/usr/local/libexec/sbx-mount-ceph.sh}"
-NET_RE='^(ceph|nfs|nfs4)$'
-
-# holds POINT: POINT is SBX_SHARED or a directory above it.
-holds() { [[ "$1" == / || "$SBX_SHARED" == "$1" || "$SBX_SHARED" == "$1"/* ]]; }
-
-# read_mount: MP, MAJMIN and FSTYPE of the mount that holds SBX_SHARED (the longest point that holds
-# it; of two at one point, the later, which is on top), from mountinfo. MP and MAJMIN are empty
-# unless that mount is a network filesystem other than /: the shared root is then not mounted. Reads
-# /proc only, never the mount itself.
-MP='' MAJMIN='' FSTYPE=''
-read_mount() {
-  local line mm pt rest best=-1 bp='' bmm='' bt=''
-  MP='' MAJMIN='' FSTYPE=''
-  [[ -r "$SYS/proc/self/mountinfo" ]] || return 0
-  while IFS= read -r line; do
-    read -r _ _ mm _ pt _ <<<"$line"
-    holds "$pt" || continue
-    rest="${line#* - }"
-    ((${#pt} >= best)) || continue
-    best=${#pt} bp="$pt" bmm="$mm" bt="${rest%% *}"
-  done <"$SYS/proc/self/mountinfo"
-  FSTYPE="$bt"
-  [[ "$bt" =~ $NET_RE && "$bp" != / ]] || return 0
-  MP="$bp" MAJMIN="$bmm"
-}
-
-# The operator's fstab (D10): checked before anything is cut. FSTAB_MP is its mount point.
-FSTAB="${SBX_SHARED_FSTAB:-}" FSTAB_MP=''
-if [[ -n "$FSTAB" ]]; then
-  [[ "$FSTAB" =~ $PLAIN_PATH_RE && -f "$FSTAB" ]] || refuse "SBX_SHARED_FSTAB='$FSTAB' must name a file by a plain absolute path"
-  [[ "$(mode_owner "$FSTAB")" == "600 $(id -u)" ]] || refuse "SBX_SHARED_FSTAB ($FSTAB) must be mode 0600 and owned by the running user"
-  read -r n FSTAB_MP t < <(awk '!/^[[:space:]]*(#|$)/ { n++; mp = $2; t = $3 } END { print n + 0, mp, t }' "$FSTAB")
-  [[ "$n" == 1 ]] || refuse "SBX_SHARED_FSTAB ($FSTAB) must hold exactly one entry (it holds $n)"
-  [[ "$t" =~ $NET_RE ]] || refuse "SBX_SHARED_FSTAB ($FSTAB): the entry's type must be ceph, nfs or nfs4"
-  [[ "$FSTAB_MP" =~ $PLAIN_PATH_RE && "$FSTAB_MP" != / ]] && holds "$FSTAB_MP" ||
-    refuse "SBX_SHARED_FSTAB ($FSTAB): the entry's mount point must hold SBX_SHARED ($SBX_SHARED)"
-  read_mount
-  [[ -z "$MP" || "$MP" == "$FSTAB_MP" ]] ||
-    refuse "SBX_SHARED_FSTAB ($FSTAB): the entry's mount point ($FSTAB_MP) is not the mount that holds SBX_SHARED ($MP)"
-fi
-
-mkdir -p "$STATE"
-
 # set_state STATE REASON: STATE's file, then the others removed. Every state but ok closes the gate
 # first; ok is written before recovering goes, so the gate is the last thing written. The since of a
 # state that already holds is kept.
 set_state() {
   local s="$1" since tmp o
-  since="$(date +%s)"
-  if [[ -f "$STATE/$s" ]]; then
-    o="$(jq -r '.since | numbers' "$STATE/$s" 2>/dev/null || true)"
-    [[ ! "$o" =~ ^[0-9]+$ ]] || since="$o"
-  fi
+  since="$(since_of "$s")"
+  [[ -n "$since" ]] || since="$(date +%s)"
   [[ "$s" == ok ]] || rm -f "$STATE/ok"
   tmp="$(mktemp "$STATE/.state.XXXXXX")"
   jq -nc --argjson since "$since" --arg reason "$2" '{since: $since, reason: $reason}' >"$tmp"
@@ -209,9 +181,93 @@ set_state() {
   for o in $STATES; do [[ "$o" == "$s" ]] || rm -f "$STATE/$o"; done
   log "$s" reason "$2"
 }
-
 requests() { local f; for f in "$STATE"/recover-*; do [[ ! -e "$f" ]] || printf '%s\n' "$f"; done; }
-drop_requests() { rm -f "$STATE"/recover-*; }
+drop_seen() { # drop_seen LIST: remove the request files LIST names (one a line)
+  local f
+  while IFS= read -r f; do [[ -z "$f" ]] || rm -f "$f"; done <<<"$1"
+}
+# finish STATE REASON: the outcome, then the requests seen before it are removed.
+finish() {
+  local seen
+  seen="$(requests)"
+  set_state "$1" "$2"
+  drop_seen "$seen"
+}
+
+mkdir -p "$STATE"
+
+# --- settings (recover, check) ----------------------------------------------------------------------
+if [[ -z "${SBX_SHARED:-}" ]]; then
+  # The feature is off: nothing to recover. A request (none should exist) is dropped, so the path
+  # unit does not fire again.
+  [[ "$MODE" != recover ]] || rm -f "$STATE"/recover-*
+  log off why 'SBX_SHARED is unset'
+  exit 0
+fi
+[[ "$MODE" != recover ]] || GATE_ON_REFUSE=1
+[[ "$SBX_SHARED" =~ $PLAIN_PATH_RE ]] || refuse "SBX_SHARED='$SBX_SHARED' must be a plain absolute path"
+[[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"
+STALE_S="${SBX_SHARED_STALE_S:-60}" PROBE_S="${SBX_SHARED_PROBE_S:-10}" RETRY_S="${SBX_SHARED_RETRY_S:-60}"
+CUT_S="${SBX_SHARED_CUT_S:-30}" MOUNT_S="${SBX_SHARED_MOUNT_S:-120}"
+secs SBX_SHARED_STALE_S "$STALE_S" 600 1
+secs SBX_SHARED_PROBE_S "$PROBE_S" 30 0
+secs SBX_SHARED_RETRY_S "$RETRY_S" 3600 0
+secs SBX_SHARED_CUT_S "$CUT_S" 30 0
+secs SBX_SHARED_MOUNT_S "$MOUNT_S" 120 0
+ENV_DIR="${SBX_ENV_DIR:-/etc/sbx}" SRV="${SBX_SRV:-/srv/sbx}"
+MOUNT_SCRIPT="${SBX_MOUNT_SCRIPT:-/usr/local/libexec/sbx-mount-ceph.sh}"
+
+# holds POINT: POINT is SBX_SHARED or a directory above it.
+holds() { [[ "$1" == / || "$SBX_SHARED" == "$1" || "$SBX_SHARED" == "$1"/* ]]; }
+
+# mounts: mountinfo, one mount a line: `MAJ:MIN<TAB>FSTYPE<TAB>SOURCE<TAB>POINT`, escapes decoded
+# (a point with a tab or a newline in it is skipped). Reads /proc only, never a mount.
+mounts() {
+  local line mm pt rest t src
+  [[ -r "$SYS/proc/self/mountinfo" ]] || return 0
+  while IFS= read -r line; do
+    read -r _ _ mm _ pt _ <<<"$line"
+    rest="${line#* - }"
+    read -r t src _ <<<"$rest"
+    pt="$(unescape "$pt")" src="$(unescape "$src")"
+    [[ "$pt" != *$'\t'* && "$pt" != *$'\n'* ]] || continue
+    printf '%s\t%s\t%s\t%s\n' "$mm" "$t" "$src" "$pt"
+  done <"$SYS/proc/self/mountinfo"
+}
+
+# read_mount: MP, MAJMIN, SRC and FSTYPE of the mount that holds SBX_SHARED (the longest point that
+# holds it; of two at one point, the later, which is on top). MP, MAJMIN and SRC are empty unless that
+# mount is a network filesystem other than /: the shared root is then not mounted.
+MP='' MAJMIN='' SRC='' FSTYPE=''
+read_mount() {
+  local mm t src pt best=-1 bp='' bmm='' bt='' bs=''
+  MP='' MAJMIN='' SRC='' FSTYPE=''
+  while IFS=$'\t' read -r mm t src pt; do
+    holds "$pt" || continue
+    ((${#pt} >= best)) || continue
+    best=${#pt} bp="$pt" bmm="$mm" bt="$t" bs="$src"
+  done < <(mounts)
+  FSTYPE="$bt"
+  [[ "$bt" =~ $NET_RE && "$bp" != / ]] || return 0
+  MP="$bp" MAJMIN="$bmm" SRC="$bs"
+}
+
+# The operator's fstab (D10): checked before anything is cut. FSTAB_MP is its mount point and
+# FSTAB_SRC its source (the old superblock's, for the detach when the root is already gone).
+FSTAB="${SBX_SHARED_FSTAB:-}" FSTAB_MP='' FSTAB_SRC=''
+if [[ -n "$FSTAB" ]]; then
+  [[ "$FSTAB" =~ $PLAIN_PATH_RE && -f "$FSTAB" ]] || refuse "SBX_SHARED_FSTAB='$FSTAB' must name a file by a plain absolute path"
+  [[ "$(mode_owner "$FSTAB")" == "600 $(id -u)" ]] || refuse "SBX_SHARED_FSTAB ($FSTAB) must be mode 0600 and owned by the running user"
+  read -r n FSTAB_SRC FSTAB_MP t < <(awk '!/^[[:space:]]*(#|$)/ { n++; s = $1; mp = $2; t = $3 } END { print n + 0, s, mp, t }' "$FSTAB")
+  [[ "$n" == 1 ]] || refuse "SBX_SHARED_FSTAB ($FSTAB) must hold exactly one entry (it holds $n)"
+  [[ "$t" == ceph ]] || refuse "SBX_SHARED_FSTAB ($FSTAB): the entry's type must be ceph (it is mounted with noshare)"
+  [[ "$FSTAB_MP" =~ $PLAIN_PATH_RE && "$FSTAB_MP" != / ]] && holds "$FSTAB_MP" ||
+    refuse "SBX_SHARED_FSTAB ($FSTAB): the entry's mount point must hold SBX_SHARED ($SBX_SHARED)"
+  read_mount
+  [[ -z "$MP" || "$MP" == "$FSTAB_MP" ]] ||
+    refuse "SBX_SHARED_FSTAB ($FSTAB): the entry's mount point ($FSTAB_MP) is not the mount that holds SBX_SHARED ($MP)"
+fi
+GATE_ON_REFUSE=''
 
 # The shared workers: one id a line.
 shared_workers() {
@@ -249,26 +305,35 @@ shared_left() {
   printf '%s' "${left# }"
 }
 
-# probe: write, fsync and read back the probe file under SBX_SHARED, abandoned at PROBE_S. The probe
-# runs in the background with no fd of this script's but its answer pipe, so a probe stuck on a dead
-# mount holds neither this run's output nor its locks; nothing waits on it past the bound.
-probe() {
-  local f="$SBX_SHARED/.probe-$SBX_HOST_ID-agent" want fifo ans=''
-  want="probe $SBX_HOST_ID $(date +%s) $$"
-  fifo="$STATE/.probe.$$"
+# run_bounded SECS OUT CMD...: CMD's exit status, or 124 when it has not ended within SECS. CMD runs
+# in the background with no stdin, its output in OUT, and neither the state lock (fd 9) nor this
+# script's output: one stuck in D state on a dead mount holds nothing of this run's, and is abandoned.
+run_bounded() {
+  local s="$1" out="$2" fifo ans=''
+  shift 2
+  fifo="$STATE/.run.$$.$RANDOM"
   rm -f "$fifo"
   mkfifo -m 0600 "$fifo"
   exec 8<>"$fifo"
   rm -f "$fifo"
   (
-    exec 9>&- </dev/null >/dev/null 2>&1
+    exec 9>&- </dev/null >"$out" 2>&1
     rc=0
-    { printf '%s\n' "$want" | dd of="$f" conv=fsync status=none && [[ "$(cat "$f")" == "$want" ]] && rm -f "$f"; } || rc=1
+    "$@" 8>&- || rc=$?
     echo "done $rc" >&8
   ) &
-  read -r -t "$PROBE_S" -u 8 ans || true
+  read -r -t "$s" -u 8 ans || true
   exec 8>&-
-  [[ "$ans" == 'done 0' ]]
+  [[ "$ans" =~ ^done\ [0-9]+$ ]] || return 124
+  return "${ans#done }"
+}
+
+probe_body() { # probe_body FILE WANT: write and fsync FILE, read it back
+  printf '%s\n' "$2" | dd of="$1" conv=fsync status=none && [[ "$(cat "$1")" == "$2" ]] && rm -f "$1"
+}
+# probe: write, fsync and read back the probe file under SBX_SHARED, abandoned at PROBE_S.
+probe() {
+  run_bounded "$PROBE_S" /dev/null probe_body "$SBX_SHARED/.probe-$SBX_HOST_ID-agent" "probe $SBX_HOST_ID $(date +%s) $$"
 }
 
 # mount_root: mount the shared root by the provisioner's script, or the fstab (step 6). Sets WHY on a
@@ -283,18 +348,19 @@ mount_root() {
       WHY="mount_refused: $MOUNT_SCRIPT must be an executable file owned by the running user and writable by no one else ($mo)"
       return 1
     fi
-    bounded "$MOUNT_BOUND_S" "$MOUNT_SCRIPT" </dev/null >"$STATE/.mount.out" 2>&1 || rc=$?
+    run_bounded "$MOUNT_S" "$STATE/.mount.out" "$MOUNT_SCRIPT" || rc=$?
   elif [[ -n "$FSTAB" ]]; then
     how="fstab $FSTAB"
-    bounded "$MOUNT_BOUND_S" mount -i -T "$FSTAB" -o noshare "$FSTAB_MP" </dev/null >"$STATE/.mount.out" 2>&1 || rc=$?
+    run_bounded "$MOUNT_S" "$STATE/.mount.out" mount -i -T "$FSTAB" -o noshare "$FSTAB_MP" || rc=$?
   else
     WHY='no_mount_config: no mount script and no SBX_SHARED_FSTAB'
     return 1
   fi
-  log mount how "$how" rc "$rc" said "$(tr '\n' ' ' <"$STATE/.mount.out" | cut -c1-300)"
+  log mount how "$how" rc "$rc" said "$(tr '\n' ' ' <"$STATE/.mount.out" 2>/dev/null | cut -c1-300)"
   rm -f "$STATE/.mount.out"
   if ((rc != 0)); then
     WHY="mount_failed: exit $rc ($how)"
+    ((rc != 124)) || WHY="mount_failed: no answer within ${MOUNT_S}s ($how)"
     return 1
   fi
   read_mount
@@ -303,13 +369,16 @@ mount_root() {
 
 # --- recover ----------------------------------------------------------------------------------------
 recover() {
-  local s reasons='' f r units=() cgs=() id rc left i polls detach=() pt mm line
+  local s reasons='' f r units=() cgs=() id rc cut_rc='' left i start detach=() pt mm t src known
 
   exec 9>"$STATE/.lock"
-  flock 9
+  if ! flock -w "$((PROBE_S + 10))" 9; then
+    log skipped why 'the state lock is held (a check probing, or another recovery): the requests stay'
+    return 0
+  fi
   s="$(current_state)"
   if [[ "$s" == stale ]]; then
-    drop_requests
+    finish stale "$(jq -r '.reason // ""' "$STATE/stale" 2>/dev/null || true)"
     log stale why 'the shared root is stale: a reboot is the way out; the requests are dropped'
     return 0
   fi
@@ -323,13 +392,14 @@ recover() {
 
   # 2. The cut.
   read_mount
-  local old_mp="$MP" old_mm="$MAJMIN"
+  local old_mp="$MP" old_mm="$MAJMIN" old_src="$SRC"
   if [[ -n "$old_mp" ]]; then
-    rc=0
-    bounded "$CUT_BOUND_S" umount -f "$old_mp" </dev/null >/dev/null 2>&1 || rc=$?
+    printf '%s\n' "$old_src" >"$STATE/.source"
+    cut_rc=0
+    run_bounded "$CUT_S" /dev/null umount -f "$old_mp" || cut_rc=$?
     # 0: nothing was open, it is unmounted. 32 (busy): the abort was sent and the mount stays until
-    # its holders end (step 5). Anything else: logged; the steps below are the same.
-    log cut point "$old_mp" dev "$old_mm" rc "$rc"
+    # its holders end (step 5). Anything else: the abort may not have run (below).
+    log cut point "$old_mp" dev "$old_mm" rc "$cut_rc"
   else
     log cut why "no network mount holds $SBX_SHARED: nothing to cut" fstype "$FSTYPE"
   fi
@@ -347,9 +417,13 @@ recover() {
     systemctl stop --no-block "$f" >/dev/null 2>&1 || log error why "systemctl stop $f failed"
   done
   log stop units "${units[*]:-}"
+  if [[ -n "$cut_rc" && "$cut_rc" != 0 && "$cut_rc" != 32 ]]; then
+    finish stale "cut_failed: umount -f $old_mp answered $cut_rc$([[ "$cut_rc" != 124 ]] || echo " (no answer within ${CUT_S}s)"): the abort may not have run"
+    return 0
+  fi
 
-  # 4. The wait, polling every 0.1 s, bounded by STALE_S.
-  polls=$((STALE_S * 10))
+  # 4. The wait, by the clock: a poll every 0.2 s until STALE_S has passed.
+  start="$(date +%s)"
   while :; do
     left=''
     for ((i = 0; i < ${#cgs[@]}; i++)); do
@@ -357,55 +431,75 @@ recover() {
     done
     left="${left# }"
     [[ -n "$left" ]] || break
-    if ((polls <= 0)); then
-      drop_requests
-      set_state stale "processes_left: $left"
+    if (($(date +%s) - start >= STALE_S)); then
+      finish stale "processes_left: $left"
       return 0
     fi
-    polls=$((polls - 1))
-    sleep 0.1
+    sleep 0.2
   done
   log wait why 'every writer has ended'
 
-  # 5. Detach what is left of the old superblock: its every mount, the latest (deepest) first.
-  if [[ -n "$old_mm" && -r "$SYS/proc/self/mountinfo" ]]; then
-    while IFS= read -r line; do
-      read -r _ _ mm _ pt _ <<<"$line"
-      [[ "$mm" == "$old_mm" ]] && detach=("$pt" ${detach[@]+"${detach[@]}"})
-    done <"$SYS/proc/self/mountinfo"
-    for pt in ${detach[@]+"${detach[@]}"}; do
-      rc=0
-      umount -l "$pt" </dev/null >/dev/null 2>&1 || rc=$?
-      log detach point "$pt" dev "$old_mm" rc "$rc"
-    done
+  # 5. Detach what is left of the old superblock, the latest mount first.
+  known="$old_src"
+  [[ -n "$known" ]] || known="$FSTAB_SRC"
+  [[ -n "$known" ]] || known="$(cat "$STATE/.source" 2>/dev/null || true)"
+  if [[ -n "$known" ]]; then
+    while IFS=$'\t' read -r mm t src pt; do
+      [[ "$t" =~ $NET_RE && "$src" == "$known" ]] || continue
+      if [[ -n "$old_mm" ]]; then
+        [[ "$mm" == "$old_mm" ]] || continue
+      else
+        # The root was gone at the cut: a mount that holds SBX_SHARED now is a fresh one.
+        ! holds "$pt" || continue
+      fi
+      detach=("$pt" ${detach[@]+"${detach[@]}"})
+    done < <(mounts)
   fi
+  start="$(date +%s)"
+  for pt in ${detach[@]+"${detach[@]}"}; do
+    rc=0
+    run_bounded "$((DETACH_S - ($(date +%s) - start)))" /dev/null umount -l "$pt" || rc=$?
+    log detach point "$pt" dev "${old_mm:-?}" rc "$rc"
+    if ((rc == 124)); then
+      finish stale "detach_failed: umount -l $pt did not answer within the detach's ${DETACH_S}s"
+      return 0
+    fi
+  done
 
   # 6. Mount, unless the provisioner did first.
   read_mount
   if [[ -n "$MP" ]]; then
     log mount how 'already mounted (the provisioner?): accepted only by the probe' point "$MP"
   elif ! mount_root; then
-    drop_requests
-    set_state unreachable "$WHY"
+    finish unreachable "$WHY"
     date +%s >"$STATE/.retry"
     return 0
   fi
 
   # 7. The probe decides.
   if ! probe; then
-    drop_requests
-    set_state stale "probe_failed: the fresh mount at $MP did not write, fsync and read back within ${PROBE_S}s"
+    finish stale "probe_failed: the fresh mount at $MP did not write, fsync and read back within ${PROBE_S}s"
     return 0
   fi
 
   # 8. The gate opens, last.
-  drop_requests
-  set_state ok ''
+  printf '%s\n' "$SRC" >"$STATE/.source"
+  finish ok ''
 }
 
 # --- check ------------------------------------------------------------------------------------------
 check() {
-  local s why last now
+  local s why last now since
+  s="$(current_state)"
+  if [[ "$s" == recovering ]]; then
+    # A recovery past the unit's own bound is stuck (its unit deactivating on a child in D state),
+    # whether or not it still holds the lock.
+    since="$(since_of recovering)"
+    if [[ -n "$since" ]] && (($(date +%s) - since > RECOVER_BOUND_S)); then
+      set_state stale "recovery_stuck: recovering since $since, past the recovery's ${RECOVER_BOUND_S}s"
+      return 0
+    fi
+  fi
   exec 9>"$STATE/.lock"
   flock -n 9 || { log check why 'a recovery runs'; return 0; }
   s="$(current_state)"
@@ -421,6 +515,7 @@ check() {
   esac
   read_mount
   if [[ -n "$MP" ]] && probe; then
+    printf '%s\n' "$SRC" >"$STATE/.source"
     set_state ok ''
     return 0
   fi

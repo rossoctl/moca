@@ -197,7 +197,7 @@ grep -qxF 'PathExistsGlob=/run/sbx/shared/recover-*' "$SBX_UNIT_DIR/sbx-shared-r
 grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-shared-root.sh recover" "$SBX_UNIT_DIR/sbx-shared-recover.service" &&
   grep -qxF "EnvironmentFile=$SBX_ENV_DIR/host-agent.env" "$SBX_UNIT_DIR/sbx-shared-recover.service" &&
   grep -qxF 'Type=oneshot' "$SBX_UNIT_DIR/sbx-shared-recover.service" || fail "the recovery service does not run the installed script from this host's env file"
-! grep -qE '^(PrivateTmp|ProtectHome|ProtectSystem|PrivateMounts|MountFlags|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|TemporaryFileSystem|BindPaths)=' \
+! grep -qE '^(PrivateTmp|PrivateDevices|PrivateNetwork|PrivateUsers|PrivateMounts|ProtectHome|ProtectSystem|ProtectKernel[A-Za-z]*|ProtectControlGroups|ProtectProc|ProtectHostname|ProtectClock|MountFlags|RootDirectory|RootImage|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|TemporaryFileSystem|BindPaths|BindReadOnlyPaths)=' \
   "$SBX_UNIT_DIR/sbx-shared-recover.service" || fail 'the recovery service has a mount namespace option: its mounts would not reach the host'
 grep -qxF 'systemctl enable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 'the path unit was not enabled'
 for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do

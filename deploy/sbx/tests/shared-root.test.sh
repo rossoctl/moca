@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests for deploy/sbx/shared-root.sh (host failover §6.7, plan 4b Task 3): the shared root's
 # recovery after a fence (`recover`), the wanted run's look at it (`check`) and its report (`status`),
-# with umount, mount, mountpoint, systemctl, flock, dd and sleep mocked on PATH, a fake mountinfo and
-# a fake cgroup tree (SBX_SYS_ROOT). What must hold:
+# with umount, mount, mountpoint, systemctl, flock, dd, sleep and date mocked on PATH, a fake
+# mountinfo and a fake cgroup tree (SBX_SYS_ROOT). What must hold:
 #   - recovery cuts (umount -f) before it stops anything, treats a busy cut (32) as the abort sent,
 #     waits a bounded time for the shared workers' slices to empty, lazily detaches the old mount,
 #     mounts with noshare (or runs the provisioner's own mount script), and accepts the mount only
@@ -11,10 +11,15 @@
 #     fails its probe; `unreachable` when there is nothing to mount with, or the mount fails;
 #   - the gate (`ok`) is removed first and written last, and never written on a failure;
 #   - a mount the provisioner made first is accepted when it passes the probe;
-#   - the key never reaches an argv or an output line; a bad fstab file is exit 2, before any cut.
-# Every bound here is 0 (has fired by the first check) or one that never fires (3600, or 600 for
-# SBX_SHARED_STALE_S, its maximum, with sleep faked): no test waits on the
-# clock. Plain bash 3.2: no associative arrays, no mapfile.
+#   - the detach takes only the old superblock's mounts (its number, a network type and its source),
+#     never a foreign mount that was given the reused number;
+#   - a cut that neither unmounted (0) nor answered busy (32) never leads to ok;
+#   - no child that can hang in D state (the cut, the mount, the probe) holds the state lock (fd 9);
+#   - the key never reaches an argv or an output line; a bad setting is exit 2, before any cut, and
+#     on recover closes the gate and drops the requests.
+# Every bound here has fired by the first check (0) or never fires (the probe's 30, answered at once;
+# the wait's, on a fake clock that only the fake sleep moves): no test waits on the clock. Plain bash
+# 3.2: no associative arrays, no mapfile.
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 TMP="$(mktemp -d /tmp/shr.XXXX)"
@@ -32,22 +37,32 @@ export SBX_SHARED="$MP/shared"
 MI="$SBX_SYS_ROOT/proc/self/mountinfo"
 CG="$SBX_SYS_ROOT/sys/fs/cgroup"
 KEY=KEYMARKER0123456789
+NOW=1000000 # the fake clock's start, in seconds
 mkdir -p "$TMP/bin"
 
-# Every mock logs its argv, one line, to MOCK_LOG.
+# Every mock logs its argv, one line, to MOCK_LOG; umount, mount and dd also log `fd 9 open in <it>`
+# when they inherited the state lock's fd.
 # umount: -f answers 32 (busy: files are open, the abort ran anyway) unless $MOCK_STATE/cut-rc says
-# otherwise; at 0 it really unmounts (the point's lines leave mountinfo). It notes whether the gate
+# otherwise (with the fifo $MOCK_STATE/cut-hang, it writes its pid there, then blocks as in D state
+# until the test, which reads the fifo, kills it); at 0 it really unmounts (the point's lines leave mountinfo). It notes whether the gate
 # (ok) and recovering were there at the cut. -l detaches: the point's lines leave mountinfo; with
 # $MOCK_STATE/provisioner, the provisioner then mounts the root afresh (the same 0:947: numbers are
 # reused) before recovery can.
 cat >"$TMP/bin/umount" <<'MOCK'
 #!/usr/bin/env bash
 printf 'umount %s\n' "$*" >>"$MOCK_LOG"
+{ : >&9; } 2>/dev/null && echo 'fd 9 open in umount' >>"$MOCK_LOG"
 drop() { awk -v p="$1" '$5 != p' "$MI" >"$MI.tmp"; mv "$MI.tmp" "$MI"; }
 case "$1" in
 -f)
   [[ -e "$SBX_SHARED_STATE/ok" ]] && echo 'gate open at cut' >>"$MOCK_LOG"
   [[ -e "$SBX_SHARED_STATE/recovering" ]] && echo 'recovering at cut' >>"$MOCK_LOG"
+  if [[ -p "$MOCK_STATE/cut-hang" ]]; then
+    echo $$ >"$MOCK_STATE/cut-hang"
+    mkfifo "$MOCK_STATE/never.$$"
+    exec 3<>"$MOCK_STATE/never.$$"
+    read -r -u 3 _
+  fi
   rc="$(cat "$MOCK_STATE/cut-rc" 2>/dev/null || echo 32)"
   [[ "$rc" != 0 ]] || drop "$2"
   exit "$rc" ;;
@@ -65,6 +80,7 @@ MOCK
 cat >"$TMP/bin/mount" <<'MOCK'
 #!/usr/bin/env bash
 printf 'mount %s\n' "$*" >>"$MOCK_LOG"
+{ : >&9; } 2>/dev/null && echo 'fd 9 open in mount' >>"$MOCK_LOG"
 [[ -e "$SBX_SHARED_STATE/ok" ]] && echo 'gate open at mount' >>"$MOCK_LOG"
 [[ ! -e "$MOCK_STATE/mount-fail" ]] || { echo 'mount: mount error 110 = Connection timed out' >&2; exit 32; }
 case "$1" in -t) p="$4" ;; *) p="${!#}" ;; esac
@@ -104,32 +120,56 @@ cat >"$TMP/bin/flock" <<'MOCK'
 printf 'flock %s\n' "$*" >>"$MOCK_LOG"
 [[ ! -e "$MOCK_STATE/locked-${!#}" ]]
 MOCK
-# dd: the probe's write+fsync (of=FILE conv=fsync). $MOCK_STATE/probe-fail: EIO. $MOCK_STATE/probe-hang:
-# it blocks (a read nothing ever answers, as a call stuck in D state), its pid in probe-pid, until the
-# test kills it.
+# dd: the probe's write+fsync (of=FILE conv=fsync). $MOCK_STATE/probe-fail: EIO. The fifo
+# $MOCK_STATE/probe-hang: it writes its pid there, then blocks (a read nothing ever answers, as a call
+# stuck in D state) until the test, which reads the fifo, kills it.
 cat >"$TMP/bin/dd" <<'MOCK'
 #!/usr/bin/env bash
 printf 'dd %s\n' "$*" >>"$MOCK_LOG"
+{ : >&9; } 2>/dev/null && echo 'fd 9 open in dd' >>"$MOCK_LOG"
 of=''
 for a in "$@"; do [[ "$a" != of=* ]] || of="${a#of=}"; done
 [[ ! -e "$MOCK_STATE/probe-fail" ]] || { echo "dd: fsync failed for '$of': Input/output error" >&2; exit 1; }
-if [[ -e "$MOCK_STATE/probe-hang" ]]; then
-  echo $$ >"$MOCK_STATE/probe-pid"
+if [[ -p "$MOCK_STATE/probe-hang" ]]; then
+  echo $$ >"$MOCK_STATE/probe-hang"
   mkfifo "$MOCK_STATE/never.$$"
   exec 3<>"$MOCK_STATE/never.$$"
   read -r -u 3 _
 fi
 cat >"$of"
 MOCK
-# sleep: the recovery's poll between two looks at the cgroups. Returns at once; with
+# sleep: the recovery's poll between two looks at the cgroups. Returns at once, after moving the fake
+# clock (date +%s, $MOCK_STATE/now-ds in tenths of a second) on by its argument (by 10 s with
+# $MOCK_STATE/slow-sleep: a loaded host, where a poll takes far longer than asked); with
 # $MOCK_STATE/exit-on-sleep-<id>, that worker's slice empties first (its process ended in the wait).
 cat >"$TMP/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$*" >>"$MOCK_LOG"
+d="$1"
+[[ ! -e "$MOCK_STATE/slow-sleep" ]] || d=10
+awk -v n="$(cat "$MOCK_STATE/now-ds")" -v d="$d" 'BEGIN { printf "%d\n", n + int(d * 10 + 0.5) }' >"$MOCK_STATE/now-ds.tmp"
+mv "$MOCK_STATE/now-ds.tmp" "$MOCK_STATE/now-ds"
 for f in "$MOCK_STATE"/exit-on-sleep-*; do
   [[ -e "$f" ]] || continue
   echo 'populated 0' >"$CG/sbx.slice/sbx-${f##*exit-on-sleep-}.slice/cgroup.events"
 done
+MOCK
+# mv: the real one; a move onto the gate (ok) first logs how many requests are still there (the
+# outcome is written before the requests it handled are removed).
+cat >"$TMP/bin/mv" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${!#}" == "$SBX_SHARED_STATE/ok" ]]; then
+  n=0
+  for f in "$SBX_SHARED_STATE"/recover-*; do [[ ! -e "$f" ]] || n=$((n + 1)); done
+  echo "ok written with $n requests left" >>"$MOCK_LOG"
+fi
+exec /bin/mv "$@"
+MOCK
+# date +%s: the fake clock. Anything else: the real date.
+cat >"$TMP/bin/date" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$*" == +%s ]]; then echo $(($(cat "$MOCK_STATE/now-ds") / 10)); exit 0; fi
+exec /bin/date "$@"
 MOCK
 chmod +x "$TMP/bin"/*
 export PATH="$TMP/bin:$PATH" MI CG MP
@@ -170,7 +210,9 @@ setup() {
   : >"$SBX_ENV_DIR/workers/w1-relay-ca.crt"
   printf '# the operator writes this from the Ceph secret\nmon:/vol %s ceph name=moca,secret=%s,ms_mode=crc,noauto 0 0\n' "$MP" "$KEY" >"$TMP/fstab"
   chmod 0600 "$TMP/fstab"
-  export SBX_SHARED_FSTAB="$TMP/fstab" SBX_SHARED_STALE_S=0 SBX_SHARED_PROBE_S=3600
+  export SBX_SHARED_FSTAB="$TMP/fstab" SBX_SHARED_STALE_S=1 SBX_SHARED_PROBE_S=30
+  unset SBX_SHARED_CUT_S SBX_SHARED_MOUNT_S
+  echo "$((NOW * 10))" >"$MOCK_STATE/now-ds"
   export SBX_MOUNT_SCRIPT="$TMP/no-such-mount-script"
   unset SBX_SHARED_RETRY_S
   : >"$MOCK_LOG"
@@ -184,6 +226,7 @@ state() { # the one state file there is
 }
 reason() { jq -r '.reason' "$SBX_SHARED_STATE/$1"; }
 line_of() { { grep -n -F -- "$1" "$MOCK_LOG" || true; } | head -1 | cut -d: -f1; }
+no_fd9() { ! grep -q '^fd 9 open' "$MOCK_LOG" || fail "a child that can hang held the state lock: $(grep '^fd 9' "$MOCK_LOG")"; }
 requests_left() { local f n=0; for f in "$SBX_SHARED_STATE"/recover-*; do [[ ! -e "$f" ]] || n=$((n + 1)); done; echo "$n"; }
 
 # --- a full recovery ------------------------------------------------------------------------------
@@ -210,12 +253,14 @@ last_stop="$(grep -n 'systemctl stop' "$MOCK_LOG" | tail -1 | cut -d: -f1)"
 ! grep -q 'gate open at' "$MOCK_LOG" || fail "the gate was still open at the cut or the mount: $(cat "$MOCK_LOG")"
 grep -qxF 'recovering at cut' "$MOCK_LOG" || fail 'recovering was not written before the cut'
 [[ "$(requests_left)" == 0 ]] || fail "the handled requests are left: $(ls "$SBX_SHARED_STATE")"
+grep -qxF 'ok written with 2 requests left' "$MOCK_LOG" || fail "the requests were removed before the outcome was written: $(grep '^ok written' "$MOCK_LOG")"
 grep -q '^dd .*of='"$SBX_SHARED"'/.probe-host-1-agent .*conv=fsync' "$MOCK_LOG" || fail "no write+fsync probe under the shared root: $(cat "$MOCK_LOG")"
 [[ ! -e "$SBX_SHARED/.probe-host-1-agent" ]] || fail 'the probe file was left'
 grep -q '"sharedRoot":"cut".*"rc":"32"' "$TMP/out" || fail "a busy cut (32) is not logged as the abort sent: $(cat "$TMP/out")"
 grep -q '"sharedRoot":"ok"' "$TMP/out" || fail "no ok line: $(cat "$TMP/out")"
 ! grep -q '"sharedRoot":"error"' "$TMP/out" || fail "a busy cut was logged as an error: $(cat "$TMP/out")"
 while IFS= read -r l; do jq -e . >/dev/null 2>&1 <<<"$l" || fail "an output line is not JSON: $l"; done <"$TMP/out"
+no_fd9
 pass 'a recovery cuts first (a busy 32 is the abort sent), stops the shared workers, detaches the old mounts, mounts noshare, probes and opens the gate last'
 
 # The key: in the fstab only, never in an argv or an output line.
@@ -225,17 +270,18 @@ pass 'the key never reaches an argv or the output'
 # --- the wait -------------------------------------------------------------------------------------
 # A worker still running after its stop, which ends within the bound.
 setup
-export SBX_SHARED_STALE_S=600 # never reached: the fake sleep ends the process at the first poll
+export SBX_SHARED_STALE_S=600 # never reached: the process ends at the first poll
 touch "$MOCK_STATE/stuck-w1" "$MOCK_STATE/exit-on-sleep-w1"
 sr recover || fail "recover exited $?"
 [[ "$(state)" == ok ]] || fail "a process that ended within the bound did not reach ok: $(state) $(cat "$TMP/out")"
 grep -q '^sleep ' "$MOCK_LOG" || fail 'the recovery did not wait for the process'
 pass 'a worker process that ends within the bound: recovery waits for it, then reaches ok'
 
-# One that outlives it.
+# One that outlives it: the wait ends when the (fake) clock passes the bound, however few polls.
 setup
 touch "$MOCK_STATE/stuck-w2"
 sr recover || fail "recover exited $?"
+[[ "$(grep -c '^sleep ' "$MOCK_LOG")" -le 10 ]] || fail "the wait was not bounded by the clock: $(grep -c '^sleep ' "$MOCK_LOG") polls for 1 s"
 [[ "$(state)" == stale ]] || fail "a process left at the bound is not stale: $(state)"
 [[ "$(reason stale)" == *processes_left* && "$(reason stale)" == *sbx-worker@w2.service* ]] ||
   fail "the stale reason does not name the unit: $(reason stale)"
@@ -243,7 +289,13 @@ sr recover || fail "recover exited $?"
 ! grep -q '^mount ' "$MOCK_LOG" && ! grep -q '^umount -l' "$MOCK_LOG" || fail 'a stale recovery detached or mounted'
 [[ ! -e "$SBX_SHARED_STATE/ok" ]] || fail 'ok was written on stale'
 [[ "$(requests_left)" == 0 ]] || fail 'a stale recovery left its requests (the path unit would fire again)'
-pass 'a process left at the bound: stale, naming the unit; nothing detached or mounted, no ok'
+# On a loaded host a poll takes far longer than asked: the bound is the clock's, not a poll count.
+setup
+export SBX_SHARED_STALE_S=30
+touch "$MOCK_STATE/stuck-w2" "$MOCK_STATE/slow-sleep"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == stale && "$(grep -c '^sleep ' "$MOCK_LOG")" -le 3 ]] || fail "the wait counted polls, not time: $(state), $(grep -c '^sleep ' "$MOCK_LOG") polls of 10 s for a 30 s bound"
+pass 'a process left at the bound: stale, naming the unit; nothing detached or mounted, no ok; the bound is measured by the clock'
 
 # The agent's --once run holding the dist lock is a writer too.
 setup
@@ -266,6 +318,68 @@ grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail 'the jail bind of th
 grep -qxF "mount -i -T $TMP/fstab -o noshare $MP" "$MOCK_LOG" || fail "no mount at the fstab's point: $(cat "$MOCK_LOG")"
 pass 'a cut that really unmounted: the old binds are detached and the root mounted at the configured point'
 
+# --- what the detach takes: the old superblock's mounts only -------------------------------------
+# A pod's token tmpfs and another cluster's ceph mount that were given the same number (freed numbers
+# are reused at once), and a jail bind whose point has a space (mountinfo writes \040).
+setup
+mkdir -p "$TMP/pods/a b"
+{
+  echo "103 1 0:947 / $TMP/pods/token rw - tmpfs tmpfs rw,size=1024k"
+  echo "104 1 0:947 / $TMP/other rw - ceph other:/vol rw,name=x,secret=<hidden>"
+  echo "105 100 0:947 /shared/workspaces/w2 $TMP/jail/w2\\040x/root rw - ceph mon:/vol rw,name=moca,secret=<hidden>"
+} >>"$MI"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok ]] || fail "$(state) $(cat "$TMP/out")"
+! grep -q "umount -l $TMP/pods/token" "$MOCK_LOG" || fail 'a foreign tmpfs on the reused number was detached'
+! grep -q "umount -l $TMP/other" "$MOCK_LOG" || fail "another source's mount on the same number was detached"
+grep -qxF "umount -l $TMP/jail/w2 x/root" "$MOCK_LOG" || fail "the escaped jail point was not detached, decoded: $(grep '^umount -l' "$MOCK_LOG")"
+pass "the detach takes the old superblock's mounts only (its number, a network type, its source), decoding mountinfo's escapes; a foreign mount on the reused number is left alone"
+
+# The worker's own cut really unmounted: the root is gone before recovery starts, its jail binds are
+# left. They are found by the source (the fstab's), and the foreign tmpfs is still left alone.
+setup
+awk -v p="$MP" '$5 != p' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"
+echo "103 1 0:947 / $TMP/pods/token rw - tmpfs tmpfs rw,size=1024k" >>"$MI"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok ]] || fail "$(state) $(cat "$TMP/out")"
+! grep -q '^umount -f' "$MOCK_LOG" || fail 'a cut with nothing mounted'
+grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail "the old jail bind was left when the root was already gone: $(cat "$MOCK_LOG")"
+! grep -q "umount -l $TMP/pods/token" "$MOCK_LOG" || fail 'a foreign tmpfs was detached'
+pass "with the root already unmounted (the worker's cut), the old superblock's jail binds are still detached, by their source"
+
+# A filesystem that is not a network one holds SBX_SHARED: nothing is cut or detached there.
+setup
+awk -v p="$MP" '$5 != p && $5 !~ /jail/' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"
+echo "100 1 253:5 / $MP rw - xfs /dev/sdb1 rw" >>"$MI"
+sr recover || fail "recover exited $?"
+! grep -q "^umount" "$MOCK_LOG" || fail "a local filesystem holding SBX_SHARED was cut or detached: $(grep '^umount' "$MOCK_LOG")"
+pass 'a local filesystem holding SBX_SHARED is never cut or detached'
+
+# --- a cut that did not answer 0 or 32 --------------------------------------------------------------
+setup
+echo 1 >"$MOCK_STATE/cut-rc"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == stale && "$(reason stale)" == cut_failed* ]] || fail "a cut that failed (1): $(state)"
+grep -q '^systemctl stop --no-block sbx-worker@w1' "$MOCK_LOG" || fail 'the writers were not stopped after a failed cut'
+! grep -q '^mount \|^umount -l' "$MOCK_LOG" || fail 'a failed cut was followed by a detach or a mount'
+setup
+export SBX_SHARED_CUT_S=0
+mkfifo "$MOCK_STATE/cut-hang"
+sr recover || fail "recover exited $?"
+read -r pid <"$MOCK_STATE/cut-hang" && kill "$pid"
+[[ "$(state)" == stale && "$(reason stale)" == cut_failed* ]] || fail "a cut that hung: $(state)"
+no_fd9
+pass 'a cut that fails (not 0 or 32) or hangs past its bound is stale, cut_failed, never ok; the hung cut holds no lock'
+
+# --- the lock -------------------------------------------------------------------------------------
+setup
+touch "$MOCK_STATE/locked-9"
+sr recover || fail "recover exited $?"
+[[ -z "$(state)" && "$(requests_left)" == 1 ]] || fail "a recovery that could not take the lock acted: $(state)"
+! grep -q '^umount' "$MOCK_LOG" || fail 'cut without the lock'
+grep -q '^flock -w ' "$MOCK_LOG" || fail "recover's lock wait is not bounded: $(grep '^flock' "$MOCK_LOG")"
+pass "recover waits a bounded time for the lock, and without it acts on nothing and keeps the requests (the path unit fires again)"
+
 # --- the fresh mount ------------------------------------------------------------------------------
 setup
 touch "$MOCK_STATE/mount-fail"
@@ -284,10 +398,11 @@ pass 'a fresh mount failing its write+fsync probe: stale, probe_failed (same 0:9
 # A probe that never returns: the bound (0 here: fired by the first look) abandons it, the run ends.
 setup
 export SBX_SHARED_PROBE_S=0
-touch "$MOCK_STATE/probe-hang"
+mkfifo "$MOCK_STATE/probe-hang"
 sr recover || fail "recover exited $?"
-[[ -f "$MOCK_STATE/probe-pid" ]] && kill "$(cat "$MOCK_STATE/probe-pid")" 2>/dev/null || true
+read -r pid <"$MOCK_STATE/probe-hang" && kill "$pid"
 [[ "$(state)" == stale && "$(reason stale)" == probe_failed* ]] || fail "a hanging probe: $(state)"
+no_fd9
 pass 'a hanging probe is abandoned at its bound and the run still ends: stale, probe_failed'
 
 # The provisioner mounted first (its 300 s loop, guarded by mountpoint -q): accepted only by the probe.
@@ -332,13 +447,31 @@ grep -q "^umount -f $MP" "$MOCK_LOG" && grep -q '^systemctl stop' "$MOCK_LOG" ||
 ! grep -q '^mount ' "$MOCK_LOG" || fail 'mounted with no config'
 pass 'no SBX_SHARED_FSTAB and no script: cut, stop and wait, then unreachable, no_mount_config'
 
-# --- refusals: exit 2, nothing cut ------------------------------------------------------------------
+# --- refusals: exit 2, nothing cut; recover closes the gate and drops the requests ----------------
 setup
+echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"
 chmod 0644 "$TMP/fstab"
 rc=0; sr recover || rc=$?
 [[ "$rc" == 2 ]] || fail "an fstab of mode 0644 was not exit 2 ($rc)"
 ! grep -q '^umount\|^systemctl\|^mount' "$MOCK_LOG" || fail "a refused fstab still cut: $(cat "$MOCK_LOG")"
 ! grep -q "$KEY" "$TMP/out" || fail 'the refusal printed the key'
+[[ "$(state)" == unreachable && "$(reason unreachable)" == bad_setting* ]] || fail "a bad setting on recover left the gate: $(state)"
+[[ "$(requests_left)" == 0 ]] || fail 'a bad setting on recover left the requests (the path unit would fire until its start limit)'
+setup
+echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"
+chmod 0644 "$TMP/fstab"
+rc=0; sr check || rc=$?
+[[ "$rc" == 2 && "$(state)" == ok ]] || fail "a bad setting on check: exit $rc, state $(state) (want 2, untouched)"
+# An fstab whose point holds SBX_SHARED but is not the mount that does (a ceph mount deeper down).
+setup
+printf 'mon:/vol %s ceph name=moca,secret=%s,noauto 0 0\n' "$TMP" "$KEY" >"$TMP/fstab"
+rc=0; sr recover || rc=$?
+[[ "$rc" == 2 ]] || fail "an fstab whose point is not the mount holding SBX_SHARED was not exit 2 ($rc)"
+! grep -q '^umount' "$MOCK_LOG" || fail 'cut'
+setup
+printf 'srv:/export %s nfs4 rw,noauto 0 0\n' "$MP" >"$TMP/fstab"
+rc=0; sr recover || rc=$?
+[[ "$rc" == 2 ]] || fail "an nfs fstab entry (noshare is ceph's) was not exit 2 ($rc)"
 setup
 printf 'mon:/vol %s/elsewhere ceph name=moca,secret=%s,noauto 0 0\n' "$TMP" "$KEY" >"$TMP/fstab"
 rc=0; sr recover || rc=$?
@@ -349,14 +482,16 @@ printf 'a %s ceph x 0 0\nb %s ceph y 0 0\n' "$MP" "$MP" >"$TMP/fstab"
 rc=0; sr recover || rc=$?
 [[ "$rc" == 2 ]] || fail "an fstab of two lines was not exit 2 ($rc)"
 setup
-rc=0; SBX_SHARED_STALE_S=601 sr recover || rc=$?
-[[ "$rc" == 2 ]] || fail "SBX_SHARED_STALE_S=601 was not exit 2 ($rc)"
+for v in SBX_SHARED_STALE_S=601 SBX_SHARED_STALE_S=0 SBX_SHARED_PROBE_S=31 SBX_SHARED_CUT_S=31 SBX_SHARED_MOUNT_S=121 SBX_HOST_ID=Bad_Host; do
+  rc=0; env "$v" "$BASH" "$SCRIPT" recover >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "$v was not exit 2 ($rc)"
+done
 rc=0; SBX_SHARED='rel/path' sr recover || rc=$?
 [[ "$rc" == 2 ]] || fail "a relative SBX_SHARED was not exit 2 ($rc)"
 rc=0; sr nonsense || rc=$?
 [[ "$rc" == 2 ]] || fail "an unknown mode was not exit 2 ($rc)"
 ! grep -q '^umount' "$MOCK_LOG" || fail 'a refusal cut'
-pass 'an fstab not 0600 or own, of more than one line, or whose point does not hold SBX_SHARED, and bad settings: exit 2, nothing cut'
+pass 'an fstab not 0600 or own, of more than one line, not ceph, or whose point is not the mount holding SBX_SHARED, and bad settings: exit 2, nothing cut; on recover the gate closed (unreachable, bad_setting) and the requests dropped; on check the state untouched'
 
 # --- stale is for a reboot ------------------------------------------------------------------------
 setup
@@ -394,7 +529,7 @@ pass 'check: unreachable with a mount that now works gives ok'
 
 setup
 rm -f "$SBX_SHARED_STATE"/recover-*
-echo '{"since":7,"reason":"fence: w1"}' >"$SBX_SHARED_STATE/recovering"
+echo "{\"since\":$NOW,\"reason\":\"fence: w1\"}" >"$SBX_SHARED_STATE/recovering"
 touch "$MOCK_STATE/recover-active"
 sr check || fail "check exited $?"
 [[ "$(state)" == recovering ]] || fail "recovering with its unit active was recomputed: $(state)"
@@ -406,6 +541,19 @@ rm -f "$SBX_SHARED_STATE/recover-w2"
 sr check || fail "check exited $?"
 [[ "$(state)" == ok ]] || fail "recovering with no request and no unit active was not recomputed: $(state)"
 pass 'check: recovering is left while its unit runs or a request waits; with neither (a recovery died), recomputed'
+
+# A recovery whose state is older than its bound (its unit stuck, deactivating on a child in D state):
+# stale, whether or not the lock is free.
+for lock in free held; do
+  setup
+  rm -f "$SBX_SHARED_STATE"/recover-*
+  echo '{"since":1,"reason":"fence: w1"}' >"$SBX_SHARED_STATE/recovering"
+  touch "$MOCK_STATE/recover-active"
+  [[ "$lock" == free ]] || touch "$MOCK_STATE/locked-9"
+  sr check || fail "check exited $?"
+  [[ "$(state)" == stale && "$(reason stale)" == recovery_stuck* ]] || fail "an old recovering ($lock lock): $(state)"
+done
+pass 'check: a recovering state older than the recovery bound is stale, recovery_stuck'
 
 # Gone (the mount is absent), no shared process left: unreachable, and a request for the host
 # namespace's unit to mount it (check runs in the agent's private mount namespace), once per retry.
