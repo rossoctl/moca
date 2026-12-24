@@ -1474,6 +1474,13 @@ func (v *firecrackerVM) Resume(ctx context.Context) error {
 	resumeErr := fc.Resume(ctx)
 	phVMResume = time.Since(phaseStart)
 	if resumeErr != nil {
+		// Restore's rule for the load: only Firecracker's own refusal (a fault_message) is the
+		// snapshot's (ErrSnapshotResume). No answer is a VMM the host killed after the load (a
+		// cgroup or OOM kill), which -probe-restore must not turn into a bar on the build.
+		var refusal *fcRefusal
+		if errors.As(resumeErr, &refusal) {
+			resumeErr = MarkSnapshotResume(resumeErr)
+		}
 		return fmt.Errorf("firecracker: resume %s: %w", v.id, resumeErr)
 	}
 

@@ -27,6 +27,7 @@ import (
 type probeLauncher struct {
 	*vmpool.FakeLauncher
 	restoreErr error
+	resumeErr  error         // when set, every VM's Resume fails with it
 	runExit    int32         // when non-zero, every VM's command exits with it
 	running    chan struct{} // when set, Run closes it and then waits for its context
 
@@ -53,6 +54,13 @@ func (l *probeLauncher) Restore(ctx context.Context, req vmpool.RestoreRequest) 
 type probeVM struct {
 	vmpool.VM
 	lc *probeLauncher
+}
+
+func (v *probeVM) Resume(ctx context.Context) error {
+	if v.lc.resumeErr != nil {
+		return v.lc.resumeErr
+	}
+	return v.VM.Resume(ctx)
 }
 
 func (v *probeVM) Run(ctx context.Context, c vmpool.Command, out vmpool.Sink) (vmpool.Result, error) {
@@ -479,6 +487,18 @@ func TestProbeRestoreReportsAFailedRestore(t *testing.T) {
 		r := runProbeCase(t, probeCase{lc: lc})
 		wantCode(t, r, probeHostFailed, setup)
 	}
+}
+
+// A failed resume follows the load's rule: Firecracker refusing it (the launcher marks it,
+// vmpool.ErrSnapshotResume) is exit 4; a resume the VMM never answered (a VMM the host killed
+// after the load) is exit 5, as a load with no answer is.
+func TestProbeRestoreReportsAFailedResume(t *testing.T) {
+	lc := newProbeLauncher()
+	lc.resumeErr = vmpool.MarkSnapshotResume(errors.New("fcapi: PATCH /vm: Failed to resume vCPUs (status 400)"))
+	wantCode(t, runProbeCase(t, probeCase{lc: lc}), probeIncompatible, "Failed to resume vCPUs")
+	lc = newProbeLauncher()
+	lc.resumeErr = errors.New("firecracker: resume vm-1: fcapi: PATCH /vm: EOF")
+	wantCode(t, runProbeCase(t, probeCase{lc: lc}), probeHostFailed, "PATCH /vm: EOF")
 }
 
 func TestProbeRestoreReportsAFailedCommand(t *testing.T) {

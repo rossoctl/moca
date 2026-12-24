@@ -36,11 +36,19 @@ var ErrClosed = errors.New("vmpool: closed")
 // with MarkSnapshotLoad; errors.Is matches the mark. Probe reads it (ErrProbeSnapshot).
 var ErrSnapshotLoad = errors.New("vmpool: snapshot load failed")
 
+// ErrSnapshotResume marks a Resume failure in the restored VM's own resume, by the rule
+// ErrSnapshotLoad follows: Firecracker refusing the resume with a fault_message. Not a resume
+// with no answer (a VMM the host killed after the load, a cgroup or OOM kill), nor the vsock
+// dial and workspace mount after it, which a host's kill fails as readily as a guest fault.
+// A launcher marks it with MarkSnapshotResume. Probe reads it (ErrProbeSnapshot).
+var ErrSnapshotResume = errors.New("vmpool: snapshot resume failed")
+
 // ErrProbeSnapshot marks a Probe failure the snapshot's restore on this host is to blame
-// for, within the probe's own deadline: its load (ErrSnapshotLoad), its resume, or the
-// guest's `true` (no answer, or a non-zero exit). Every other Probe failure is unmarked: the
-// pool closed, a restore's setup on the host (see ErrSnapshotLoad), or the probe's deadline
-// (ErrProbeDeadline), none of which says anything about the snapshot. -probe-restore maps
+// for, within the probe's own deadline: its load (ErrSnapshotLoad), its resume
+// (ErrSnapshotResume), or the guest's `true` (no answer, or a non-zero exit). Every other Probe
+// failure is unmarked: the pool closed, a restore's setup on the host (see ErrSnapshotLoad), a
+// resume the VMM never answered or the mount after it (see ErrSnapshotResume), or the probe's
+// deadline (ErrProbeDeadline), none of which says anything about the snapshot. -probe-restore maps
 // only a marked failure to "this snapshot does not restore here".
 var ErrProbeSnapshot = errors.New("vmpool: the snapshot did not restore and run")
 
@@ -61,6 +69,15 @@ func MarkSnapshotLoad(err error) error {
 		return nil
 	}
 	return &markedError{err: err, mark: ErrSnapshotLoad}
+}
+
+// MarkSnapshotResume marks err as a failure of the snapshot's resume (ErrSnapshotResume), its
+// message unchanged. nil stays nil.
+func MarkSnapshotResume(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &markedError{err: err, mark: ErrSnapshotResume}
 }
 
 // ErrShortResponse means the guest closed, or the connection cut, before an explicit
