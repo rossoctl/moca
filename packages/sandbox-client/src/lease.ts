@@ -221,6 +221,17 @@ export function hhmm(atUnixMs: number): string {
 export function leaseNotice(ev: LeaseEvent, nowMs: number): string | undefined {
   switch (ev.state) {
     case 'end':
+      if (ev.reason === 'host_moved') {
+        // A crash takeover (host failover §7): the files are the shared root's as of the last
+        // end, never more, and the guest's state is gone with the host.
+        const who = ev.processes.length > 0 ? ` Stopped: ${ev.processes.join(', ')}.` : '';
+        return (
+          `[sandbox] the sandbox's host went away (host_moved, ${hhmm(ev.atUnixMs)}); ` +
+          'it now runs on another host. /tmp, installs outside /workspace and background ' +
+          "processes are gone. Files are kept as of the session's last end." +
+          who
+        );
+      }
       return (
         `[sandbox] guest restarted (${ev.reason}, ${hhmm(ev.atUnixMs)}): ` +
         '/tmp, installs outside /workspace and background processes are gone' +

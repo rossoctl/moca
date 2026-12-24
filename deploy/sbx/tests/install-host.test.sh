@@ -115,7 +115,10 @@ for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_HINTS=On' 'SH_LEASE_HINTS=Shadow' 'SH_LEASE_HINTS=1' 'SH_LEASE_HINTS= ' 'SH_LEASE_HINTS=' \
   'SH_LEASE_TIMING=' 'SH_LEASE_TIMING=waiting:120' 'SH_LEASE_TIMING=after_turn:0' 'SH_LEASE_TIMING=after_turn:86401' \
   'SH_LEASE_TIMING=after_turn:60,' 'SH_LEASE_TIMING=after_turn:60,after_turn:61' 'SH_LEASE_TIMING=after_turn:60,in_turn:off' \
-  'SH_LEASE_TIMING=after_turn:60,idle:30' 'SH_LEASE_TIMING=after_turn:60;waiting:120'; do
+  'SH_LEASE_TIMING=after_turn:60,idle:30' 'SH_LEASE_TIMING=after_turn:60;waiting:120' \
+  'SH_WORKER_SELF_FENCE_SECONDS=' 'SH_WORKER_SELF_FENCE_SECONDS=0' 'SH_WORKER_SELF_FENCE_SECONDS=1m' 'SH_WORKER_SELF_FENCE_SECONDS=060' \
+  'SH_WORKER_SELF_FENCE_SECONDS=-3' 'SH_WORKER_SELF_FENCE_SECONDS=+60' 'SH_WORKER_SELF_FENCE_SECONDS=9223372037' 'SH_WORKER_SELF_FENCE_SECONDS= ' \
+  'SH_EXEC_FSYNC_SECONDS=' 'SH_EXEC_FSYNC_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=1.5' 'SH_EXEC_FSYNC_SECONDS=99999999999999999'; do
   : >"$MOCK_LOG"
   # The bad line last: env_value takes the last one, so it overrides the valid idle before it.
   ! bash "$INSTALL" "$(bundle sbx_bad $'SH_WORKSPACE_IDLE=216h\n'"$extra"$'\n')" --snapshot default >"$TMP/out" 2>&1 || fail "accepted $extra"
@@ -141,12 +144,12 @@ grep -q 'SH_LEASE_CACHE_DROP_S in .* must be a whole number of seconds, 0 (off) 
   fail 'accepted a cache drop ceiling below 30 s'
 grep -q 'SH_LEASE_CACHE_DROP_CEILING_S in .* must be a whole number of seconds, 30-86400' "$TMP/out" ||
   fail "the cache drop ceiling refusal does not name 30-86400: $(cat "$TMP/out")"
-pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (without printing it), a missing or bad idle, a bad or too large (#907) image size, idle ceiling, cache drop, cache drop ceiling or page order'
+pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (without printing it), a missing or bad idle, a bad or too large (#907) image size, idle ceiling, cache drop, cache drop ceiling, page order or fence term'
 
 # py312 has a template record (template-build.sh's); default has none.
 mkdir -p "$SBX_SRV/templates" && printf '{\n  "schema": "moca-sbx-template/1",\n  "id": "py312",\n  "worker": "sbx_py312"\n}\n' >"$SBX_SRV/templates/py312.json"
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_default'
-bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=on\nSH_LEASE_TIMING=after_turn:60,waiting:120\n')" --snapshot py312 --budget-mb 8192 \
+bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=on\nSH_LEASE_TIMING=after_turn:60,waiting:120\nSH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=9223372036\n')" --snapshot py312 --budget-mb 8192 \
   >"$TMP/out" 2>&1 || fail 'install sbx_py312'
 
 A="$SBX_ENV_DIR/workers/sbx_default.env" B="$SBX_ENV_DIR/workers/sbx_py312.env"
@@ -177,6 +180,11 @@ grep -qx 'SH_LEASE_HINTS=on' "$B" || fail "$B: SH_LEASE_HINTS is not the bundle'
 [[ "$(grep -c '^SH_LEASE_HINTS=' "$B")" == 1 ]] || fail "$B: SH_LEASE_HINTS written twice"
 ! grep -q '^SH_LEASE_TIMING=' "$A" || fail "$A: SH_LEASE_TIMING written without one in the bundle"
 grep -qx 'SH_LEASE_TIMING=after_turn:60,waiting:120' "$B" || fail "$B: SH_LEASE_TIMING is not the bundle's"
+# The fence terms (host failover): the bundle's when set (the largest value the worker takes too),
+# none otherwise, so the worker keeps its defaults.
+! grep -q '^SH_WORKER_SELF_FENCE_SECONDS=\|^SH_EXEC_FSYNC_SECONDS=' "$A" || fail "$A: a fence term written without one in the bundle"
+[[ "$(grep -c '^SH_WORKER_SELF_FENCE_SECONDS=90$' "$B")" == 1 ]] || fail "$B: SH_WORKER_SELF_FENCE_SECONDS is not the bundle's 90, once"
+[[ "$(grep -c '^SH_EXEC_FSYNC_SECONDS=9223372036$' "$B")" == 1 ]] || fail "$B: SH_EXEC_FSYNC_SECONDS is not the bundle's, once"
 [[ "$(grep -c '^SH_WORKSPACE_IDLE=' "$B")" == 1 ]] || fail "$B: SH_WORKSPACE_IDLE written twice"
 grep -qx 'SH_SNAPSHOT_IMAGE=py312' "$B" || fail 'snapshot not set'
 grep -qx 'SH_MAX_COMMITTED_MB=8192' "$B" || fail 'budget not set'
@@ -1566,7 +1574,15 @@ bash "$INSTALL" --agent "$(abundle $'SH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=s
 grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$E" || fail "an --agent bundle's SH_LEASE_FPR_ORDER did not reach the worker env"
 grep -qx 'SH_LEASE_HINTS=shadow' "$E" || fail "an --agent bundle's SH_LEASE_HINTS did not reach the worker env"
 grep -qx 'SH_LEASE_TIMING=after_turn:off' "$E" || fail "an --agent bundle's SH_LEASE_TIMING did not reach the worker env"
-pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults (page order included), both manifest lines, not enabled for boot, no wait'
+! grep -q '^SH_WORKER_SELF_FENCE_SECONDS=\|^SH_EXEC_FSYNC_SECONDS=' "$E" || fail 'an --agent bundle without fence terms wrote one into the worker env'
+# The fence terms in worker-defaults.env are worker defaults (#1453 review): accepted, and in the
+# worker env the unit reads, where the host agent's fence report reads them too.
+bash "$INSTALL" --agent "$(abundle $'SH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=20\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+  fail "--agent re-install with the fence terms in the defaults: $(cat "$TMP/out")"
+grep -qx 'SH_WORKER_SELF_FENCE_SECONDS=90' "$E" || fail "an --agent bundle's SH_WORKER_SELF_FENCE_SECONDS did not reach the worker env"
+grep -qx 'SH_EXEC_FSYNC_SECONDS=20' "$E" || fail "an --agent bundle's SH_EXEC_FSYNC_SECONDS did not reach the worker env"
+grep -qx "agent-installed $W $(sha256 "$TMP/hostagent/worker-defaults.env")" "$SBX_ENV_DIR/manifest" || fail 'the agent-installed line is not the digest of the defaults with the fence terms'
+pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults (page order and fence terms included), both manifest lines, not enabled for boot, no wait'
 
 # arefuse WHAT WANT ARGS...: exit 1, saying WANT, with no systemctl call and no file under $SBX_ENV_DIR
 # or $SBX_UNIT_DIR added, removed or changed (the manifest included).
@@ -1632,6 +1648,10 @@ abundle 'SH_WORKSPACE_IDLE=9d'$'\n' >/dev/null
 arefuse 'defaults with SH_WORKSPACE_IDLE=9d' "SH_WORKSPACE_IDLE in $TMP/hostagent/worker-defaults.env" "${args[@]}"
 abundle 'SH_LEASE_IDLE_CEILING_S=299'$'\n' >/dev/null
 arefuse 'defaults with SH_LEASE_IDLE_CEILING_S=299' "SH_LEASE_IDLE_CEILING_S in $TMP/hostagent/worker-defaults.env" "${args[@]}"
+for extra in 'SH_WORKER_SELF_FENCE_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=30s' 'SH_EXEC_FSYNC_SECONDS='; do
+  abundle "$extra"$'\n' >/dev/null
+  arefuse "defaults with $extra" "${extra%%=*} in $TMP/hostagent/worker-defaults.env" "${args[@]}"
+done
 abundle >/dev/null; rm "$TMP/hostagent/worker-defaults.env"
 arefuse 'a host bundle with no worker-defaults.env' "no $TMP/hostagent/worker-defaults.env" "${args[@]}"
 abundle >/dev/null; printf 'not a cert\n' >"$TMP/hostagent/relay-ca.crt"

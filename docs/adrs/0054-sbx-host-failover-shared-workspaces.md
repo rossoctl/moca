@@ -62,8 +62,9 @@ Facts that shape the choice:
    timeouts are filesystem-wide and read with moca's own Ceph credential; the control plane keeps
    each host's last report and uses the largest, including the failed host's. Measured:
    about 60 s (`session_timeout`) with another client waiting for its caps, within 1–3 s of a
-   contending open after that, and 109 s with no contention. The target is about 190 s, counting the worker's lag in noticing
-   the detach and the fence's own flush bound; the default stays 330 s (`session_autoclose`) until a frozen-client run confirms it. Workers fence themselves
+   contending open after that, and 109 s with no contention. The target is about 220 s, counting the worker's lag in noticing
+   the detach, its in-flight Execs' fsync bound (the self-fence timer starts only after it) and the
+   fence's own flush bound; the default stays 330 s (`session_autoclose`) until a frozen-client run confirms it. Workers fence themselves
    on losing the relay or their shared storage, and fail an exec whose fsync exceeds a bound below
    `session_timeout`, because an fsync that spans an eviction can report success for lost data. A
    worker writes no shared state before it has attached with a current epoch. A planned drain
@@ -88,6 +89,17 @@ Facts that shape the choice:
   failover is on.
 - `T_fence` depends on the cluster's Ceph settings. Failover is off on a host that can't report them,
   or that reports blocklisting off.
+- Two open risks, until plan 4b, in one partition: a host that keeps CephFS but loses both the
+  relay and the control plane. Its kernel can keep writing back dirty pages after a `syncfs` that
+  timed out, and a host that froze and thaws into that partition before its Ceph session is
+  auto-closed self-fences only after the thaw, past the move. Either can write to a workspace
+  another host now serves, so a deployment where that partition is possible should not rely on
+  `SH_FAILOVER` (spec §6.4).
+- The relay must be upgraded before the control plane's failover is turned on: only a relay with
+  the 60 s live-lost drop makes a lapsed live marker mean the old worker stopped. Its live writes
+  mark the ownership record, and a build without the mark does not move (`relay_too_old`). That
+  drop is armed whenever the relay checks epochs, so a Redis stall over 60 s ends checked attaches
+  and their in-flight Execs even with the control plane's failover off (the safe direction).
 - Not decided here: live migration, shared golden snapshots, running one build on several hosts at
   once, and failover for the container tier.
 
@@ -98,7 +110,7 @@ Facts that shape the choice:
 - **Rebuild templates on every host.** Each host would get a new build id and worker id, so failover
   would have to rewrite every sandbox record, and the hosts' builds could drift apart.
 - **Evict the dead client through Ceph.** The eviction would be immediate, so takeover would wait
-  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 190 s,
+  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 220 s (330 s at the default),
   but moca would need Ceph administrator credentials.
 - **Accept losing the page-cache window** (up to about 30 s of finished commands' writes on a
   crash). The measured fsync cost made durability cheap enough to take for per-Exec execs. For

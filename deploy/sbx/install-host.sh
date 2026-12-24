@@ -26,7 +26,8 @@
 # minimum when that is larger (a guest over 2357 MiB), and the install says which.
 #
 # A re-install restarts the worker, and a restart ends what it runs: the reaper kills every VM in its
-# slice, and the next start ends every open lease as worker_restart. So a re-install of an active
+# slice, and the next start ends every open lease as worker_restart (host_moved when a worker on
+# another host adopts a shared lease it did not open). So a re-install of an active
 # worker that is busy -- a populated pool-N cgroup in its slice ($SBX_CGROUP_ROOT/sbx.slice/sbx-<id>.slice,
 # default /sys/fs/cgroup) or a lease state file with an open lease in its workspace root's
 # .lease-state -- is refused before anything is written, with what it found (#1066). --force
@@ -84,7 +85,8 @@
 # DIR is the host bundle (the agent passes /etc/sbx/host-agent): worker-defaults.env holds the
 # deployment's worker settings, exactly RELAY_ADDR, RELAY_TLS, SH_WORKSPACE_IDLE, SH_WORKSPACE_IMAGE_MB,
 # SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S, SH_LEASE_CACHE_DROP_CEILING_S, SH_LEASE_FPR_ORDER
-# and, when set, SH_LEASE_HINTS and SH_LEASE_TIMING (any other line, a SANDBOX_TOKEN or SANDBOX_ID
+# and, when set, SH_LEASE_HINTS, SH_LEASE_TIMING, SH_WORKER_SELF_FENCE_SECONDS and
+# SH_EXEC_FSYNC_SECONDS (any other line, a SANDBOX_TOKEN or SANDBOX_ID
 # included, is refused, naming the key and not its value), checked by the rules a bundle's
 # worker.env is; relay-ca.crt, if present, is the relay's CA.
 # The worker id is the template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist),
@@ -254,6 +256,8 @@ DEFAULT_CACHE_DROP_CEILING_S=1800
 DEFAULT_FPR_ORDER=4
 # SH_LEASE_HINTS: microvm-worker's default, for a bundle without the line (setup.sh writes none for off).
 DEFAULT_LEASE_HINTS=off
+# microvm-worker's maxEnvSeconds: the largest whole seconds whose Duration does not overflow.
+MAX_ENV_SECONDS=9223372036
 DEFAULT_BUDGET_MB=8192
 # The unit's own values (sbx-worker@.service: SH_STANDBY_DEPTH, SH_MEMORY_RESERVE_MB) and the VMM's
 # fixed per-VM cost outside guest RAM (vmpool.DefaultVMOverheadBytes), for check_snapshot_ram.
@@ -707,8 +711,16 @@ uninstall_egress_credentials() {
 # where a template build bounds its own two VMs (deploy/microvm/build-snapshot.sh's build-<pid>-<role>
 # cgroups). It does not by itself turn memory on for sbx.slice's children: systemd does that for a
 # child unit with memory accounting, a worker's slice or a build's own delegated scope. The slice is
-# systemd's and not delegated, so nothing else may write its cgroup.subtree_control: a later
-# daemon-reload would undo it.
+# systemd's and not delegated, so nothing else may write its cgroup.subtree_control, with one
+# exception: the host agent's copy probe (microvm-worker -probe-restore) enables memory on the chain
+# down to sbx.slice/sbx-probe.slice (a cgroup it makes itself, not a systemd unit), sbx.slice's
+# subtree_control included. That write holds: while sbx-probe.slice keeps +memory in its own
+# subtree_control (the slice outlives each probe run), the kernel refuses a later daemon-reload's
+# removal of memory from sbx.slice (EBUSY). It is safe because it changes no limit and no accounting
+# systemd relies on: it only makes memory available in sbx.slice's children, as a worker slice with
+# memory accounting already makes systemd do, and a slice holds no processes of its own for the
+# no-internal-processes rule to catch. A reload that lands inside the probe's few writes fails that
+# probe at its next write, exit 5, which the agent retries.
 install_units() {
   install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR/sbx.slice.d"
   install -m 0644 "$SCRIPT_DIR/sbx.slice" "$SBX_UNIT_DIR/sbx.slice"
@@ -891,11 +903,11 @@ remove_sampler() {
 
 # check_worker_settings ENV_FILE: the deployment's worker settings in a bundle's worker.env or the host
 # bundle's worker-defaults.env, each refused naming the setting and ENV_FILE. Sets W_ADDR, W_IDLE,
-# W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS and
-# W_LEASE_TIMING.
+# W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS, W_LEASE_TIMING,
+# W_SELF_FENCE and W_FSYNC.
 # SH_WORKSPACE_IMAGE_MB is not one: the snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
 check_worker_settings() {
-  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints timing
+  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints timing self_fence fsync key v
   addr="$(env_value RELAY_ADDR "$env")"
   [[ "$addr" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "RELAY_ADDR in $env must be host:port"
   [[ "$(env_value RELAY_TLS "$env")" == true ]] || die "RELAY_TLS in $env must be true"
@@ -946,9 +958,21 @@ check_worker_settings() {
     die "SH_LEASE_TIMING in $env must not be empty"
   [[ -z "$timing" ]] || valid_lease_timing "$timing" ||
     die "SH_LEASE_TIMING in $env must be $LEASE_TIMING_RULE"
+  # The fence terms (host failover §6.3, §6.7), as microvm-worker reads them: a positive whole number
+  # of seconds whose Duration does not overflow (its maxEnvSeconds), here without a sign or a leading
+  # zero. Absent leaves each unset, the worker's default; an empty line is refused.
+  self_fence="$(env_value SH_WORKER_SELF_FENCE_SECONDS "$env")"
+  fsync="$(env_value SH_EXEC_FSYNC_SECONDS "$env")"
+  for key in SH_WORKER_SELF_FENCE_SECONDS SH_EXEC_FSYNC_SECONDS; do
+    v="$self_fence"
+    [[ "$key" == SH_WORKER_SELF_FENCE_SECONDS ]] || v="$fsync"
+    [[ -n "$v" ]] || ! grep -q "^$key=" "$env" || die "$key in $env must not be empty"
+    [[ -z "$v" ]] || { [[ "$v" =~ ^[1-9][0-9]{0,9}$ ]] && ((v <= MAX_ENV_SECONDS)); } ||
+      die "$key in $env must be a whole number of seconds, 1-$MAX_ENV_SECONDS"
+  done
   W_ADDR="$addr" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
   W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order" W_LEASE_HINTS="$hints"
-  W_LEASE_TIMING="$timing"
+  W_LEASE_TIMING="$timing" W_SELF_FENCE="$self_fence" W_FSYNC="$fsync"
 }
 
 # check_snapshot_arg: --snapshot is given and names a directory, not a path.
@@ -1045,7 +1069,7 @@ check_shared_kept() {
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
 # CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
 # W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS,
-# W_LEASE_TIMING, W_GUEST_MB, W_RECORD and W_TEMPLATE.
+# W_LEASE_TIMING, W_SELF_FENCE, W_FSYNC, W_GUEST_MB, W_RECORD and W_TEMPLATE.
 # It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
 validate_worker() {
   local env="$BUNDLE/worker.env" id tok
@@ -1061,7 +1085,7 @@ validate_worker() {
 
 # The keys of the host bundle's worker-defaults.env (see the header): validate_worker's keys of a
 # worker.env, minus SANDBOX_ID and SANDBOX_TOKEN.
-AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS SH_LEASE_TIMING'
+AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS SH_LEASE_TIMING SH_WORKER_SELF_FENCE_SECONDS SH_EXEC_FSYNC_SECONDS'
 # A template worker's id, the relay's shape for a worker that attaches with a worker token:
 # sbx_<template id with - as _>_<12 hex>.
 TEMPLATE_WORKER_RE='^sbx_[a-z0-9_]+_[0-9a-f]{12}$'
@@ -1136,7 +1160,8 @@ check_lease_state() {
 # check_worker_idle WORKER_ID: refuses to restart an active worker that runs VMs or holds open leases
 # (see the header). VMs: the pool-N cgroups in its slice that hold a process (reap-vms.sh's test:
 # `populated 1` in cgroup.events, or a pid in cgroup.procs). Leases: the key state files
-# (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart. The host
+# (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart (or
+# host_moved, on another host that adopts them). The host
 # is read first, so an idle host asks systemd nothing; an inactive or failed unit has nothing a
 # start would not end too, but one between states (activating, deactivating, reloading) counts as active.
 # The leases are read in the workspace root (W_ROOT_BASE, check_shared): with SBX_SHARED, on the shared
@@ -1167,7 +1192,7 @@ check_worker_idle() {
   fi
   [[ -z "$SBX_SHARED" ]] ||
     shared="; $state is on the shared root (SBX_SHARED), so its open leases may be served by another host: --force restarts this worker regardless"
-  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway$shared"
+  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart, or host_moved where another host adopts them). Re-run when it is idle, or pass --force to restart it anyway$shared"
 }
 
 # clear_boot_marker WORKER_ID: deletes the worker's lease boot marker, .lease-state/.boot, before the
@@ -1262,6 +1287,9 @@ install_worker() {
       printf 'SH_LEASE_IDLE_CEILING_S=%s\nSH_LEASE_CACHE_DROP_S=%s\nSH_LEASE_CACHE_DROP_CEILING_S=%s\nSH_LEASE_FPR_ORDER=%s\nSH_LEASE_HINTS=%s\n' \
         "$ceiling" "$cache_drop" "$cache_drop_ceiling" "$fpr_order" "$hints"
       [[ -z "$W_LEASE_TIMING" ]] || printf 'SH_LEASE_TIMING=%s\n' "$W_LEASE_TIMING"
+      # The fence terms the host agent reports (host-agent.sh's fence_report), only when set.
+      [[ -z "$W_SELF_FENCE" ]] || printf 'SH_WORKER_SELF_FENCE_SECONDS=%s\n' "$W_SELF_FENCE"
+      [[ -z "$W_FSYNC" ]] || printf 'SH_EXEC_FSYNC_SECONDS=%s\n' "$W_FSYNC"
       [[ -n "$NO_EGRESS" ]] || printf 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock\n'
     } >"$SBX_ENV_DIR/workers/$id.env"
   )

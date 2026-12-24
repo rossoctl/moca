@@ -40,6 +40,7 @@ export const CP_ERROR_CODES = [
   'no_active_slot',
   'template_unavailable',
   'template_not_active',
+  'host_unavailable',
   'template_retired',
   'build_in_use',
   'worker_tokens_off',
@@ -141,6 +142,10 @@ const STATUS: Record<CpErrorCode, number> = {
   // 409: a sandbox create on a build that is not active (§6.4); its activation has started unless the
   // create said `activate: false`. Retry-After says when to try again.
   template_not_active: 409,
+  // 503 with a Retry-After: the build's host is lost and the build waits for a takeover (host
+  // failover §6.4); the body's `until` is the expected takeover time, or `stuck` why none comes.
+  // Not 409: nothing about the request is wrong, and the wait ends without the caller acting.
+  host_unavailable: 503,
   // 410 Gone: the template, or the build a reference names, is retired (§5.1); its records stay.
   template_retired: 410,
   // 409: a live sandbox still runs on the build; delete it (or let it end), then retry (§5.1).

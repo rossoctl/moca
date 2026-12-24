@@ -218,6 +218,10 @@ type Config struct {
 	// to a host-local directory: Probe runs before Adopt, and a probe workspace on the shared
 	// root is one image every starting host would mount (Probe refuses an empty one there).
 	ProbeDir string
+	// Hostname is this worker's host, recorded in a lease's open record: a lease found open at
+	// start on another host ends host_moved rather than worker_restart (host failover §7).
+	// "" = unknown, and every such lease ends worker_restart.
+	Hostname string
 	// OnStorageLost, if set, is told the reason when shared storage is lost. nil = only
 	// logged.
 	OnStorageLost func(reason string)

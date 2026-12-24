@@ -33,6 +33,15 @@ import (
 // grpc-js defaults max_send_message_length to -1, both effectively unlimited.
 const MaxRecvMsgBytes = 16 * 1024 * 1024
 
+// The client keepalive DialOptions sets: a ping after KeepaliveTime with no frame from the
+// relay, and the connection closed when KeepaliveTimeout passes without the ping's answer. Their
+// sum is how long a worker takes to notice a relay that went silent (T_detect, host failover
+// §6.4), which microvm-worker -fence-times reports.
+const (
+	KeepaliveTime    = 30 * time.Second
+	KeepaliveTimeout = 10 * time.Second
+)
+
 // DialOptions returns the options every worker connection to the relay must use.
 // It exists so tests exercise the SAME configuration production dials with: the
 // receive limit above is only meaningful if it is actually applied, and a test that
@@ -49,8 +58,8 @@ func DialOptions(creds credentials.TransportCredentials) []grpc.DialOption {
 		// keepalive enforcement policy at all, so this cannot trip a server-side
 		// GOAWAY ENHANCE_YOUR_CALM.
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                30 * time.Second,
-			Timeout:             10 * time.Second,
+			Time:                KeepaliveTime,
+			Timeout:             KeepaliveTimeout,
 			PermitWithoutStream: false,
 		}),
 	}

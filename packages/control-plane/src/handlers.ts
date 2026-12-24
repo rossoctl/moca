@@ -99,6 +99,8 @@ import { SANDBOX_HANDLERS, requireActive, resolveForUse } from './sandbox-handle
 import { MY_SETTINGS_HANDLERS } from './my-settings.js';
 import type { TemplateHost } from './host-config.js';
 import type { BuildOwners } from './build-owner.js';
+import type { HostFenceStore } from './host-fence.js';
+import type { FailoverMemory } from './failover.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
 import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
@@ -222,6 +224,15 @@ export interface CpConfig {
    * assigned (host failover §5): SH_COPY_DISK_MARGIN_GB, a non-negative whole number; default 10.
    */
   copyDiskMarginGb?: number;
+  /**
+   * Crash takeover (host failover §6.4), parsed by failoverFromEnv (main.ts): SH_FAILOVER=1 (needs
+   * SH_WORKER_TOKENS=1); unset, 0 or empty off, the hosts' fence reports still kept.
+   */
+  failover?: boolean;
+  /** Added to the largest reported fence time: SH_FAILOVER_MARGIN_SECONDS, whole; default 30. */
+  failoverMarginS?: number;
+  /** How long a live marker holds off an orphan or a move: SH_OWNER_LIVE_SECONDS; default 90. */
+  ownerLiveS?: number;
   /**
    * The relay's control listener and its release-only bearer (#338, relay-release.ts), from
    * SH_RELAY_CONTROL_URL and MOCA_RELAY_RELEASE_TOKEN. Absent, nothing is released and no record
@@ -451,6 +462,13 @@ export interface CpDeps {
   hosts?: HostRegistry;
   /** The per-build ownership records (host failover §6.2), whose epoch worker tokens carry. */
   buildOwners?: BuildOwners;
+  /** Each template host's last inventory time and fence report (host failover §6.4), in Redis. */
+  hostFence?: HostFenceStore;
+  /**
+   * The failover sweep's memory (failover.ts): each build's last wait or stuck decision, for
+   * readiness and the mint's 503. In memory: the next tick after a restart recomputes it.
+   */
+  failover?: FailoverMemory;
   /**
    * The limits an admin narrowed per template host (#1210, host-limits.ts), opened with
    * `provenance`: absent without SH_PROVENANCE_DIR, and then each host uses its own limits.

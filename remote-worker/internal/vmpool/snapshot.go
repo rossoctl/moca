@@ -456,7 +456,10 @@ func (p *pool) Probe(ctx context.Context) error {
 		_ = removeWorkspace(dir)
 	}()
 	if err := vm.Resume(ctx); err != nil {
-		return fail(fmt.Errorf("startup probe: could not resume: %w", err), true)
+		// Only the VMM's refusal of the resume is the snapshot's (ErrSnapshotResume): no answer is
+		// a VMM the host killed after the load, and the vsock dial and workspace mount after the
+		// resume cannot tell such a kill from a guest fault either. The guest's `true` below can.
+		return fail(fmt.Errorf("startup probe: could not resume: %w", err), errors.Is(err, ErrSnapshotResume))
 	}
 	res, err := vm.Run(ctx, Command{Command: "true", TimeoutS: probeCommandTimeoutS, CapBytes: OutputCapBytes}, discardingSink{})
 	if err != nil {

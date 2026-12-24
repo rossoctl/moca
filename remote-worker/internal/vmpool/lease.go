@@ -595,7 +595,7 @@ func (p *pool) startLease(ctx, runCtx context.Context, key string, rp *runPool, 
 		l.keepalive, l.lastKeepalive = true, now
 	}
 	s := p.leaseStateLocked(rp)
-	s.Open = &openLease{VMID: vmID(vm), Mode: mode, Started: now}
+	s.Open = &openLease{VMID: vmID(vm), Mode: mode, Started: now, Host: p.cfg.Hostname}
 	if normalise {
 		// The step ended with exit 0. Saved with the start: a lost save keeps root_wrote
 		// on disk, so a later lease normalises again, which is safe.

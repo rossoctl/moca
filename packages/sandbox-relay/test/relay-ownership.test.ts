@@ -3,11 +3,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTurn, until } from '@moca/test-utils';
 import {
   MemoryBuildOwners,
+  relayCurrent,
   type BuildOwner,
   type LiveResult,
   type WorkerTokenClaims,
 } from '@moca/control-plane';
-import { createRelay, type RelayDeps, type RelayOwners, type RelayTimers } from '../src/relay.js';
+import {
+  createRelay,
+  RELAY_LIVE_LOST_MS,
+  type DetachMarks,
+  type RelayDeps,
+  type RelayOwners,
+  type RelayTimers,
+} from '../src/relay.js';
 import type { SandboxRecord, RecordStore } from '@moca/harness';
 import { conditions } from './helpers/conditions.js';
 
@@ -142,16 +150,35 @@ function manualTimers() {
   let next = 0;
   const pending = new Map<number, { fn: () => void; ms: number }>();
   const delays: number[] = [];
+  // The live-lost timer (relay.ts's liveLost), kept apart from presence's: each arm's delay, and
+  // the one pending.
+  const lost = new Map<number, { fn: () => void; ms: number }>();
+  const lostDelays: number[] = [];
   const seen = conditions();
   const timers: RelayTimers = {
     setTimeout: (fn, ms) => {
       next += 1;
-      pending.set(next, { fn, ms });
-      delays.push(ms);
+      if (fn.name === 'liveLost') {
+        lost.set(next, { fn, ms });
+        lostDelays.push(ms);
+      } else {
+        pending.set(next, { fn, ms });
+        delays.push(ms);
+      }
       seen.changed();
       return next;
     },
-    clearTimeout: (h) => void pending.delete(h as number),
+    clearTimeout: (h) => {
+      pending.delete(h as number);
+      lost.delete(h as number);
+    },
+  };
+  /** Fire the pending live-lost timer. */
+  const fireLost = () => {
+    expect(lost.size).toBe(1);
+    const [h, t] = [...lost][0]!;
+    lost.delete(h);
+    t.fn();
   };
   const armed = (n: number) => seen.until(() => delays.length >= n);
   /** Fire the single pending timer (a checked session arms no expiry, so there is only presence's). */
@@ -161,7 +188,7 @@ function manualTimers() {
     pending.delete(h);
     t.fn();
   };
-  return { timers, pending, delays, fire, armed };
+  return { timers, pending, delays, fire, armed, lost, lostDelays, fireLost };
 }
 
 /**
@@ -171,12 +198,20 @@ function manualTimers() {
  */
 function setup(
   tokenClaims: WorkerTokenClaims[],
-  opts: { owners?: false | RelayOwners; timers?: RelayTimers; wallNow?: () => number } = {},
+  opts: {
+    owners?: false | RelayOwners;
+    timers?: RelayTimers;
+    wallNow?: () => number;
+    now?: () => number;
+    records?: RecordStore;
+    detach?: DetachMarks;
+  } = {},
 ) {
-  const { store } = fakeRecords();
+  const store = opts.records ?? fakeRecords().store;
   const fo = fakeOwners();
   const deps: RelayDeps = {
     records: store,
+    ...(opts.detach ? { detach: opts.detach } : {}),
     validateToken: (t) => t === 'static',
     verifyWorker: (t) => {
       const n = t?.startsWith('wt-') ? Number(t.slice(3)) : NaN;
@@ -187,6 +222,8 @@ function setup(
     presenceRefreshMs: 3_600_000,
     timers: opts.timers ?? { setTimeout: () => 0, clearTimeout: () => {} },
     wallNow: opts.wallNow ?? (() => WALL),
+    // A clock that stands still unless the test moves it: the live-lost timer's delays are exact.
+    now: opts.now ?? (() => 0),
     // No jitter: the refresh is armed at presenceRefreshMs exactly.
     random: () => 0,
     ...(opts.owners === false ? {} : { owners: opts.owners ?? fo.owners }),
@@ -571,6 +608,47 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(mt.pending.size).toBe(0);
   });
 
+  it('a stale refresh ends the stream though teardown hangs on Redis', async () => {
+    spyErrors();
+    const mt = manualTimers();
+    const never = () => new Promise<void>(() => {});
+    const records: RecordStore = {
+      put: vi.fn(async () => {}),
+      remove: vi.fn(never),
+      list: async () => [],
+    };
+    const t = setup([claims()], {
+      timers: mt.timers,
+      records,
+      detach: { mark: vi.fn(never), clear: vi.fn(async () => {}) },
+    });
+    const s = fakeAttach('wt-0', { quietEnd: true });
+    await checkedPark(t, s, { host: 'h1', epoch: 2 });
+    await mt.armed(1);
+    mt.fire();
+    await t.liveArrives();
+    t.lives[2]!.resolve('stale');
+    // A hang here is the failure: the old close waited on the remove that never settles.
+    await until(() => s.ended);
+    expect(t.relay.parked()).toEqual([]);
+    expect(records.remove).toHaveBeenCalledWith(ID);
+  });
+
+  it('a stream whose end emits end tears down once when dropped', async () => {
+    spyErrors();
+    const mt = manualTimers();
+    const t = setup([claims()], { timers: mt.timers });
+    const s = fakeAttach('wt-0');
+    await checkedPark(t, s, { host: 'h1', epoch: 2 });
+    await mt.armed(1);
+    mt.fireLost();
+    expect(s.ended).toBe(true);
+    await until(() => vi.mocked(t.owners.clearLive).mock.calls.length > 0);
+    await nextTurn();
+    expect(t.store.remove).toHaveBeenCalledTimes(1);
+    expect(t.owners.clearLive).toHaveBeenCalledTimes(1);
+  });
+
   it('a missing record keeps the attach', async () => {
     const { t, s, mt } = await refreshed();
     mt.fire();
@@ -605,6 +683,140 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(mt.delays).toEqual([3_600_000, 250, 3_600_000]);
   });
 
+  describe('a session whose live writes stop landing (RELAY_LIVE_LOST_MS)', () => {
+    /** A checked session on manual timers and a clock the test moves, parked at clock 0. */
+    async function parkedAt0() {
+      spyErrors();
+      const mt = manualTimers();
+      const clock = { ms: 0 };
+      const t = setup([claims()], { timers: mt.timers, now: () => clock.ms });
+      const s = fakeAttach('wt-0', { quietEnd: true });
+      await checkedPark(t, s, { host: 'h1', epoch: 2 });
+      await mt.armed(1);
+      return { t, s, mt, clock };
+    }
+    const dropped = `attach for ${ID} closed: its ownership live marker could not be refreshed for 60 s`;
+
+    it('is dropped 60 s after its last landed write while the refreshes fail', async () => {
+      const { t, s, mt, clock } = await parkedAt0();
+      // Armed at the park from the check's write, re-armed by the first attempt's.
+      expect(mt.lostDelays).toEqual([RELAY_LIVE_LOST_MS, RELAY_LIVE_LOST_MS]);
+      clock.ms = 30_000;
+      mt.fire();
+      await t.liveArrives();
+      t.lives[2]!.reject(new Error('redis down'));
+      await mt.armed(2);
+      // A failed write does not re-arm it.
+      expect(mt.lostDelays).toHaveLength(2);
+      expect(s.ended).toBe(false);
+      clock.ms = 60_000;
+      mt.fireLost();
+      await until(() => s.ended);
+      expect(errors).toHaveBeenCalledWith(dropped);
+      expect(t.relay.parked()).toEqual([]);
+      expect(t.store.remove).toHaveBeenCalledWith(ID);
+      // The pending retry went with the session.
+      expect(mt.pending.size).toBe(0);
+    });
+
+    it('a hung write counts as well: the timer runs while the write is pending', async () => {
+      const { t, s, mt, clock } = await parkedAt0();
+      clock.ms = 30_000;
+      mt.fire();
+      await t.liveArrives();
+      // Never answered.
+      clock.ms = 60_000;
+      mt.fireLost();
+      await until(() => s.ended);
+      expect(errors).toHaveBeenCalledWith(dropped);
+    });
+
+    it('each landed write re-arms it from the time the write was issued', async () => {
+      const { t, s, mt, clock } = await parkedAt0();
+      clock.ms = 30_000;
+      mt.fire();
+      await t.liveArrives();
+      clock.ms = 35_000;
+      t.lives[2]!.resolve('ok');
+      await mt.armed(2);
+      expect(mt.lostDelays.at(-1)).toBe(RELAY_LIVE_LOST_MS - 5_000);
+      // 'missing' is the store answering: it re-arms too, and keeps the attach.
+      clock.ms = 40_000;
+      mt.fire();
+      await t.liveArrives();
+      t.lives[3]!.resolve('missing');
+      await mt.armed(3);
+      expect(mt.lostDelays.at(-1)).toBe(RELAY_LIVE_LOST_MS);
+      expect(mt.lost.size).toBe(1);
+      expect(s.ended).toBe(false);
+    });
+
+    it("starts from the attach check's write, not the park", async () => {
+      spyErrors();
+      const mt = manualTimers();
+      const clock = { ms: 0 };
+      const t = setup([claims()], { timers: mt.timers, now: () => clock.ms });
+      const s = fakeAttach('wt-0', { quietEnd: true });
+      t.relay.onAttach(s as never);
+      s.emitData(hello(ID, ['python3', WELCOME]));
+      await t.getArrives();
+      t.gets[0]!.resolve({ host: 'h1', epoch: 2 });
+      await t.liveArrives();
+      // The check's write, issued at 0, lands at 10 s: the session parks.
+      clock.ms = 10_000;
+      t.lives[0]!.resolve('ok');
+      await t.liveArrives();
+      expect(mt.lostDelays).toEqual([RELAY_LIVE_LOST_MS - 10_000]);
+    });
+
+    /**
+     * A Redis that hangs: the presence put lands (the session parks), then every remove and detach
+     * mark never settles, as a command on a wedged connection with an offline queue never does.
+     */
+    function hungRedis() {
+      const never = () => new Promise<void>(() => {});
+      const records: RecordStore = {
+        put: vi.fn(async () => {}),
+        remove: vi.fn(never),
+        list: async () => [],
+      };
+      const detach: DetachMarks = { mark: vi.fn(never), clear: vi.fn(async () => {}) };
+      return { records, detach };
+    }
+
+    it('ends the stream at once though teardown hangs on Redis', async () => {
+      spyErrors();
+      const mt = manualTimers();
+      const t = setup([claims()], { timers: mt.timers, ...hungRedis() });
+      const s = fakeAttach('wt-0', { quietEnd: true });
+      await checkedPark(t, s, { host: 'h1', epoch: 2 });
+      await mt.armed(1);
+      mt.fire();
+      await t.liveArrives(); // the refresh's live write: never answered
+      mt.fireLost();
+      expect(s.ended).toBe(true);
+      expect(t.relay.parked()).toEqual([]);
+      expect(t.store.remove).toHaveBeenCalledWith(ID);
+    });
+
+    it('a teardown cancels it', async () => {
+      const { s, mt } = await parkedAt0();
+      expect(mt.lost.size).toBe(1);
+      s.emit('end');
+      expect(mt.lost.size).toBe(0);
+    });
+
+    it('a session without an owner arms none', async () => {
+      const mt = manualTimers();
+      const t = setup([], { timers: mt.timers, owners: false });
+      const s = fakeAttach('static');
+      t.relay.onAttach(s as never);
+      s.emitData(hello(ID, ['python3']));
+      await until(() => vi.mocked(t.store.put).mock.calls.length === 1);
+      expect(mt.lostDelays).toEqual([]);
+    });
+  });
+
   it('a stream end clears its own marker, after the record remove', async () => {
     const { t, s } = await refreshed();
     s.emit('end');
@@ -614,6 +826,26 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     const remove = vi.mocked(t.store.remove).mock.invocationCallOrder[0]!;
     const clear = t.owners.clearLive.mock.invocationCallOrder[0]!;
     expect(remove).toBeLessThan(clear);
+  });
+
+  it("an attach marks the record with the relay's version, which a clean detach keeps: the sweep reads its relay as current", async () => {
+    // host failover §6.4: a control plane moves a build only when its record shows the relay that
+    // last attached it has the live-lost drop (relayCurrent, liveV 2 beside its liveAt).
+    const store = new MemoryBuildOwners();
+    await store.ensure(BLD, 'h1');
+    const t = setup([claims({ host: 'h1', epoch: 0 })], { owners: store });
+    const s = fakeAttach('wt-0');
+    t.relay.onAttach(s as never);
+    s.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => s.written.length > 0);
+    const attached = (await store.get(BLD))!;
+    expect(attached).toMatchObject({ liveAt: WALL, liveV: 2, liveVAt: WALL });
+    expect(relayCurrent(attached)).toBe(true);
+    s.emit('end');
+    await until(async () => (await store.get(BLD))!.liveAt === undefined);
+    const detached = (await store.get(BLD))!;
+    expect(detached).toEqual({ host: 'h1', epoch: 0, liveV: 2, liveVAt: WALL });
+    expect(relayCurrent(detached)).toBe(true);
   });
 
   it("a displaced session's clear carries its old epoch and leaves the new marker alone", async () => {
@@ -629,7 +861,9 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     t.relay.onAttach(a as never);
     a.emitData(hello(ID, ['python3', WELCOME]));
     await until(() => a.written.length > 0);
-    expect(await store.move(BLD, 0, 'h2', WALL, 0)).toBe('moved');
+    // The sweep's move: marked orphaned, then moved against that orphanAt.
+    await store.markOrphan(BLD, 0, WALL, 0);
+    expect(await store.move(BLD, 0, 'h2', WALL, 0, WALL)).toBe('moved');
     expect((await store.get(BLD))!.liveAt).toBeUndefined();
 
     const b = fakeAttach('wt-1');
@@ -642,7 +876,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 0);
     await nextTurn();
     // B's marker stands.
-    expect(await store.get(BLD)).toEqual({ host: 'h2', epoch: 1, liveAt: WALL, liveEpoch: 1 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h2',
+      epoch: 1,
+      liveAt: WALL,
+      liveEpoch: 1,
+      liveV: 2,
+      liveVAt: WALL,
+    });
   });
 
   it("a same-host displacement after a heal leaves the displacing session's marker", async () => {
@@ -660,7 +901,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     t.relay.onAttach(a as never);
     a.emitData(hello(ID, ['python3', WELCOME]));
     await until(() => a.written.length > 0);
-    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL, liveEpoch: 1 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: WALL,
+      liveEpoch: 1,
+      liveV: 2,
+      liveVAt: WALL,
+    });
 
     wall = WALL + 1;
     const b = fakeAttach('wt-1');
@@ -671,7 +919,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     await until(() => clearLive.mock.calls.length > 0);
     expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 1);
     await nextTurn();
-    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL + 1, liveEpoch: 2 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: WALL + 1,
+      liveEpoch: 2,
+      liveV: 2,
+      liveVAt: WALL + 1,
+    });
   });
 
   it("a displaced session's late refresh and clear leave the displacing session's marker", async () => {
@@ -730,7 +985,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     // B's first presence put landed: its refresh is armed.
     await mt.armed(2);
     expect(t.relay.parked()).toEqual([ID]);
-    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL, liveEpoch: 2 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: WALL,
+      liveEpoch: 2,
+      liveV: 2,
+      liveVAt: WALL,
+    });
   });
 
   it('an unchecked session never touches the store', async () => {

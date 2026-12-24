@@ -106,6 +106,9 @@
 # stopped first): see removal(), reported `removed`. `publish`, `unpublish` and `copy` (host failover
 # §5, on a host with SBX_SHARED, whose inventory then says `limits.shared`): see distribution(), in
 # --once runs only and outside this lock; the inventory's `copying` lists the copies in progress.
+# With SBX_SHARED the inventory also carries `fence` (host failover §6.4): the terms a takeover of
+# this host's workspaces is bounded by, the Ceph session settings (SBX_CEPH_*) and the worker's own
+# (microvm-worker -fence-times); see fence_report().
 #
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
@@ -293,6 +296,14 @@
 #   SBX_AGENT_JOURNAL_TIMEOUT_S  1 to 3600, default 60 (empty is the default too): the bound on one
 #                            journal read of the egress step (its cursor check too); see the egress
 #                            step above
+#   SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S  optional, whole numbers of seconds, at
+#                            least 1: the CephFS MDS session_timeout and session_autoclose of the
+#                            file system SBX_SHARED is on, as the operator read them there
+#   SBX_CEPH_BLOCKLIST_ON_TIMEOUT  optional, 1 or 0: whether that cluster blocklists a client whose
+#                            session times out (mds_session_blocklist_on_timeout)
+#                            The three are reported, with SBX_SHARED, in the inventory's `fence`; an
+#                            unset one is left out of it, and a host that has not set all three gets
+#                            no failover (host failover §6.4)
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -519,6 +530,13 @@ check_settings() {
   : "${SBX_AGENT_JOURNAL_TIMEOUT_S:=60}"
   [[ "$SBX_AGENT_JOURNAL_TIMEOUT_S" =~ ^[1-9][0-9]{0,3}$ ]] && ((SBX_AGENT_JOURNAL_TIMEOUT_S <= 3600)) ||
     refuse 'SBX_AGENT_JOURNAL_TIMEOUT_S must be a whole number of seconds from 1 to 3600'
+  # The Ceph session settings the inventory's fence reports (fence_report); unset is left out.
+  for v in SBX_CEPH_SESSION_TIMEOUT_S SBX_CEPH_SESSION_AUTOCLOSE_S; do
+    [[ -z "${!v:-}" || "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] ||
+      refuse "$v must be a whole number of seconds, at least 1, without a leading zero (the CephFS MDS setting, as read on the cluster)"
+  done
+  [[ -z "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" || "$SBX_CEPH_BLOCKLIST_ON_TIMEOUT" == 0 || "$SBX_CEPH_BLOCKLIST_ON_TIMEOUT" == 1 ]] ||
+    refuse 'SBX_CEPH_BLOCKLIST_ON_TIMEOUT must be 1 (the cluster blocklists a client whose session times out) or 0 (it does not)'
 }
 
 # agent_guard RECORD: why this host's bounds (SBX_AGENT_INSTALL_ONLY, SBX_AGENT_EGRESS,
@@ -705,6 +723,88 @@ memory_report() {
         memfileMismatch: ($m | split("\n") | map(select(length > 0)) | unique)}' >"$WORK/memory.json"
 }
 
+# fence_report: the inventory's `fence` (host failover §6.4) into FENCE, as a JSON object: the terms
+# a takeover of this host's workspaces is bounded by. sessionTimeoutS, sessionAutocloseS and
+# blocklistOnTimeout are SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S and
+# SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset. selfFenceS, fsyncS,
+# detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
+# each the largest over a run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env: a
+# worker yet to be installed) and one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env
+# over the unit's Environment= lines, as sbx-worker@.service layers them (install-host.sh writes the
+# defaults into that file). Each run gets only the unit's lines and the file's two term lines
+# (fence_env), never the rest of the file. A
+# longer term is the safe reading, so a worker an operator gave a longer one raises the report, and
+# none lowers it. The agent's own environment never sets the two terms a worker reads (the agent's
+# host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
+# flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the four
+# whole numbers) leaves all four out, with an error line naming its env file: no worker terms is no
+# failover of this host.
+fence_report() {
+  local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
+  local -a envs
+  if [[ ! -x "$bin" ]]; then
+    error "fence terms: no worker binary at $bin (SBX_WORKER_BIN): the inventory's fence leaves the worker's out"
+  else
+    # The defaults file is optional (SBX_AGENT_INSTALL=0 needs none): without it, the built-in
+    # defaults.
+    envs=("${WORKER_UNIT_ENV[@]}")
+    f="$SBX_AGENT_BUNDLE/worker-defaults.env"
+    [[ ! -r "$f" ]] || fence_env "$f"
+    fence_run "$f" "${envs[@]}" || failed=1
+    for f in "$SBX_ENV_DIR"/workers/*.env; do
+      [[ -e "$f" ]] || continue
+      if [[ ! -f "$f" || ! -r "$f" ]]; then
+        error "fence terms: cannot read $f: the inventory's fence leaves the worker's out"
+        failed=1
+        continue
+      fi
+      envs=("${WORKER_UNIT_ENV[@]}")
+      fence_env "$f"
+      fence_run "$f" "${envs[@]}" || failed=1
+    done
+    [[ -n "$failed" ]] ||
+      terms="$(jq -cs '{selfFenceS: (map(.selfFenceS) | max), fsyncS: (map(.fsyncS) | max),
+        detectS: (map(.detectS) | max), flushS: (map(.flushS) | max)}' <<<"$runs")"
+  fi
+  FENCE="$(jq -cn --arg t "${SBX_CEPH_SESSION_TIMEOUT_S:-}" --arg a "${SBX_CEPH_SESSION_AUTOCLOSE_S:-}" \
+    --arg b "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" --argjson w "$terms" '
+    (if $t == "" then {} else {sessionTimeoutS: ($t | tonumber)} end)
+    + (if $a == "" then {} else {sessionAutocloseS: ($a | tonumber)} end)
+    + (if $b == "" then {} else {blocklistOnTimeout: ($b == "1")} end)
+    + $w')"
+}
+
+# fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs. Only these:
+# the run's environment is env's argv, which any user can read in the process list, and a worker's
+# env file can hold its SANDBOX_TOKEN (an install without --token-file). A later line wins, as in
+# systemd's EnvironmentFile=.
+fence_env() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ ! "$line" =~ ^(SH_WORKER_SELF_FENCE_SECONDS|SH_EXEC_FSYNC_SECONDS)= ]] || envs+=("$line")
+  done <"$1"
+}
+
+# fence_run ENV_FILE VAR=VALUE...: fence_report's one run of $bin -fence-times with that environment
+# (ENV_FILE names it in an error line), its four terms appended to fence_report's runs as one line;
+# false, with an error line, when it exits other than 0 or prints anything but exactly one JSON
+# object of the four whole numbers of seconds.
+fence_run() {
+  local name="$1" out rc=0 t
+  shift
+  out="$(env -u SH_WORKER_SELF_FENCE_SECONDS -u SH_EXEC_FSYNC_SECONDS "$@" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
+  if ((rc != 0)); then
+    error "fence terms: microvm-worker -fence-times with $name exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
+    return 1
+  fi
+  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | {selfFenceS, fsyncS, detectS, flushS}
+      | select(all(.[]; type == "number" and . >= 1 and . == floor)) | map_values(floor)' <<<"$out" 2>/dev/null)"; then
+    error "fence terms: microvm-worker -fence-times with $name printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one JSON object of the four whole numbers of seconds: the inventory's fence leaves the worker's out"
+    return 1
+  fi
+  runs+="$t"$'\n'
+}
+
 # The snapshots this host holds, by manifest hash, as template-build.sh's records name them, each
 # with whether its worker's unit is running (the control plane counts running workers against
 # SBX_ACTIVE_LIMIT and keeps a running build on this host); its limits, with its start limit,
@@ -715,10 +815,12 @@ memory_report() {
 # make room; false (SBX_AGENT_PREEMPT=0, #1211) opts the host out, and it is never asked. copying
 # lists the builds this host is copying now (copy_builds: from before the copy starts until its record
 # is written or its failure reported), so the control plane never unpublishes a dist copy under a
-# running copy; sent by either unit's inventory, empty when none.
+# running copy; sent by either unit's inventory, empty when none. fence (fence_report) is sent only
+# with SBX_SHARED: a host without shared storage has no workspace another host could take over.
 inventory() {
-  local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver=''
+  local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver='' FENCE=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
+  [[ -z "${SBX_SHARED:-}" ]] || fence_report
   secs="$(start_seconds)"
   # The hash of this host's registry, not its name: enough for the control plane to recognise an
   # image written with it (#1141). It is a hash of the name, not the name -- the inventory
@@ -745,11 +847,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s}' \
+    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s%s}' \
       "$(copying_list)" "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
       "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
-      "${SBX_SHARED:+,\"shared\":true}" \
+      "${SBX_SHARED:+,\"shared\":true}" "${FENCE:+,\"fence\":$FENCE}" \
       "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
@@ -1823,11 +1925,13 @@ held_build() {
   return 1
 }
 
+# The VMM settings sbx-worker@.service sets (its Environment= lines a worker's run depends on).
+WORKER_UNIT_ENV=(SH_JAILER_BIN=/usr/local/bin/jailer SH_FIRECRACKER_BIN=/usr/local/bin/firecracker SH_VMM=firecracker)
 # probe_env: the probe's environment into PROBE_ENV: the VMM settings sbx-worker@.service sets, the
 # worker defaults' KEY=VALUE lines (never sourced), then the probe slice and the workers' jail base.
 probe_env() {
   local line f="$SBX_AGENT_BUNDLE/worker-defaults.env"
-  PROBE_ENV=(SH_JAILER_BIN=/usr/local/bin/jailer SH_FIRECRACKER_BIN=/usr/local/bin/firecracker SH_VMM=firecracker)
+  PROBE_ENV=("${WORKER_UNIT_ENV[@]}")
   if [[ -r "$f" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
       [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || PROBE_ENV+=("$line")

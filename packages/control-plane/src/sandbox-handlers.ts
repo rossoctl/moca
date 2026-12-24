@@ -62,6 +62,9 @@ import {
   pinsOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
+import { DEFAULT_FAILOVER_MARGIN_S, type FailoverState } from './failover.js';
+import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
+import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
 import { runtimeRead } from './runtime-read.js';
 import { effectiveSettings, SETTINGS_SCHEMA } from './settings.js';
@@ -843,6 +846,11 @@ interface ReadinessFacts {
   trusted: ReadonlySet<string>;
   /** Why a queued build waits, the same for every queued build (#1142, buildWaitReason). */
   buildWait: BuildWaitReason | undefined;
+  /**
+   * The failover sweep's wait or stuck state for an orphaned build (host failover §6.4), from
+   * memory (deps.failover), never Redis; undefined with failover off.
+   */
+  orphan: (buildId: string) => FailoverState | undefined;
 }
 
 /** The host views, or null on a deployment without host agents (no `heldBy` to report). */
@@ -883,6 +891,8 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   }
   const queue = placement && attached ? startQueue(all, hosts, placement, attached, nowS) : null;
   const buildWait = buildWaitReason(deps, all);
+  const orphan = (id: string) =>
+    deps.config.failover === true ? deps.failover?.state(id) : undefined;
   if ((deps.config.routeProfile ?? 'harness') === 'harness' || !deps.sandboxes) {
     return {
       attached,
@@ -898,6 +908,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       nowS,
       trusted,
       buildWait,
+      orphan,
     };
   }
   const inUse = new Map<string, number>();
@@ -922,6 +933,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     nowS,
     trusted,
     buildWait,
+    orphan,
   };
 }
 
@@ -945,13 +957,19 @@ function lastUsedAt(
  */
 function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: boolean) {
   const shared = (b.status === 'retired' || rejectedByAdmin(b)) && f.shared(b);
+  // A registered build orphaned on a lost host, waiting for a takeover (host failover §6.4):
+  // `unavailable` with reason `host_unavailable`, whatever placement and presence still say, as
+  // the mint and the create answer it (orphanRefusal). From the sweep's memory: no Redis read.
+  const orphan = b.status === 'registered' ? f.orphan(b.buildId) : undefined;
   const readiness =
     b.status === 'retired'
       ? 'retired'
       : b.status !== 'registered'
         ? null
-        : readinessOf(b, f.nowS, f.placement, f.attached);
-  const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt);
+        : orphan
+          ? 'unavailable'
+          : readinessOf(b, f.nowS, f.placement, f.attached);
+  const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt, orphan);
   // Waiting for a start slot on its host (§6.5): present only on an `activating` build.
   const line = readiness === 'activating' ? f.queue?.byBuild.get(b.buildId) : undefined;
   // A system-wide build waiting for room preemption is making (self-serve templates §7.1): a
@@ -967,6 +985,12 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
     // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
+    // With `host_unavailable`: when another host is due to take it over (epoch s), or why none can.
+    ...(orphan?.kind === 'wait'
+      ? { takeoverAt: Math.ceil(orphan.until / 1000) }
+      : orphan?.kind === 'stuck'
+        ? { takeoverStuck: orphan.reason }
+        : {}),
     // Why a `queued` build is still queued (#1142): no host could claim it now. Present only on a
     // queued build, and only when something blocks it; absent, it waits for a host's next poll.
     ...(b.status === 'queued' && f.buildWait ? { waitingReason: f.buildWait } : {}),
@@ -1924,6 +1948,10 @@ async function activate(ctx: RequestCtx, deps: CpDeps) {
     );
   }
   if (!hostManaged(target)) throw deploymentRun(d0.id);
+  // A build orphaned on a lost host takes no lease: it would point placement at the lost pin
+  // (orphanRefusal, host failover §6.4). Not a hot path: the record is read whatever presence says.
+  const lost = await orphanRefusal(deps, d0.id, target.buildId, true);
+  if (lost) throw lost;
   const r = await takeLease(deps, p, d0, target, b.leaseSeconds, 'owner');
   return {
     status: 200,
@@ -2711,9 +2739,11 @@ function workerGone(id: string, buildId: string, f: WorkerFailure, nowS: number)
  * (not imported); its readiness has a failure (goneOf). A build a rebuild superseded by its link
  * is refused 410 template_retired: the rebuild runs under a new worker id. Writes nothing.
  */
-async function refuseWorkerGone(deps: CpDeps, rec: SandboxRecord, nowS: number): Promise<void> {
-  const t = await unattachedBuild(deps, rec);
-  if (!t) return;
+async function refuseWorkerGone(
+  deps: CpDeps,
+  t: { doc: TemplateDoc; build: TemplateBuild },
+  nowS: number,
+): Promise<void> {
   const { doc, build } = t;
   const facts = await readinessFacts(deps);
   const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
@@ -2772,6 +2802,93 @@ async function unattachedBuild(
 }
 
 /**
+ * `503 host_unavailable` for a build orphaned while it waits for a takeover (host failover §6.4),
+ * or null. Only with failover on (SH_FAILOVER=1), and only when the build's ownership record has
+ * `orphanAt`. Checked before every other answer about the build's worker:
+ * - before template_unavailable: the lost host's last placement failure (start_failed, say) is
+ *   about a host now known to be lost; a takeover follows, and a failure of the build's own comes
+ *   back from the new owner;
+ * - before the presence shortcut: a relay that died without its teardown can leave the worker
+ *   listed, and a token would only meet "no live worker" at the relay;
+ * - before any lease: a lease would point placement at the build's pin, the lost host, which
+ *   cannot run it.
+ *
+ * The sweep's state for the build (deps.failover, in memory; every replica's sweep fills it) is
+ * read first. With a state, or for a build not attached (`unattached`) without one (another
+ * replica's sweep marked it within the last tick), the record is read to confirm `orphanAt`. An
+ * attached build with no state, the hot path, reads no record once this process's sweep has
+ * settled (FailoverMemory.settled); before that, in the first ~75 s after a start, it is read too:
+ * a relay that died with the host leaves its worker listed by presence (#1453). With
+ * no state, the takeover time is orphanAt plus T_fence over the persisted fence reports; or, in the
+ * sweep's order, the fence's refusal is the stuck reason, then `relay_too_old` for a record with no
+ * live write from a relay at this release (relayCurrent). That fallback checks no move target: a
+ * build with none reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
+ * read, the ownership record or the fence reports, is `503 redis_unavailable`: going on could
+ * take the lease this check exists to prevent. A malformed ownership record is refused the same
+ * way, with a message naming the record rather than Redis.
+ */
+async function orphanRefusal(
+  deps: CpDeps,
+  templateId: string,
+  buildId: string,
+  unattached: boolean,
+): Promise<CpError | null> {
+  if (deps.config.failover !== true || !deps.buildOwners) return null;
+  let state = deps.failover?.state(buildId);
+  if (!state && !unattached && deps.failover?.settled === true) return null;
+  let owner: BuildOwner | undefined;
+  try {
+    owner = await deps.buildOwners.get(buildId);
+  } catch (e) {
+    // Still fail closed, but a bad record is not a Redis outage: say which, so the operator looks
+    // at the record (the sweep logs it too).
+    if (e instanceof MalformedOwnerRecord)
+      throw new CpError(
+        'redis_unavailable',
+        `the build owner record for ${buildId} in ${OWNER_KEY} is malformed (redis is answering)`,
+      );
+    throw new CpError('redis_unavailable', 'redis is not answering');
+  }
+  const orphanAt = owner?.orphanAt;
+  if (owner === undefined || orphanAt === undefined) return null;
+  if (!state) {
+    let fence: Fence = { ok: false, reason: 'no_report' };
+    if (deps.hostFence) {
+      let records: HostRecords;
+      try {
+        records = await deps.hostFence.all();
+      } catch {
+        throw new CpError('redis_unavailable', 'redis is not answering');
+      }
+      fence = fenceOf(records, deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S);
+    }
+    state = !fence.ok
+      ? { kind: 'stuck', reason: fence.reason }
+      : !relayCurrent(owner)
+        ? { kind: 'stuck', reason: 'relay_too_old' }
+        : { kind: 'wait', until: orphanAt + fence.fenceS * 1000 };
+  }
+  const head = `template '${templateId}' build ${buildId}'s host is unavailable`;
+  if (state.kind === 'stuck')
+    return new CpError(
+      'host_unavailable',
+      `${head}, and it cannot move to another host (${state.reason}): retry after the wait`,
+      undefined,
+      { readiness: 'unavailable', reason: 'host_unavailable', stuck: state.reason },
+      FIRST_USE_RETRY_S,
+    );
+  const until = Math.ceil(state.until / 1000);
+  const at = new Date(until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return new CpError(
+    'host_unavailable',
+    `${head}; another host is due to take it over at ${at}: retry after the wait`,
+    undefined,
+    { readiness: 'unavailable', reason: 'host_unavailable', until },
+    Math.max(1, Math.ceil((state.until - deps.now()) / 1000)) + FIRST_USE_RETRY_S,
+  );
+}
+
+/**
  * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
  * build is host-managed and whose worker is not attached, or is asked to make room for a
  * system-wide build (unattachedBuild), and which
@@ -2787,11 +2904,9 @@ async function unattachedBuild(
 async function waitForWorker(
   deps: CpDeps,
   p: TokenClaims,
-  rec: SandboxRecord,
+  t: { doc: TemplateDoc; build: TemplateBuild; asked: boolean },
   nowS: number,
 ): Promise<void> {
-  const t = await unattachedBuild(deps, rec);
-  if (!t) return;
   let facts = await readinessFacts(deps);
   let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
   // A worker asked to make room still reads active (it is attached and in `run`) until it
@@ -2875,6 +2990,10 @@ export async function requireActive(
   if (!hostManaged(t.build)) return;
   let facts = await readinessFacts(deps);
   const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  // A build orphaned while it waits for a takeover: 503 first, before the active shortcut, the
+  // lost host's placement failure and the first-use lease (orphanRefusal, host failover §6.4).
+  const lost = await orphanRefusal(deps, t.doc.id, t.build.buildId, readiness !== 'active');
+  if (lost) throw lost;
   if (readiness === 'active') return;
   // A worker its host can't start without someone acting (or a build every holder reports a
   // wrong memory file for) is refused at once, not waited for: no lease, no sandbox stored.
@@ -4310,13 +4429,21 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     if (hintOnly && activity)
       throw new CpError('invalid_request', 'a lease-hint token is never activity');
     requireLive(read, now);
+    // The sandbox's build when its worker is not attached (null: attached, or not gated).
+    const t = await unattachedBuild(deps, read);
+    // An activity mint on a build orphaned on a lost host: 503 host_unavailable first, attached by
+    // presence or not, before the refusals and the wait below (orphanRefusal, host failover §6.4).
+    if (activity && read.buildId) {
+      const lost = await orphanRefusal(deps, read.template, read.buildId, t !== null);
+      if (lost) throw lost;
+    }
     // A worker that won't come back without someone acting: refused before any write (§7.4).
-    await refuseWorkerGone(deps, read, now);
+    if (t) await refuseWorkerGone(deps, t, now);
     // One expected back (preempted, a host restart, a stop after its leases ended): a wait, its
     // lease taken as on first use, and no token for an Exec the relay could not route (§7.4).
     // An activity: false mint (sbx get, rm's end-on-worker step, sbx env) is not use: it takes no
     // lease and never waits, and mints as it did before priority and preemption.
-    if (activity) await waitForWorker(deps, ctx.principal!, read, now);
+    if (activity && t) await waitForWorker(deps, ctx.principal!, t, now);
     let rec = await underPolicy(deps, ctx.principal!.sub, read, now);
     if (activity) rec = await extend(deps, rec, now);
     const { token, exp } = mintSandboxToken(deps.signer, {

@@ -449,8 +449,14 @@ export class OwnershipIndex {
     jti?: string;
     /** The subject whose enrollment or admin role a decision changed (enrollment and roles spec §4). */
     member?: string;
-    /** The template host whose limits a decision narrowed or cleared (#1210). */
+    /**
+     * The template host whose limits a decision narrowed or cleared (#1210); on a `build_moved`
+     * (host failover §6.4), the build's new owner.
+     */
     host?: string;
+    /** On a `build_moved`: the owner the build moved from, and the ownership epoch it moved to. */
+    fromHost?: string;
+    ownerEpoch?: number;
     /** The gating rule ids a policy refusal failed, comma-separated (spec §8.1). */
     rules?: string;
     decision: string;
@@ -499,6 +505,8 @@ export class OwnershipIndex {
           ...(entry.jti ? { jti: entry.jti } : {}),
           ...(entry.member ? { member: entry.member } : {}),
           ...(entry.host ? { host: entry.host } : {}),
+          ...(entry.fromHost ? { fromHost: entry.fromHost } : {}),
+          ...(entry.ownerEpoch !== undefined ? { ownerEpoch: String(entry.ownerEpoch) } : {}),
           ...(entry.rules ? { rules: entry.rules } : {}),
           ...(entry.reason ? { reason: entry.reason } : {}),
           ...(entry.outcome ? { outcome: entry.outcome } : {}),

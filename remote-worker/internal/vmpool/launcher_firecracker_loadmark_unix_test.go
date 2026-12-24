@@ -116,6 +116,40 @@ func TestFirecrackerRestoreMarksOnlyTheSnapshotLoad(t *testing.T) {
 	})
 }
 
+// A failed resume follows the load's rule: Firecracker's refusal is the snapshot's
+// (ErrSnapshotResume), a resume with no answer (a VMM the host killed after the load) is not.
+func TestFirecrackerResumeMarksOnlyARefusal(t *testing.T) {
+	resume := func(t *testing.T, body []byte) error {
+		t.Helper()
+		sock := filepath.Join(shortdir.New(t, "fcres", len("/firecracker.socket")), "firecracker.socket")
+		serveLoad(t, sock, body)
+		v := &firecrackerVM{id: "vm-9", apiSockHost: sock}
+		err := v.Resume(context.Background())
+		if err == nil {
+			t.Fatal("Resume succeeded against a refusing VMM")
+		}
+		return err
+	}
+	t.Run("refused", func(t *testing.T) {
+		err := resume(t, []byte(`{"fault_message":"Failed to resume vCPUs"}`))
+		if !errors.Is(err, ErrSnapshotResume) || !strings.Contains(err.Error(), "Failed to resume vCPUs") {
+			t.Fatalf("Resume = %v, want ErrSnapshotResume with the fault message", err)
+		}
+	})
+	t.Run("no answer", func(t *testing.T) {
+		err := resume(t, nil)
+		if errors.Is(err, ErrSnapshotResume) || errors.Is(err, ErrSnapshotLoad) {
+			t.Fatalf("Resume = %v, want an unmarked resume failure", err)
+		}
+	})
+	t.Run("a refusal with no fault message", func(t *testing.T) {
+		err := resume(t, []byte("Internal Server Error"))
+		if !strings.Contains(err.Error(), "status 500") || errors.Is(err, ErrSnapshotResume) {
+			t.Fatalf("Resume = %v, want an unmarked resume failure", err)
+		}
+	})
+}
+
 // serveLoad stands in for Firecracker's API socket at sock: every request is answered with body
 // (a 400 when it is a fault_message, else a 500), or, with body nil, its connection is closed
 // unanswered, as by a VMM killed mid-request.

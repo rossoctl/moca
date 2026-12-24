@@ -475,6 +475,68 @@ describe('worker token settings in every profile (self-serve templates §3.1)', 
   );
 });
 
+describe('failover settings in every profile (host failover §6.4)', () => {
+  const sandboxEnv = {
+    ...baseEnv,
+    SH_CREDENTIAL_KEK: undefined,
+    SH_ROUTE_PROFILE: 'sandbox',
+    SH_ALLOWED_SUBJECTS: 'github:1',
+    SH_SANDBOX_TEMPLATES: JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: 'bash', tools: ['bash'] },
+    ]),
+    SH_SANDBOX_EXEC_ENDPOINT: 'sbx-exec.apps.example.invalid:443',
+  };
+  const profiles = [
+    ['harness', baseEnv],
+    ['sandbox', sandboxEnv],
+    ['combined', { ...sandboxEnv, SH_CREDENTIAL_KEK: KEK, SH_ROUTE_PROFILE: 'combined' }],
+  ] as const;
+
+  it.each(profiles)('the %s profile carries SH_FAILOVER, off by default', (_p, env) => {
+    const e = env as NodeJS.ProcessEnv;
+    expect(configFromEnv(e)).toMatchObject({
+      failover: false,
+      failoverMarginS: 30,
+      ownerLiveS: 90,
+    });
+    for (const off of ['', '0'])
+      expect(configFromEnv({ ...e, SH_FAILOVER: off }).failover).toBe(false);
+    expect(configFromEnv({ ...e, SH_FAILOVER: '1', SH_WORKER_TOKENS: '1' }).failover).toBe(true);
+    for (const bad of ['true', 'yes', '2'])
+      expect(() => configFromEnv({ ...e, SH_FAILOVER: bad })).toThrow('SH_FAILOVER must be 1 or 0');
+  });
+
+  it.each(profiles)(
+    'the %s profile refuses SH_FAILOVER=1 without SH_WORKER_TOKENS=1',
+    (_p, env) => {
+      const e = env as NodeJS.ProcessEnv;
+      for (const tokens of [undefined, '', '0'])
+        expect(() => configFromEnv({ ...e, SH_FAILOVER: '1', SH_WORKER_TOKENS: tokens })).toThrow(
+          'SH_FAILOVER=1 needs SH_WORKER_TOKENS=1',
+        );
+    },
+  );
+
+  it.each(profiles)('the %s profile reads the margin and the live window', (_p, env) => {
+    const e = env as NodeJS.ProcessEnv;
+    expect(configFromEnv({ ...e, SH_FAILOVER_MARGIN_SECONDS: '0' }).failoverMarginS).toBe(0);
+    expect(configFromEnv({ ...e, SH_FAILOVER_MARGIN_SECONDS: '45' }).failoverMarginS).toBe(45);
+    expect(configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: '120' }).ownerLiveS).toBe(120);
+    for (const bad of ['-1', '1.5', 'ten', '010'])
+      expect(() => configFromEnv({ ...e, SH_FAILOVER_MARGIN_SECONDS: bad })).toThrow(
+        'SH_FAILOVER_MARGIN_SECONDS',
+      );
+    for (const bad of ['0', '89', '-1', '1.5', 'ten', '010'])
+      expect(() => configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: bad })).toThrow(
+        'SH_OWNER_LIVE_SECONDS',
+      );
+    expect(() => configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: '89' })).toThrow(
+      'the relay drops a session whose live writes fail only after 60 s',
+    );
+    expect(configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: '90' }).ownerLiveS).toBe(90);
+  });
+});
+
 describe('egress on a template host with no curated worker (#1130)', () => {
   const egressEnv = {
     ...baseEnv,

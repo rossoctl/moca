@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { createClient } from 'redis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  MalformedOwnerRecord,
   MemoryBuildOwners,
   RedisBuildOwners,
+  relayCurrent,
   type BuildOwners,
   type OwnerRedisLike,
 } from '../src/build-owner.js';
@@ -13,6 +15,22 @@ const client = createClient({ url: process.env.REDIS_URL ?? 'redis://127.0.0.1:6
 const redis = client as unknown as OwnerRedisLike;
 beforeAll(async () => void (await client.connect()));
 afterAll(async () => void client.destroy());
+
+/**
+ * A move as the sweep makes one: the build marked orphaned at `nowMs` first, then moved against that
+ * orphanAt. For the tests whose subject is not the orphan itself.
+ */
+async function orphanMove(
+  owners: BuildOwners,
+  id: string,
+  from: number,
+  to: string,
+  nowMs = 1e12,
+  liveMs = 90_000,
+) {
+  await owners.markOrphan(id, from, nowMs, liveMs);
+  return owners.move(id, from, to, nowMs, liveMs, nowMs);
+}
 
 type MakeOwners = () => Promise<{ owners: BuildOwners; done: () => Promise<void> }>;
 
@@ -36,7 +54,10 @@ function ownersContract(name: string, make: MakeOwners): void {
       expect(await owners.get('sha256:a')).toBeUndefined();
       expect(await owners.ensure('sha256:a', 'h1')).toEqual({ host: 'h1', epoch: 0 });
       expect(await owners.ensure('sha256:a', 'h2')).toEqual({ host: 'h1', epoch: 0 });
-      expect(await owners.all()).toEqual(new Map([['sha256:a', { host: 'h1', epoch: 0 }]]));
+      expect(await owners.all()).toEqual({
+        owners: new Map([['sha256:a', { host: 'h1', epoch: 0 }]]),
+        malformed: [],
+      });
       await done();
     });
 
@@ -49,6 +70,8 @@ function ownersContract(name: string, make: MakeOwners): void {
         epoch: 0,
         liveAt: 1000,
         liveEpoch: 0,
+        liveV: 2,
+        liveVAt: 1000,
       });
       expect(await owners.live('sha256:a', 'h1', 3, 2000)).toBe('ok'); // record epoch 0 <= token epoch 3
       expect(await owners.get('sha256:a')).toEqual({
@@ -56,7 +79,34 @@ function ownersContract(name: string, make: MakeOwners): void {
         epoch: 0,
         liveAt: 2000,
         liveEpoch: 3,
+        liveV: 2,
+        liveVAt: 2000,
       });
+      await done();
+    });
+
+    it("live marks the record with its relay's version, liveV 2 and liveVAt its liveAt; clearLive keeps the mark, a move drops it", async () => {
+      // host failover §6.4: a relay at this release drops a checked session whose live writes stop
+      // landing (RELAY_LIVE_LOST_MS); the mark is how the sweep knows the build's relay does.
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.live('sha256:a', 'h1', 0, 1000)).toBe('ok');
+      expect(await owners.get('sha256:a')).toMatchObject({ liveAt: 1000, liveV: 2, liveVAt: 1000 });
+      expect(await owners.live('sha256:a', 'h1', 0, 2000)).toBe('ok');
+      expect(await owners.get('sha256:a')).toMatchObject({ liveAt: 2000, liveV: 2, liveVAt: 2000 });
+      // A refused write changes nothing.
+      expect(await owners.live('sha256:a', 'h2', 0, 3000)).toBe('stale');
+      expect(await owners.get('sha256:a')).toMatchObject({ liveAt: 2000, liveV: 2, liveVAt: 2000 });
+      await owners.clearLive('sha256:a', 'h1', 0);
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveV: 2,
+        liveVAt: 2000,
+      });
+      // The new owner's relay must show its own version: the move's record has no mark.
+      expect(await orphanMove(owners, 'sha256:a', 0, 'h2')).toBe('moved');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       await done();
     });
 
@@ -71,6 +121,8 @@ function ownersContract(name: string, make: MakeOwners): void {
         epoch: 0,
         liveAt: 1000,
         liveEpoch: 0,
+        liveV: 2,
+        liveVAt: 1000,
       });
       expect(await owners.get('sha256:none')).toBeUndefined();
       await done();
@@ -79,7 +131,7 @@ function ownersContract(name: string, make: MakeOwners): void {
     it('live is stale when the record epoch is above the token epoch', async () => {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
-      expect(await owners.move('sha256:a', 0, 'h2', 0, 90_000)).toBe('moved');
+      expect(await orphanMove(owners, 'sha256:a', 0, 'h2', 0)).toBe('moved');
       expect(await owners.live('sha256:a', 'h2', 0, 1000)).toBe('stale');
       expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       await done();
@@ -89,14 +141,20 @@ function ownersContract(name: string, make: MakeOwners): void {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
       await owners.live('sha256:a', 'h1', 0, 2000);
-      expect(await owners.move('sha256:a', 0, 'h2', 2000 + 89_999, 90_000)).toBe('live');
+      // Marked on a clock ahead of the mover's (another replica), so the marker is fresh to it.
+      expect(await owners.markOrphan('sha256:a', 0, 2000 + 90_000, 90_000)).toBe('marked');
+      const orphanAt = 2000 + 90_000;
+      expect(await owners.move('sha256:a', 0, 'h2', 2000 + 89_999, 90_000, orphanAt)).toBe('live');
       expect(await owners.get('sha256:a')).toEqual({
         host: 'h1',
         epoch: 0,
         liveAt: 2000,
         liveEpoch: 0,
+        liveV: 2,
+        liveVAt: 2000,
+        orphanAt,
       });
-      expect(await owners.move('sha256:a', 0, 'h2', 2000 + 90_000, 90_000)).toBe('moved');
+      expect(await owners.move('sha256:a', 0, 'h2', 2000 + 90_000, 90_000, orphanAt)).toBe('moved');
       expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       await done();
     });
@@ -104,10 +162,12 @@ function ownersContract(name: string, make: MakeOwners): void {
     it('move is stale at another epoch, missing without a record, and refuses the same host', async () => {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
-      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000)).toBe('moved');
-      expect(await owners.move('sha256:a', 0, 'h3', 1e12, 90_000)).toBe('stale');
-      expect(await owners.move('sha256:none', 0, 'h3', 1e12, 90_000)).toBe('missing');
-      await expect(owners.move('sha256:a', 1, 'h2', 1e12, 90_000)).rejects.toThrow(RangeError);
+      expect(await orphanMove(owners, 'sha256:a', 0, 'h2')).toBe('moved');
+      expect(await owners.move('sha256:a', 0, 'h3', 1e12, 90_000, 1e12)).toBe('stale');
+      expect(await owners.move('sha256:none', 0, 'h3', 1e12, 90_000, 1e12)).toBe('missing');
+      await expect(owners.move('sha256:a', 1, 'h2', 1e12, 90_000, 1e12)).rejects.toThrow(
+        RangeError,
+      );
       expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       expect(await owners.get('sha256:none')).toBeUndefined();
       await done();
@@ -116,9 +176,9 @@ function ownersContract(name: string, make: MakeOwners): void {
     it('move on an out-of-date epoch is stale even when toHost is the owner', async () => {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
-      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000)).toBe('moved');
+      expect(await orphanMove(owners, 'sha256:a', 0, 'h2')).toBe('moved');
       // A retry after a lost reply: the record is already {h2, 1}.
-      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000)).toBe('stale');
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000, 1e12)).toBe('stale');
       expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       await done();
     });
@@ -126,8 +186,8 @@ function ownersContract(name: string, make: MakeOwners): void {
     it('clearLive leaves the marker for a token epoch below the record epoch', async () => {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
-      await owners.move('sha256:a', 0, 'h2', 1e12, 90_000);
-      await owners.move('sha256:a', 1, 'h1', 1e12, 90_000);
+      await orphanMove(owners, 'sha256:a', 0, 'h2');
+      await orphanMove(owners, 'sha256:a', 1, 'h1');
       expect(await owners.live('sha256:a', 'h1', 2, 5)).toBe('ok');
       await owners.clearLive('sha256:a', 'h1', 1);
       expect(await owners.get('sha256:a')).toEqual({
@@ -135,16 +195,18 @@ function ownersContract(name: string, make: MakeOwners): void {
         epoch: 2,
         liveAt: 5,
         liveEpoch: 2,
+        liveV: 2,
+        liveVAt: 5,
       });
       await owners.clearLive('sha256:a', 'h1', 2);
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 2 });
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 2, liveV: 2, liveVAt: 5 });
       await done();
     });
 
     it("after a move the old host's live write and clear do nothing", async () => {
       const { owners, done } = await make();
       await owners.ensure('sha256:a', 'h1');
-      await owners.move('sha256:a', 0, 'h2', 1e12, 90_000);
+      await orphanMove(owners, 'sha256:a', 0, 'h2');
       expect(await owners.live('sha256:a', 'h1', 0, 1e12)).toBe('stale');
       await owners.live('sha256:a', 'h2', 1, 5);
       await owners.clearLive('sha256:a', 'h1', 0); // no throw, no change
@@ -153,6 +215,8 @@ function ownersContract(name: string, make: MakeOwners): void {
         epoch: 1,
         liveAt: 5,
         liveEpoch: 1,
+        liveV: 2,
+        liveVAt: 5,
       });
       await done();
     });
@@ -169,9 +233,11 @@ function ownersContract(name: string, make: MakeOwners): void {
         epoch: 0,
         liveAt: 5,
         liveEpoch: 2,
+        liveV: 2,
+        liveVAt: 5,
       });
       await owners.clearLive('sha256:a', 'h1', 2);
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0 });
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, liveV: 2, liveVAt: 5 });
       await done();
     });
 
@@ -180,9 +246,155 @@ function ownersContract(name: string, make: MakeOwners): void {
       await owners.ensure('sha256:a', 'h2');
       await owners.live('sha256:a', 'h2', 1, 5);
       await owners.clearLive('sha256:a', 'h2', 1);
-      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 0 });
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 0, liveV: 2, liveVAt: 5 });
       await owners.clearLive('sha256:none', 'h2', 0); // no record: nothing written
       expect(await owners.get('sha256:none')).toBeUndefined();
+      await done();
+    });
+
+    it('markOrphan sets orphanAt once: a repeat is already and keeps the first time', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.markOrphan('sha256:a', 0, 1000, 90_000)).toBe('marked');
+      expect(await owners.markOrphan('sha256:a', 0, 2000, 90_000)).toBe('already');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, orphanAt: 1000 });
+      await done();
+    });
+
+    it('markOrphan is stale at another epoch and missing without a record', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await orphanMove(owners, 'sha256:a', 0, 'h2');
+      expect(await owners.markOrphan('sha256:a', 0, 1000, 90_000)).toBe('stale');
+      expect(await owners.markOrphan('sha256:a', 2, 1000, 90_000)).toBe('stale');
+      expect(await owners.markOrphan('sha256:none', 0, 1000, 90_000)).toBe('missing');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
+      expect(await owners.get('sha256:none')).toBeUndefined();
+      await done();
+    });
+
+    it('clearOrphan removes orphanAt only at the record epoch', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await orphanMove(owners, 'sha256:a', 0, 'h2');
+      await owners.markOrphan('sha256:a', 1, 1000, 90_000);
+      await owners.clearOrphan('sha256:a', 0);
+      await owners.clearOrphan('sha256:a', 2);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1, orphanAt: 1000 });
+      await owners.clearOrphan('sha256:a', 1);
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
+      await owners.clearOrphan('sha256:none', 0); // no record: nothing written
+      expect(await owners.get('sha256:none')).toBeUndefined();
+      await done();
+    });
+
+    it('a live write clears orphanAt; a refused one keeps it', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.markOrphan('sha256:a', 0, 1000, 90_000);
+      expect(await owners.live('sha256:a', 'h2', 0, 2000)).toBe('stale');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, orphanAt: 1000 });
+      expect(await owners.live('sha256:a', 'h1', 0, 2000)).toBe('ok');
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 2000,
+        liveEpoch: 0,
+        liveV: 2,
+        liveVAt: 2000,
+      });
+      await done();
+    });
+
+    it("markOrphan is live while the owner's marker is fresh, and writes nothing", async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      // The owner re-attached just after the sweep read the record: its live write lands first.
+      expect(await owners.live('sha256:a', 'h1', 0, 5000)).toBe('ok');
+      expect(await owners.markOrphan('sha256:a', 0, 5001, 90_000)).toBe('live');
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 5000,
+        liveEpoch: 0,
+        liveV: 2,
+        liveVAt: 5000,
+      });
+      expect(await owners.markOrphan('sha256:a', 1, 5001, 90_000)).toBe('stale'); // stale before live
+      await done();
+    });
+
+    it('markOrphan lands at exactly liveMs past the marker', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.live('sha256:a', 'h1', 0, 5000);
+      expect(await owners.markOrphan('sha256:a', 0, 5000 + 89_999, 90_000)).toBe('live');
+      expect(await owners.markOrphan('sha256:a', 0, 5000 + 90_000, 90_000)).toBe('marked');
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveAt: 5000,
+        liveEpoch: 0,
+        liveV: 2,
+        liveVAt: 5000,
+        orphanAt: 95_000,
+      });
+      // live before already: the same record, judged against a longer liveMs.
+      expect(await owners.markOrphan('sha256:a', 0, 95_000, 1e6)).toBe('live');
+      expect(await owners.markOrphan('sha256:a', 0, 95_000, 90_000)).toBe('already');
+      await done();
+    });
+
+    it('a live refused for a token epoch below the record epoch keeps orphanAt', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await orphanMove(owners, 'sha256:a', 0, 'h2');
+      expect(await owners.markOrphan('sha256:a', 1, 1000, 90_000)).toBe('marked');
+      expect(await owners.live('sha256:a', 'h2', 0, 2000)).toBe('stale');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1, orphanAt: 1000 });
+      await done();
+    });
+
+    it('move is reset when the orphan it waited on was cleared by a live write and a clean detach', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      const t = 1000;
+      expect(await owners.markOrphan('sha256:a', 0, t, 90_000)).toBe('marked');
+      expect(await owners.live('sha256:a', 'h1', 0, t + 400_000)).toBe('ok');
+      await owners.clearLive('sha256:a', 'h1', 0);
+      expect(await owners.move('sha256:a', 0, 'h2', t + 400_001, 90_000, t)).toBe('reset');
+      expect(await owners.get('sha256:a')).toEqual({
+        host: 'h1',
+        epoch: 0,
+        liveV: 2,
+        liveVAt: t + 400_000,
+      });
+      await done();
+    });
+
+    it('move is reset on another orphanAt, or none, and writes nothing', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000, 1000)).toBe('reset');
+      await owners.markOrphan('sha256:a', 0, 2000, 90_000);
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000, 1000)).toBe('reset');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h1', epoch: 0, orphanAt: 2000 });
+      // Order: stale and the same-host throw come before reset; reset before live.
+      expect(await owners.move('sha256:a', 1, 'h2', 1e12, 90_000, 1000)).toBe('stale');
+      await expect(owners.move('sha256:a', 0, 'h1', 1e12, 90_000, 1000)).rejects.toThrow(
+        RangeError,
+      );
+      await owners.live('sha256:a', 'h1', 0, 1e12);
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000, 2000)).toBe('reset');
+      await done();
+    });
+
+    it('move writes a record with no orphanAt', async () => {
+      const { owners, done } = await make();
+      await owners.ensure('sha256:a', 'h1');
+      await owners.markOrphan('sha256:a', 0, 1000, 90_000);
+      expect(await owners.move('sha256:a', 0, 'h2', 1e12, 90_000, 1000)).toBe('moved');
+      expect(await owners.get('sha256:a')).toEqual({ host: 'h2', epoch: 1 });
       await done();
     });
   });
@@ -204,18 +416,55 @@ describe('RedisBuildOwners', () => {
       const id = `sha256:race-${round}`;
       await owners.ensure(id, 'h1');
       await owners.live(id, 'h1', 0, 0); // old: t - 0 >= 90_000
+      await owners.markOrphan(id, 0, t, 90_000);
       const liveFirst = round % 2 === 0;
-      const first = liveFirst ? owners.live(id, 'h1', 0, t) : mover.move(id, 0, 'h2', t, 90_000);
-      const second = liveFirst ? mover.move(id, 0, 'h2', t, 90_000) : owners.live(id, 'h1', 0, t);
+      const moving = () => mover.move(id, 0, 'h2', t, 90_000, t);
+      const first = liveFirst ? owners.live(id, 'h1', 0, t) : moving();
+      const second = liveFirst ? moving() : owners.live(id, 'h1', 0, t);
       const [a, b] = await Promise.all([first, second]);
       const [live, move] = liveFirst ? [a, b] : [b, a];
       const rec = await owners.get(id);
       if (live === 'ok') {
-        expect(move).toBe('live');
-        expect(rec).toEqual({ host: 'h1', epoch: 0, liveAt: t, liveEpoch: 0 });
+        // The live write cleared the orphan the move waited on.
+        expect(move).toBe('reset');
+        expect(rec).toEqual({
+          host: 'h1',
+          epoch: 0,
+          liveAt: t,
+          liveEpoch: 0,
+          liveV: 2,
+          liveVAt: t,
+        });
       } else {
         expect([live, move]).toEqual(['stale', 'moved']);
         expect(rec).toEqual({ host: 'h2', epoch: 1 });
+      }
+    }
+    other.destroy();
+    await done();
+  });
+
+  it('a live write and a mark racing on one record never leave orphanAt beside a fresh marker', async () => {
+    // As the live/move race: the mark goes through a second connection, in alternating order.
+    const other = client.duplicate();
+    await other.connect();
+    const { key, owners, done } = isolated();
+    const sweep = new RedisBuildOwners(other as unknown as OwnerRedisLike, key);
+    const t = 1_000_000;
+    for (let round = 0; round < 50; round++) {
+      const id = `sha256:mark-${round}`;
+      await owners.ensure(id, 'h1');
+      await owners.live(id, 'h1', 0, 0); // old: t - 0 >= 90_000
+      const liveFirst = round % 2 === 0;
+      const first = liveFirst ? owners.live(id, 'h1', 0, t) : sweep.markOrphan(id, 0, t, 90_000);
+      const second = liveFirst ? sweep.markOrphan(id, 0, t, 90_000) : owners.live(id, 'h1', 0, t);
+      const [a, b] = await Promise.all([first, second]);
+      const [live, mark] = liveFirst ? [a, b] : [b, a];
+      expect(live).toBe('ok');
+      expect(['live', 'marked']).toContain(mark);
+      const rec = (await owners.get(id))!;
+      if (rec.orphanAt !== undefined) {
+        expect(rec.orphanAt - rec.liveAt!).toBeGreaterThanOrEqual(90_000);
       }
     }
     other.destroy();
@@ -241,7 +490,7 @@ describe('RedisBuildOwners', () => {
     await expect(owners.get('sha256:late')).rejects.toThrow(
       'build owner record for sha256:late is malformed',
     );
-    await expect(owners.move('sha256:late', 0, 'h2', 1, 90_000)).rejects.toThrow(
+    await expect(owners.move('sha256:late', 0, 'h2', 1, 90_000, 1)).rejects.toThrow(
       'build owner record for sha256:late is malformed',
     );
     await expect(owners.get('sha256:bad')).rejects.toThrow(
@@ -250,13 +499,114 @@ describe('RedisBuildOwners', () => {
     await expect(owners.get('sha256:junk')).rejects.toThrow(
       'build owner record for sha256:junk is malformed',
     );
-    await expect(owners.all()).rejects.toThrow(/is malformed/);
     await expect(owners.live('sha256:bad', 'h1', 0, 1)).rejects.toThrow(
       'build owner record for sha256:bad is malformed',
     );
-    await expect(owners.move('sha256:junk', 0, 'h2', 1, 90_000)).rejects.toThrow(
+    await expect(owners.move('sha256:junk', 0, 'h2', 1, 90_000, 1)).rejects.toThrow(
       'build owner record for sha256:junk is malformed',
     );
+    await expect(owners.markOrphan('sha256:junk', 0, 1, 90_000)).rejects.toThrow(
+      'build owner record for sha256:junk is malformed',
+    );
+    await expect(owners.clearOrphan('sha256:junk', 0)).rejects.toThrow(
+      'build owner record for sha256:junk is malformed',
+    );
+    // Typed, from parse() and from a script's verdict alike, so orphanRefusal can tell it from an
+    // outage (#1453).
+    await expect(owners.get('sha256:junk')).rejects.toBeInstanceOf(MalformedOwnerRecord);
+    await expect(owners.clearOrphan('sha256:junk', 0)).rejects.toMatchObject({
+      name: 'MalformedOwnerRecord',
+      buildId: 'sha256:junk',
+    });
+    await done();
+  });
+
+  it('reads a liveV that is not a whole number of at least 1, or a non-number liveVAt, as malformed', async () => {
+    const { key, owners, done } = isolated();
+    for (const [id, extra] of [
+      ['sha256:v0', { liveV: 0 }],
+      ['sha256:vf', { liveV: 2.5 }],
+      ['sha256:vs', { liveV: '2' }],
+      ['sha256:va', { liveV: 2, liveVAt: 'x' }],
+    ] as const) {
+      await client.hSet(key, id, JSON.stringify({ host: 'h1', epoch: 0, ...extra }));
+      await expect(owners.get(id)).rejects.toThrow(`build owner record for ${id} is malformed`);
+      await expect(owners.live(id, 'h1', 0, 1)).rejects.toThrow(
+        `build owner record for ${id} is malformed`,
+      );
+    }
+    await done();
+  });
+
+  it("an older relay's live write keeps the mark but moves liveAt off liveVAt", async () => {
+    // A plan-2/3 relay's script decodes and re-encodes the record, so it keeps fields it does not
+    // know: liveV stays, and only liveAt and liveVAt disagreeing tell its write from this one's.
+    const { key, owners, done } = isolated();
+    await client.hSet(
+      key,
+      'sha256:old',
+      JSON.stringify({ host: 'h1', epoch: 0, liveAt: 5000, liveEpoch: 0, liveV: 2, liveVAt: 1000 }),
+    );
+    expect(await owners.get('sha256:old')).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: 5000,
+      liveEpoch: 0,
+      liveV: 2,
+      liveVAt: 1000,
+    });
+    expect(relayCurrent((await owners.get('sha256:old'))!)).toBe(false);
+    // This release's write puts them back together.
+    expect(await owners.live('sha256:old', 'h1', 0, 6000)).toBe('ok');
+    expect(relayCurrent((await owners.get('sha256:old'))!)).toBe(true);
+    await done();
+  });
+
+  it("clearLive after an older relay's live write drops the mark: no liveAt left beside a stale liveVAt", async () => {
+    // A mixed rollout: an older relay wrote liveAt last, then this release's teardown cleared it.
+    // Keeping {liveV: 2, liveVAt} with no liveAt would read as current; the clear must not.
+    const old = { host: 'h1', epoch: 0, liveAt: 5000, liveEpoch: 0, liveV: 2, liveVAt: 1000 };
+    const { key, owners, done } = isolated();
+    await client.hSet(key, 'sha256:old', JSON.stringify(old));
+    const memory = new MemoryBuildOwners();
+    (memory as unknown as { recs: Map<string, unknown> }).recs.set('sha256:old', { ...old });
+    for (const o of [owners, memory]) {
+      expect(relayCurrent((await o.get('sha256:old'))!)).toBe(false);
+      await o.clearLive('sha256:old', 'h1', 0);
+      expect(await o.get('sha256:old')).toEqual({ host: 'h1', epoch: 0 });
+      expect(relayCurrent((await o.get('sha256:old'))!)).toBe(false);
+    }
+    await done();
+  });
+
+  it('reads a non-number orphanAt as malformed', async () => {
+    const { key, owners, done } = isolated();
+    await client.hSet(key, 'sha256:orph', JSON.stringify({ host: 'h1', epoch: 0, orphanAt: 'x' }));
+    await expect(owners.get('sha256:orph')).rejects.toThrow(
+      'build owner record for sha256:orph is malformed',
+    );
+    await expect(owners.markOrphan('sha256:orph', 0, 1, 90_000)).rejects.toThrow(
+      'build owner record for sha256:orph is malformed',
+    );
+    await expect(owners.live('sha256:orph', 'h1', 0, 1)).rejects.toThrow(
+      'build owner record for sha256:orph is malformed',
+    );
+    await done();
+  });
+
+  it('all skips a malformed field and names it, answering the good records', async () => {
+    const { key, owners, done } = isolated();
+    await owners.ensure('sha256:a', 'h1');
+    await owners.markOrphan('sha256:a', 0, 1_766_000_000_000, 90_000);
+    await owners.ensure('sha256:b', 'h2');
+    await client.hSet(key, 'sha256:junk', 'not json');
+    expect(await owners.all()).toEqual({
+      owners: new Map([
+        ['sha256:a', { host: 'h1', epoch: 0, orphanAt: 1_766_000_000_000 }],
+        ['sha256:b', { host: 'h2', epoch: 0 }],
+      ]),
+      malformed: ['sha256:junk'],
+    });
     await done();
   });
 });

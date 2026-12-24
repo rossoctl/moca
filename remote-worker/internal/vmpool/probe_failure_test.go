@@ -11,7 +11,8 @@ import (
 // Probe marks each failure by what it says (ErrProbeSnapshot, ErrProbeDeadline), so that
 // -probe-restore bars a copied build from a host only for a failure the snapshot is to blame
 // for. A restore's setup on the host (its cgroup, jail, workspace image, jailer, API socket)
-// says nothing about the snapshot; its load, its resume and the guest's `true` do.
+// says nothing about the snapshot, nor does a load or resume the VMM never answers; Firecracker's
+// refusal of the load or the resume, and the guest's `true`, do.
 
 func probeErr(t *testing.T, p Pool) error {
 	t.Helper()
@@ -36,7 +37,9 @@ func TestProbeMarksTheSnapshotsOwnFailures(t *testing.T) {
 	})
 	t.Run("resume", func(t *testing.T) {
 		p, lc, _ := testPool(t)
-		lc.setResumeFn(func(*fakeVM, context.Context) error { return errors.New("resume: vcpu fault") })
+		lc.setResumeFn(func(*fakeVM, context.Context) error {
+			return MarkSnapshotResume(errors.New("fcapi: PATCH /vm: Failed to resume vCPUs (status 400)"))
+		})
 		if err := probeErr(t, p); !errors.Is(err, ErrProbeSnapshot) {
 			t.Fatalf("err = %v, want ErrProbeSnapshot", err)
 		}
@@ -64,6 +67,18 @@ func TestProbeLeavesTheHostsFailuresUnmarked(t *testing.T) {
 		err := probeErr(t, p)
 		if errors.Is(err, ErrProbeSnapshot) || errors.Is(err, ErrProbeDeadline) {
 			t.Fatalf("err = %v: a setup failure is marked", err)
+		}
+	})
+	t.Run("a resume the VMM never answers", func(t *testing.T) {
+		// A VMM the host killed after the load (a cgroup or OOM kill): twice in a row must not
+		// bar the build from this host.
+		p, lc, _ := testPool(t)
+		lc.setResumeFn(func(*fakeVM, context.Context) error {
+			return errors.New("firecracker: resume vm-1: fcapi: PATCH /vm: EOF")
+		})
+		err := probeErr(t, p)
+		if errors.Is(err, ErrProbeSnapshot) || errors.Is(err, ErrProbeDeadline) {
+			t.Fatalf("err = %v: a resume with no answer is marked", err)
 		}
 	})
 	t.Run("closed", func(t *testing.T) {

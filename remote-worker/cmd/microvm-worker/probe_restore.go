@@ -19,15 +19,15 @@ import (
 
 // Exit codes of -probe-restore. The host agent turns probeIncompatible into a build that is
 // never placed on this host again, so it is kept for one meaning only: this snapshot was
-// asked to restore here, and its load, its resume or its `true` failed (vmpool's
-// ErrProbeSnapshot). Anything that says nothing about the snapshot (the host's own setup
-// before the load, the probe's deadline, an interrupted probe) is probeHostFailed, which the
-// agent retries.
+// asked to restore here, and Firecracker refused its load or its resume, or its `true` failed
+// (vmpool's ErrProbeSnapshot). Anything that says nothing about the snapshot (the host's own
+// setup before the load, a load or resume the VMM never answered, the probe's deadline, an
+// interrupted probe) is probeHostFailed, which the agent retries.
 const (
 	probeOK           = 0
 	probeUnusable     = 2 // usage, or a snapshot that fails verification or its own workspace check
 	probeOtherType    = 3 // the manifest's instance_type is not this host's, read from a metadata service
-	probeIncompatible = 4 // the snapshot's load, resume or `true` failed
+	probeIncompatible = 4 // Firecracker refused the snapshot's load or resume, or its `true` failed
 	probeHostFailed   = 5 // the probe could not run on this host
 	// probeTypeUnproven: another instance type, but this host's read from the DMI fallback, which a
 	// cloud host with a slow metadata service also reads. Not proven, so never a bar (3), and not a
@@ -182,12 +182,12 @@ func probeSliceFor(parent string) string {
 //
 // Exit 0 (probeOK): verified, restored, `true` ran and the VM was destroyed. 2: usage, or a
 // snapshot that fails verification. 3: another instance type, this host's read from a
-// metadata service. 4: the snapshot's load (Firecracker refusing it), its resume or its
+// metadata service. 4: the snapshot's load or resume (Firecracker refusing it) or its
 // `true` failed, within the probe's deadline (vmpool.ErrProbeSnapshot). 5: the probe could not
 // run on this host (a missing jailer, Firecracker or mkfs.ext4, a /dev/kvm that does not open
 // read-write, the restore's setup before the load: its cgroup, jail, workspace image, jailer
-// or API socket; a load Firecracker never answers; the probe's deadline, the launcher, the pool, a
-// failed close, a signal). 6: another instance type read from the DMI fallback
+// or API socket; a load or resume Firecracker never answers, or the workspace mount after the
+// resume; the probe's deadline, the launcher, the pool, a failed close, a signal). 6: another instance type read from the DMI fallback
 // (hostInstanceType), which a cloud host with a slow metadata service also reads. The last
 // stderr line names the outcome. Firecracker only: the Cloud Hypervisor arm's systemd scopes and
 // run directory are not per-run, so it exits 5.
@@ -403,6 +403,16 @@ func startProbeRun(base, cgRoot, slice string, logger *log.Logger, deferFn func(
 // cgroup.controllers lists memory, and writes +memory into the cgroup.subtree_control of each
 // level from that one back down to rel. The cgroup root's own subtree_control is never written:
 // when no level below the root has memory, the host has not delegated it, and that is an error.
+//
+// On a Moca Sandbox host rel is sbx.slice, a systemd slice that is not delegated, which
+// install-host.sh's install_units otherwise keeps systemd's alone: the probe enables memory on
+// the chain down to sbx.slice/sbx-probe.slice, and then on that slice and the run (startProbeRun).
+// The write holds: while sbx-probe.slice keeps +memory in its own subtree_control (the slice
+// outlives each run), the kernel refuses a later daemon-reload's removal of memory from sbx.slice
+// with EBUSY. It is safe: it sets no limit and changes no accounting, and only makes memory
+// available in the slice's children, as systemd itself does for a worker's slice with memory
+// accounting. A reload that lands between these writes fails the probe at its next write (exit 5,
+// retried), never a worker.
 func delegateMemoryTo(cgRoot, rel string) error {
 	if rel == "." || rel == "" {
 		return fmt.Errorf("the probe slice is a child of the cgroup root, whose subtree_control the probe never writes")

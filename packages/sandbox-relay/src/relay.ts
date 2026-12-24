@@ -212,7 +212,7 @@ export interface RelayDeps {
    * session then writes the record's live marker before each presence put (the first, each refresh
    * and each retry), so the marker is renewed on presenceRefreshMs's cadence: 'stale' (the build
    * moved) closes the attach, 'missing' keeps it, logged, for the wanted pass to rewrite the
-   * record. Its teardown clears its own marker: the store clears only when the record's host and
+   * record; no landed live write for RELAY_LIVE_LOST_MS drops the session. Its teardown clears its own marker: the store clears only when the record's host and
    * the marker's liveEpoch are the session's, so a marker since rewritten by a displacing session
    * (same host, higher epoch) or by the build's new owner is left alone. Needs presenceRefreshMs, or
    * createRelay throws.
@@ -278,6 +278,11 @@ interface Parked {
    * Hello that passed the attach check, from its worker token's claims.
    */
   owner?: { buildId: string; host: string; epoch: number };
+  /**
+   * For a checked session: when (the relay's `now`) its last landed live write was issued, the
+   * attach check's at first. RELAY_LIVE_LOST_MS after it with none since, the session is dropped.
+   */
+  liveOkAt?: number;
 }
 
 /** One routeLeaseControl awaiting the worker's LeaseControlResult. */
@@ -291,6 +296,17 @@ interface PendingRelease {
   resolve: (r: ReleaseResult) => void;
   reject: (err: Error) => void;
 }
+
+/**
+ * How long a checked session may go without a landed live write before the relay drops it (host
+ * failover §6.2, §6.4), ms, counted from the issue of its last write that landed, the attach
+ * check's first. Its marker lapses SH_OWNER_LIVE_SECONDS after that write, and the control plane
+ * may then mark the build orphaned and move it: a worker still attached would never self-fence.
+ * Dropping the session first ends the worker's relay stream, so its self-fence runs. Must stay
+ * below the control plane's SH_OWNER_LIVE_SECONDS floor (OWNER_LIVE_MIN_S, 90 s, failover.ts),
+ * which refuses a boot below it: the two must stay ordered.
+ */
+export const RELAY_LIVE_LOST_MS = 60_000;
 
 /** Presence-put backoff: 250 ms, doubling, capped at 10 s, with no attempt limit (#423, Task 16b). */
 const PRESENCE_RETRY_BASE_MS = 250;
@@ -540,7 +556,9 @@ export function createRelay(deps: RelayDeps): Relay {
    * marker back. 'stale' means the build moved to another owner: the session is torn down, its
    * stream closed, and nothing is put. 'missing' (a Redis that lost the record) keeps the attach,
    * logged, until the control plane's wanted pass rewrites the record. A live write that fails is a
-   * failed attempt.
+   * failed attempt. A checked session whose live writes have not landed ('ok' or 'missing': the
+   * store answered) for RELAY_LIVE_LOST_MS since the last one that did is torn down and its stream
+   * closed, a timer re-armed at each landed write, so a hung write counts as well as a failing one.
    */
   function putPresence(id: string, session: Parked, rec: SandboxRecord): void {
     let delay = PRESENCE_RETRY_BASE_MS;
@@ -552,6 +570,27 @@ export function createRelay(deps: RelayDeps): Relay {
         ? undefined
         : Math.max(1, Math.round(refreshMs * (1 - PRESENCE_REFRESH_JITTER * random())));
     const live = () => sessions.get(id) === session;
+    // The live-lost timer of a checked session, re-armed from each landed live write.
+    let lostHandle: unknown;
+    // Named: the ownership tests tell this timer from presence's by its function's name.
+    const liveLost = () => {
+      lostHandle = undefined;
+      if (!live()) return;
+      console.error(
+        `attach for ${id} closed: its ownership live marker could not be refreshed for ${RELAY_LIVE_LOST_MS / 1000} s`,
+      );
+      // The stream ends at once, not after teardown's Redis writes: a Redis that hangs is what armed
+      // this timer, and the worker self-fences only once its stream ends. Teardown's synchronous
+      // part (the session leaves the map, the remove is issued) runs first; the 'end' it may emit
+      // then finds the session gone (identity-guarded) and does nothing.
+      void session.teardown();
+      close(session.stream);
+    };
+    const armLost = (fromMs: number) => {
+      if (lostHandle !== undefined) timers.clearTimeout(lostHandle);
+      lostHandle = timers.setTimeout(liveLost, Math.max(0, RELAY_LIVE_LOST_MS - (now() - fromMs)));
+    };
+    if (session.owner) armLost(session.liveOkAt ?? now());
     // Resolves true once the put landed, false if the attempt ended without one. Async, so a
     // synchronous throw from a store is a failed attempt too, not an escape from the retry; without
     // an owner the put is still issued synchronously, as before.
@@ -559,6 +598,7 @@ export function createRelay(deps: RelayDeps): Relay {
       const owner = session.owner;
       if (owner) {
         let result: LiveResult;
+        const issuedAt = now();
         try {
           result = await deps.owners!.live(owner.buildId, owner.host, owner.epoch, wallNow());
         } catch (e) {
@@ -566,9 +606,12 @@ export function createRelay(deps: RelayDeps): Relay {
           throw new Error(`ownership live write failed: ${message}`);
         }
         if (!live()) return false;
+        if (result !== 'stale') armLost(issuedAt);
         if (result === 'stale') {
           console.error(`attach for ${id} closed: its build moved to another owner`);
-          void session.teardown().then(() => close(session.stream));
+          // At once, as liveLost does: never behind teardown's Redis writes.
+          void session.teardown();
+          close(session.stream);
           return false;
         }
         if (result === 'missing') {
@@ -609,6 +652,8 @@ export function createRelay(deps: RelayDeps): Relay {
     session.cancelPresence = () => {
       if (handle !== undefined) timers.clearTimeout(handle);
       handle = undefined;
+      if (lostHandle !== undefined) timers.clearTimeout(lostHandle);
+      lostHandle = undefined;
     };
     attempt();
   }
@@ -725,6 +770,7 @@ export function createRelay(deps: RelayDeps): Relay {
       hello: Hello,
       binding: AttachBinding | undefined,
       owner?: Parked['owner'],
+      liveOkAt?: number,
     ): void {
       sandboxId = id;
       const session: Parked = {
@@ -738,6 +784,7 @@ export function createRelay(deps: RelayDeps): Relay {
         teardown,
         ...(binding ? { workload: binding.workload } : {}),
         ...(owner ? { owner } : {}),
+        ...(liveOkAt !== undefined ? { liveOkAt } : {}),
       };
       own = session;
       sessions.set(id, session);
@@ -789,6 +836,7 @@ export function createRelay(deps: RelayDeps): Relay {
       if (rec.host !== claims.host) return refuse("worker token host is not the build's owner");
       if (epoch < rec.epoch) return refuse("worker token epoch is below the ownership record's");
       let live: LiveResult;
+      const liveOkAt = now();
       try {
         live = await owners.live(claims.bld, claims.host, epoch, wallNow());
       } catch {
@@ -815,7 +863,7 @@ export function createRelay(deps: RelayDeps): Relay {
         void other.teardown();
         close(other.stream);
       }
-      park(id, hello, undefined, { buildId: claims.bld, host: claims.host, epoch });
+      park(id, hello, undefined, { buildId: claims.bld, host: claims.host, epoch }, liveOkAt);
     }
     /**
      * Registered for both 'end' and 'error', and a stream can emit both. Guarded by session

@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.64.0
+  version: 1.65.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -136,6 +136,7 @@ components:
             - no_active_slot
             - template_unavailable
             - template_not_active
+            - host_unavailable
             - template_retired
             - build_in_use
             - worker_tokens_off
@@ -195,7 +196,8 @@ components:
             snapshot's memory file is missing or not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
-            `unavailable`: the build's readinessReason
+            `unavailable`: the build's readinessReason. (1.65.0) host_unavailable:
+            `host_unavailable`
         rule:
           type: string
           description: |
@@ -245,7 +247,31 @@ components:
           type: string
           description: |
             template_unavailable, no_active_slot and template_not_active: the build's readiness
-            (template lifecycle spec §3.3)
+            (template lifecycle spec §3.3); (1.65.0) host_unavailable: `unavailable`
+        until:
+          type: integer
+          minimum: 0
+          description: |
+            1.65.0, host_unavailable: when another host is expected to take the build over, epoch
+            seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`
+        stuck:
+          type: string
+          enum:
+            [
+              no_report,
+              incomplete,
+              blocklist_off,
+              fsync_not_below_timeout,
+              relay_too_old,
+              no_failover_target,
+            ]
+          description: |
+            1.65.0, host_unavailable: why no other host can take the build over (a host's fence
+            report missing, incomplete or unsafe; `relay_too_old`, the build's record shows no live
+            write from a relay with the live-lost drop (this release on) since it was written: an
+            older relay attached it last, or no worker has attached since a move, a heal or the
+            upgrade, most likely an un-upgraded relay; or no fresh host holding a copy); the build
+            waits for its own host's return. Absent with `until`
     TurnGrants:
       type: object
       description: |
@@ -844,6 +870,7 @@ components:
           start_failed,
           install_failed,
           preempted,
+          host_unavailable,
         ]
       description: |
         present only with readiness `unavailable` (1.12.0): why placement left the build waiting,
@@ -877,6 +904,14 @@ components:
         placed again, after the system-wide builds, as soon as a holder has room, and a sandbox on
         it waits at its next token mint (mintSandboxToken). Its owner's charge stays while its
         leases stand. Only a personal build is ever preempted
+
+        `host_unavailable` (1.65.0, host failover design §6.4): the build's host is lost and the
+        build waits for another host to take it over (the deployment runs with SH_FAILOVER=1).
+        It reads so whatever placement and presence still say, with the build's `takeoverAt`, or
+        `takeoverStuck` when no other host can take it over. From the control plane's failover
+        sweep, so until its first tick after a control-plane start (up to 15 s) a build marked
+        before it may not show it yet; a token mint or a create answers `503 host_unavailable`
+        from the first request
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)
@@ -965,6 +1000,26 @@ components:
           description: |
             1.13.0, with `graced`: epoch seconds the grace ends (its last lease's end plus the host's
             idleGraceSeconds)
+        takeoverAt:
+          type: integer
+          minimum: 0
+          description: |
+            1.65.0, with `readinessReason: host_unavailable`: when another host is due to take the
+            build over, epoch seconds (the error body's `until`). Absent with `takeoverStuck`
+        takeoverStuck:
+          type: string
+          enum:
+            [
+              no_report,
+              incomplete,
+              blocklist_off,
+              fsync_not_below_timeout,
+              relay_too_old,
+              no_failover_target,
+            ]
+          description: |
+            1.65.0, with `readinessReason: host_unavailable`: why no other host can take the build
+            over (the error body's `stuck`). Absent with `takeoverAt`
         capacity:
           type: [object, 'null']
           description: |
@@ -2277,7 +2332,9 @@ paths:
           description: |
             `maintenance` (1.40.0), with Retry-After: the session's template is not active and the
             policy's `maintenance` is set, so no activation is taken until an admin clears it. A
-            session on an active template is created as ever
+            session on an active template is created as ever. `host_unavailable` (1.65.0) with
+            Retry-After, as the sandbox create: the template's build is orphaned on a lost host,
+            waiting for a takeover; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4401,7 +4458,9 @@ paths:
         '503':
           description: |
             `maintenance` (1.40.0), with Retry-After: the policy's `maintenance` is set, so no
-            activation is taken until an admin clears it
+            activation is taken until an admin clears it; `host_unavailable` (1.65.0), with
+            Retry-After, as the token mint: the build is orphaned on a lost host, waiting for a
+            takeover, and no lease is taken (it would point placement at the lost host)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5029,6 +5088,21 @@ paths:
         copy is in progress on the host: a build's published copy is not unpublished while any host
         assigned its copy lists it there, or has sent no inventory since the control plane started.
         A malformed entry is dropped. A control plane before 1.64.0 ignores both.
+
+        `fence` (1.65.0, host failover design §6.4) is optional, sent only by a host with
+        `limits.shared: true`: the terms a takeover of the host's workspaces is bounded by. The
+        CephFS session settings as the operator set them on the host (`sessionTimeoutS`,
+        `sessionAutocloseS`, `blocklistOnTimeout`), and the worker's own (`selfFenceS`, `fsyncS`,
+        `detectS`, `flushS`, from `microvm-worker -fence-times`, each the largest over the host's
+        installed workers). A field the host does not know is left out. A field of the wrong type,
+        or a negative or non-finite number, is dropped. The control plane keeps every host's last
+        inventory time, `shared` and `fence` in Redis (`sbx:host-fence`), and with SH_FAILOVER=1
+        computes the takeover wait from them, over every host's last report:
+        max(max `sessionAutocloseS`, max `detectS` + max `fsyncS` + max `selfFenceS` + max
+        `flushS`) + SH_FAILOVER_MARGIN_SECONDS. No build fails over while a shared host's last
+        report lacks the block or a field of it, any host reports `blocklistOnTimeout: false`, or
+        any host's `fsyncS` is not below its own `sessionTimeoutS`. A control plane before 1.65.0
+        ignores it.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5046,6 +5120,45 @@ paths:
                     1.60.0, optional: the moca commit the reporting agent is (the checkout its
                     units run, $SBX_SRV/src by default). Absent from an older agent; a non-sha
                     value is dropped
+                fence:
+                  type: object
+                  description: |
+                    1.65.0, optional, only with `limits.shared: true`: the host's fence terms, in
+                    seconds (host failover design §6.4). Each field is present only when the host
+                    knows it; absent from an older agent or a host without SBX_SHARED
+                  properties:
+                    sessionTimeoutS:
+                      type: number
+                      minimum: 0
+                      description: the CephFS MDS session_timeout (SBX_CEPH_SESSION_TIMEOUT_S)
+                    sessionAutocloseS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        the CephFS MDS session_autoclose (SBX_CEPH_SESSION_AUTOCLOSE_S): T_ceph
+                    blocklistOnTimeout:
+                      type: boolean
+                      description: |
+                        mds_session_blocklist_on_timeout (SBX_CEPH_BLOCKLIST_ON_TIMEOUT); false
+                        gives no failover anywhere
+                    selfFenceS:
+                      type: number
+                      minimum: 0
+                      description: T_self, the worker's SH_WORKER_SELF_FENCE_SECONDS (default 60)
+                    fsyncS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        T_fsync, the worker's SH_EXEC_FSYNC_SECONDS (default 30); must be below
+                        sessionTimeoutS, or no build anywhere fails over
+                    detectS:
+                      type: number
+                      minimum: 0
+                      description: T_detect, the worker's relay keepalive, 30 + 10 (40)
+                    flushS:
+                      type: number
+                      minimum: 0
+                      description: T_flush, the fence's two bounded storage steps, 2 x 30 (60)
                 copying:
                   type: array
                   items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
@@ -6488,7 +6601,9 @@ paths:
             `maintenance` is set, so no sandbox is created until an admin clears it (a replayed
             `Idempotency-Key` included: the key is read after this check), or
             `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
-            flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16)
+            flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16), or
+            `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is
+            orphaned on a lost host, waiting for a takeover; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6728,7 +6843,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: redis_unavailable
+          description: |
+            `redis_unavailable`, or `host_unavailable` (1.65.0, host failover spec §6.4) with
+            `readiness: unavailable`, `reason: host_unavailable`, and `until` or `stuck`, on an
+            activity mint: the sandbox's build is orphaned on a lost host (the deployment runs
+            with SH_FAILOVER=1) and waits for another host to take it over. No lease is taken.
+            Retry-After is the seconds to `until` (at least 1) plus 30, or 30 when `stuck`: a
+            wait (`mocactl` waits within the same 10 minutes)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -2,7 +2,8 @@ import { ProvenanceStore } from './provenance.js';
 import { FilePolicyStore } from './template-policy-store.js';
 import { HostRegistry } from './host-handlers.js';
 import { RedisBuildOwners, type OwnerRedisLike } from './build-owner.js';
-import { templateHostsFromEnv, workerTokensFromEnv } from './host-config.js';
+import { RedisHostFenceStore, type HostFenceRedisLike } from './host-fence.js';
+import { templateHostsFromEnv, workerTokensEnabled, workerTokensFromEnv } from './host-config.js';
 import { DEFAULT_COPY_DISK_MARGIN_GB } from './distribution.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
@@ -72,6 +73,13 @@ import type { ResultRedisLike } from './turn-result.js';
 import { parseDestination } from './egress-destination.js';
 import { NotifyStore } from './notify-store.js';
 import { startNotifySweep } from './notify-sweep.js';
+import {
+  DEFAULT_FAILOVER_MARGIN_S,
+  DEFAULT_OWNER_LIVE_S,
+  FailoverMemory,
+  OWNER_LIVE_MIN_S,
+  startFailoverSweep,
+} from './failover.js';
 import { WantedWake } from './wanted-wake.js';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -172,6 +180,46 @@ function trustedProxyHopsFromEnv(env: NodeJS.ProcessEnv): number {
 function copyDiskMarginFromEnv(env: NodeJS.ProcessEnv): { copyDiskMarginGb: number } {
   return {
     copyDiskMarginGb: countEnv(env, 'SH_COPY_DISK_MARGIN_GB', DEFAULT_COPY_DISK_MARGIN_GB),
+  };
+}
+
+/**
+ * The crash takeover settings (host failover §6.4):
+ *
+ *   SH_FAILOVER                 1: orphaned builds move to another host once T_fence has passed.
+ *                               Unset, 0 or empty: off (the hosts' fence reports are still kept).
+ *                               1 needs SH_WORKER_TOKENS=1: the move rides on the token's epoch.
+ *   SH_FAILOVER_MARGIN_SECONDS  added to the largest reported fence time; whole, default 30.
+ *   SH_OWNER_LIVE_SECONDS       how long a relay's live marker holds off an orphan or a move; whole,
+ *                               at least OWNER_LIVE_MIN_S (90), default 90.
+ *
+ * Any other value refuses the boot, so a typo never leaves failover silently off or unsafe.
+ */
+
+function failoverFromEnv(env: NodeJS.ProcessEnv): {
+  failover: boolean;
+  failoverMarginS: number;
+  ownerLiveS: number;
+} {
+  const on = env.SH_FAILOVER ?? '';
+  if (on !== '' && on !== '0' && on !== '1') throw new Error('SH_FAILOVER must be 1 or 0');
+  if (on === '1' && !workerTokensEnabled(env))
+    throw new Error(
+      'SH_FAILOVER=1 needs SH_WORKER_TOKENS=1: a move rides on the worker token epoch',
+    );
+  const ownerLiveS = countEnv(env, 'SH_OWNER_LIVE_SECONDS', DEFAULT_OWNER_LIVE_S);
+  // Must stay above the relay's RELAY_LIVE_LOST_MS (60 s, sandbox-relay relay.ts): a relay whose
+  // live writes fail drops the session 60 s after its last landed write, so the marker must outlast
+  // that, or a still-attached worker's build could be marked and moved.
+  if (ownerLiveS < OWNER_LIVE_MIN_S)
+    throw new Error(
+      `SH_OWNER_LIVE_SECONDS must be at least ${OWNER_LIVE_MIN_S}, got "${ownerLiveS}": ` +
+        'the relay drops a session whose live writes fail only after 60 s, and the marker must outlast that',
+    );
+  return {
+    failover: on === '1',
+    failoverMarginS: countEnv(env, 'SH_FAILOVER_MARGIN_SECONDS', DEFAULT_FAILOVER_MARGIN_S),
+    ownerLiveS,
   };
 }
 
@@ -451,6 +499,7 @@ function profileConfigFromEnv(env: NodeJS.ProcessEnv): CpConfig {
     templateHosts: templateHostsFromEnv(env, [env.SH_EXCHANGE_TOKEN ?? ''].filter(Boolean)),
     ...workerTokensFromEnv(env),
     ...copyDiskMarginFromEnv(env),
+    ...failoverFromEnv(env),
     ...grantTtlsFromEnv(env),
     exchangeToken: required(env, 'SH_EXCHANGE_TOKEN'),
     defaultInferenceEndpoint: env.SH_DEFAULT_INFERENCE_ENDPOINT || undefined,
@@ -532,6 +581,7 @@ function combinedProfileConfig(env: NodeJS.ProcessEnv, harness: CpConfig): CpCon
     ]),
     ...workerTokensFromEnv(env),
     ...copyDiskMarginFromEnv(env),
+    ...failoverFromEnv(env),
   };
 }
 
@@ -599,6 +649,7 @@ function sandboxProfileConfig(env: NodeJS.ProcessEnv): CpConfig {
     ]),
     ...workerTokensFromEnv(env),
     ...copyDiskMarginFromEnv(env),
+    ...failoverFromEnv(env),
     ...tokenTtlsFromEnv(env),
     ...grantTtlsFromEnv(env),
     // The sandbox profile serves the login routes too, so its login starts are bounded per source.
@@ -1032,6 +1083,10 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     presence: redisPresenceReader(client as unknown as PresenceRedisLike),
     // Kept with failover off too (host failover spec §6.2), so turning it on finds every record.
     buildOwners: new RedisBuildOwners(client as unknown as OwnerRedisLike),
+    // Each host's last inventory time and fence report (§6.4), kept across a restart.
+    hostFence: new RedisHostFenceStore(client as unknown as HostFenceRedisLike),
+    // The failover sweep's per-build wait or stuck state (§6.4), empty while SH_FAILOVER is off.
+    failover: new FailoverMemory(),
     ...stores,
     // Each host's narrowing (#1210) applies from its first inventory after the start.
     // Its start time bounds how long an unseen host may be copying (mayBeCopying).
@@ -1090,6 +1145,9 @@ if (isMainModule) {
   // #394: pushes paused and finished turns to the owner's sinks. With MOCA_NOTIFY_ALLOW unset the
   // pass returns before it reads the owner index, so an un-opted deployment pays nothing per tick.
   startNotifySweep(deps);
+  // Host failover §6.4: marks a build orphaned when its owner is silent, and moves it after
+  // T_fence. Only with SH_FAILOVER=1; off, no build is ever marked or moved.
+  if (deps.config.failover === true) startFailoverSweep(deps);
   // The Redis schema version (#509): written if absent, and the process exits on a newer one once
   // Redis answers. In the background, because this server starts before Redis and waits for it.
   void guardSchemaVersion({

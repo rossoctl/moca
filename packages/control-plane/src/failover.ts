@@ -1,0 +1,405 @@
+import { hostManaged } from './activation.js';
+import { relayCurrent, type BuildOwner } from './build-owner.js';
+import { auditBestEffort } from './handler-util.js';
+import type { CpDeps } from './handlers.js';
+import { fenceOf, type FenceRefusal, type HostRecord, type HostRecords } from './host-fence.js';
+import { heldBy } from './host-handlers.js';
+import type { TemplateDoc } from './template-catalog.js';
+
+/**
+ * Crash takeover (host failover spec §6.4, plan 4): a sweep marks a build orphaned when its owner's
+ * agent is silent and no relay holds a live marker for it, waits T_fence from that first sighting,
+ * then moves its ownership to a fresh host holding a verified copy. Every unknown fails closed: a
+ * host with no persisted report is never read as silent, and any doubt about the fence terms keeps
+ * the build where it is.
+ */
+
+/** How often the sweep runs, ms: a mark's orphanAt is at most this late after the condition began. */
+export const FAILOVER_SWEEP_MS = 15_000;
+
+/**
+ * An owner whose persisted last inventory is older than this, seconds, is silent; a target must be
+ * fresher. The agent polls every few seconds, so a minute of silence is a lost host, not a slow one.
+ */
+export const HOST_SILENT_S = 60;
+
+/** SH_FAILOVER_MARGIN_SECONDS's default: added to the largest reported fence time. */
+export const DEFAULT_FAILOVER_MARGIN_S = 30;
+
+/**
+ * SH_OWNER_LIVE_SECONDS's default and its floor. Must stay above the relay's RELAY_LIVE_LOST_MS
+ * (60 s, sandbox-relay relay.ts), which drops a session whose live writes have not landed for that
+ * long: the marker must outlast the drop, so a build is never marked while its worker is attached.
+ */
+export const DEFAULT_OWNER_LIVE_S = 90;
+export const OWNER_LIVE_MIN_S = 90;
+
+/**
+ * Why an orphaned build does not move: a fence refusal; `relay_too_old`, no sign that the relay
+ * that last attached the build drops a session whose live writes fail (relayCurrent); or no host
+ * to move it to.
+ */
+export type FailoverRefusal = FenceRefusal | 'relay_too_old' | 'no_failover_target';
+
+export type Decision =
+  | { kind: 'mark'; buildId: string; epoch: number }
+  | { kind: 'clear'; buildId: string; epoch: number }
+  /** `orphanAt`: the mark the wait ran from; the move lands only while the record still has it. */
+  | { kind: 'move'; buildId: string; epoch: number; to: string; orphanAt: number }
+  /** Orphaned, T_fence not yet passed: `until` is orphanAt + T_fence, epoch ms. */
+  | { kind: 'wait'; buildId: string; until: number }
+  | { kind: 'stuck'; buildId: string; reason: FailoverRefusal };
+
+/** What readiness and the mint's 503 (Task 5) read for a build: its last wait or stuck decision. */
+export type FailoverState =
+  { kind: 'wait'; until: number } | { kind: 'stuck'; reason: FailoverRefusal };
+
+/**
+ * A fresh-host view as the target rule reads it, from the in-memory registry (deps.hosts): its last
+ * inventory time (epoch s), what it holds, how many workers it runs, and whether it is shared.
+ */
+export interface HostLive {
+  at: number;
+  holds: Record<string, string>;
+  running: number;
+  shared: boolean;
+}
+
+/**
+ * The sweep's process memory, held in deps.failover: each build's last wait or stuck decision, and
+ * what was already logged, so a condition that holds for hours is logged once per process.
+ */
+export class FailoverMemory {
+  private readonly states = new Map<string, FailoverState>();
+  /** Hosts logged as unknown (no record, or a malformed one), and malformed owner records. */
+  readonly loggedHosts = new Set<string>();
+  readonly loggedOwners = new Set<string>();
+  /**
+   * When this process's sweep started, epoch ms (startFailoverSweep, or the first tick): no host
+   * reads as silent until HOST_SILENT_S after it, since this process could not hear the hosts before.
+   */
+  startedMs?: number;
+  /**
+   * True once a tick past that grace has completed (sweepFailover): from then on every build marked
+   * in Redis has its state here, within a tick. Until then orphanRefusal reads the ownership record
+   * even for a build presence lists (#1453).
+   */
+  settled = false;
+
+  state(buildId: string): FailoverState | undefined {
+    const s = this.states.get(buildId);
+    return s && { ...s };
+  }
+  /** Sets the build's state; true when it differs from the one held (a change worth a log line). */
+  set(buildId: string, s: FailoverState): boolean {
+    const old = this.states.get(buildId);
+    this.states.set(buildId, s);
+    return (
+      !old ||
+      old.kind !== s.kind ||
+      (s.kind === 'stuck' && old.kind === 'stuck' && old.reason !== s.reason)
+    );
+  }
+  delete(buildId: string): void {
+    this.states.delete(buildId);
+  }
+  /** Forgets every build but these: one whose record is gone has no state. */
+  retain(buildIds: ReadonlySet<string>): void {
+    for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.states.delete(id);
+  }
+}
+
+/**
+ * The owners whose host has no persisted record, or a malformed one: unknown, so their builds get
+ * no decision (Review Focus 1: after a restart, a host whose report has not come back must not read
+ * as silent).
+ */
+export function unknownHosts(owners: Map<string, BuildOwner>, hosts: HostRecords): Set<string> {
+  const bad = new Set(hosts.malformed);
+  const out = new Set<string>();
+  for (const o of owners.values())
+    if (bad.has(o.host) || !hosts.records.has(o.host)) out.add(o.host);
+  return out;
+}
+
+/**
+ * The move target for a build: a host other than the owner, fresh (inventory under silentS old) and
+ * shared in its in-memory view, whose persisted record is shared with a fence block, that holds
+ * the build (heldBy, unpinned) and either built it (`claim.host`) or was assigned a copy
+ * (`copies[host]`) without an `incompatible` failure: hostWorkerToken's rule, so the target can be
+ * issued its worker token. A copy still in progress, or failed and not landed, is not held, so
+ * the host is no target. Ties: fewest workers running, then the host id.
+ */
+function targetOf(
+  buildId: string,
+  owner: string,
+  docs: readonly TemplateDoc[],
+  live: ReadonlyMap<string, HostLive>,
+  records: Map<string, HostRecord>,
+  nowMs: number,
+  silentS: number,
+): string | undefined {
+  const builds = docs.flatMap((d) =>
+    d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
+  );
+  const eligible = (h: string) =>
+    builds.some((b) => {
+      if (b.claim?.host === h) return true;
+      const c = b.copies && Object.hasOwn(b.copies, h) ? b.copies[h] : undefined;
+      return c !== undefined && c.failed?.code !== 'incompatible';
+    });
+  const fresh = [...live]
+    .filter(([id, h]) => {
+      const rec = records.get(id);
+      return (
+        id !== owner &&
+        h.shared &&
+        nowMs - h.at * 1000 < silentS * 1000 &&
+        rec?.shared === true &&
+        rec.fence !== undefined &&
+        eligible(id)
+      );
+    })
+    .map(([id, h]) => ({ id, holds: h.holds, running: h.running }));
+  const held = heldBy(fresh, buildId, undefined);
+  held.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return held[0]?.id;
+}
+
+/**
+ * Each build's decision this tick, from its ownership record (owners), every host's persisted
+ * record (hosts), the catalog (docs) and the fresh-host views (live). Times: nowMs and the
+ * records' orphanAt and liveAt are epoch ms; HostRecord.at and HostLive.at are epoch s.
+ *
+ * A build is orphaned iff its owner's record is shared, the owner's last inventory is older than
+ * silentS, and its live marker is absent or at least liveS old (markOrphan's and move's guard). The
+ * last inventory is the later of the persisted HostRecord.at and the in-memory view's at (a
+ * failed Redis write must not make a reporting host silent).
+ * - Owner unknown (no record, or a malformed one): no decision.
+ * - Owner silent by its reports, but this process's sweep started (startedMs) at most silentS ago:
+ *   no mark and no move. After a control-plane outage every persisted `at` is old because nobody
+ *   listened, not because the hosts were silent; their next inventory comes within the grace. A
+ *   mark already set is kept, neither cleared (the wait would restart) nor acted on, but its wait
+ *   or stuck is decided as below, so the mint and the create answer it from the start (#1453);
+ *   without the target check, since no host has reported to this process yet: a wait, never
+ *   `no_failover_target`.
+ * - Not orphaned: `clear`, only when orphanAt is set (clearOrphan writes even when it is absent).
+ * - Orphaned, no orphanAt: `mark`, then this tick's wait or stuck as though orphanAt were nowMs (the
+ *   state readiness reads at once; the sweep keeps it only when the mark lands). Never a move.
+ * - Orphaned, orphanAt set: the fence over every record first, `stuck` with its reason when it
+ *   refuses; then the owner's relay, `stuck` `relay_too_old` unless relayCurrent (a build with no
+ *   live write from this release, one that never attached included, fails closed); then the
+ *   target, `stuck` `no_failover_target` with none; then `wait` until orphanAt + T_fence, or
+ *   `move` once nowMs has reached it.
+ */
+export function orphanDecisions(i: {
+  owners: Map<string, BuildOwner>;
+  hosts: HostRecords;
+  docs: TemplateDoc[];
+  live: ReadonlyMap<string, HostLive>;
+  nowMs: number;
+  silentS: number;
+  liveS: number;
+  marginS: number;
+  startedMs: number;
+}): Decision[] {
+  const out: Decision[] = [];
+  const unknown = unknownHosts(i.owners, i.hosts);
+  const fence = fenceOf(i.hosts, i.marginS);
+  for (const [buildId, o] of i.owners) {
+    if (unknown.has(o.host)) continue;
+    const rec = i.hosts.records.get(o.host)!;
+    const lastS = Math.max(rec.at, i.live.get(o.host)?.at ?? -Infinity);
+    const silent = i.nowMs - lastS * 1000 > i.silentS * 1000;
+    const graced = i.nowMs - i.startedMs <= i.silentS * 1000;
+    const liveGone = o.liveAt === undefined || i.nowMs - o.liveAt >= i.liveS * 1000;
+    if (!(rec.shared === true && silent && liveGone)) {
+      if (o.orphanAt !== undefined) out.push({ kind: 'clear', buildId, epoch: o.epoch });
+      continue;
+    }
+    if (graced && o.orphanAt === undefined) continue;
+    if (o.orphanAt === undefined) out.push({ kind: 'mark', buildId, epoch: o.epoch });
+    const orphanAt = o.orphanAt ?? i.nowMs;
+    if (!fence.ok) {
+      out.push({ kind: 'stuck', buildId, reason: fence.reason });
+      continue;
+    }
+    // A lapsed marker means the old worker was dropped only if its relay has the live-lost drop.
+    if (!relayCurrent(o)) {
+      out.push({ kind: 'stuck', buildId, reason: 'relay_too_old' });
+      continue;
+    }
+    const until = orphanAt + fence.fenceS * 1000;
+    if (graced) {
+      out.push({ kind: 'wait', buildId, until });
+      continue;
+    }
+    const to = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);
+    if (to === undefined) {
+      out.push({ kind: 'stuck', buildId, reason: 'no_failover_target' });
+      continue;
+    }
+    if (o.orphanAt === undefined || i.nowMs < until) out.push({ kind: 'wait', buildId, until });
+    else out.push({ kind: 'move', buildId, epoch: o.epoch, to, orphanAt: o.orphanAt });
+  }
+  return out;
+}
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * One sweep tick: read the owners, the host records and the catalog, decide, and apply each
+ * decision through the ownership store's guarded scripts, which settle a race with a live write or
+ * another replica's sweep (only one move lands; the first mark stands). A store error costs only
+ * its build; it is logged and the next tick retries. Nothing when failover is off or a store is
+ * missing.
+ */
+export async function sweepFailover(deps: CpDeps): Promise<void> {
+  const owners = deps.buildOwners;
+  const fenceStore = deps.hostFence;
+  const mem = deps.failover;
+  if (deps.config.failover !== true || !owners || !fenceStore || !mem) return;
+  const nowMs = deps.now();
+  mem.startedMs ??= nowMs;
+  const liveS = deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S;
+  const liveMs = liveS * 1000;
+  const all = await owners.all();
+  for (const id of all.malformed)
+    if (!mem.loggedOwners.has(id)) {
+      mem.loggedOwners.add(id);
+      console.error(`failover: build owner record ${id} is malformed; no failover for it`);
+    }
+  const hosts = await fenceStore.all();
+  const docs = (await deps.templates?.list()) ?? [];
+  const live = new Map<string, HostLive>(
+    (deps.hosts?.all() ?? []).map(([id, h]) => [
+      id,
+      { at: h.at, holds: h.holds, running: h.running.length, shared: h.limits.shared === true },
+    ]),
+  );
+  for (const h of unknownHosts(all.owners, hosts))
+    if (!mem.loggedHosts.has(h)) {
+      mem.loggedHosts.add(h);
+      console.error(`failover: host ${h} has no readable report; no decision for its builds`);
+    }
+  mem.retain(new Set(all.owners.keys()));
+  const decisions = orphanDecisions({
+    owners: all.owners,
+    hosts,
+    docs,
+    live,
+    nowMs,
+    silentS: HOST_SILENT_S,
+    liveS,
+    marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
+    startedMs: mem.startedMs,
+  });
+  const decided = new Set(decisions.map((d) => d.buildId));
+  for (const id of all.owners.keys()) if (!decided.has(id)) mem.delete(id);
+  // A build whose mark this tick did not land (owner live again, record moved) keeps no state.
+  const unmarked = new Set<string>();
+  for (const d of decisions) {
+    try {
+      await apply(deps, mem, d, all.owners.get(d.buildId)!, nowMs, liveMs, unmarked);
+    } catch (e) {
+      console.error(`failover: build ${d.buildId}: ${d.kind} failed: ${errText(e)}`);
+      if (d.kind === 'mark') unmarked.add(d.buildId);
+    }
+  }
+  // orphanDecisions' grace, inverted: this tick saw every marked build with the hosts heard.
+  if (nowMs - mem.startedMs > HOST_SILENT_S * 1000) mem.settled = true;
+}
+
+async function apply(
+  deps: CpDeps,
+  mem: FailoverMemory,
+  d: Decision,
+  o: BuildOwner,
+  nowMs: number,
+  liveMs: number,
+  unmarked: Set<string>,
+): Promise<void> {
+  const owners = deps.buildOwners!;
+  switch (d.kind) {
+    case 'mark': {
+      // The time of the write, not the tick's: orphanAt is never before a detach that landed
+      // while this tick worked through the builds before this one.
+      const r = await owners.markOrphan(d.buildId, d.epoch, deps.now(), liveMs);
+      if (r === 'marked')
+        console.error(
+          `failover: build ${d.buildId} orphaned: owner ${o.host} silent, no live worker`,
+        );
+      else if (r !== 'already') unmarked.add(d.buildId);
+      return;
+    }
+    case 'clear':
+      await owners.clearOrphan(d.buildId, d.epoch);
+      mem.delete(d.buildId);
+      console.error(`failover: build ${d.buildId} no longer orphaned (owner ${o.host})`);
+      return;
+    case 'wait':
+    case 'stuck': {
+      if (unmarked.has(d.buildId)) {
+        mem.delete(d.buildId);
+        return;
+      }
+      const s: FailoverState =
+        d.kind === 'wait' ? { kind: 'wait', until: d.until } : { kind: 'stuck', reason: d.reason };
+      if (mem.set(d.buildId, s) && s.kind === 'stuck')
+        console.error(`failover: build ${d.buildId} cannot fail over: ${s.reason}`);
+      return;
+    }
+    case 'move': {
+      // Against the orphanAt the wait ran from: a re-attach and a clean detach since this tick's read
+      // leave no marker but no orphanAt either, and the store answers 'reset' (nothing moves).
+      const r = await owners.move(d.buildId, d.epoch, d.to, nowMs, liveMs, d.orphanAt);
+      if (r !== 'moved') {
+        // Every other answer means the record is not the one decided on: the next tick recomputes
+        // its state from the record as it is, so none is kept (no imminent wait for a moved build).
+        mem.delete(d.buildId);
+        console.error(
+          r === 'reset'
+            ? `failover: build ${d.buildId} not moved: its orphan mark was cleared since it was read; the wait starts again`
+            : `failover: build ${d.buildId} move to ${d.to} answered ${r}; retrying next tick`,
+        );
+        return;
+      }
+      mem.delete(d.buildId);
+      const afterS = Math.floor((nowMs - d.orphanAt) / 1000);
+      console.error(
+        `failover: build ${d.buildId} moved from ${o.host} to ${d.to} at epoch ${d.epoch + 1} after ${afterS} s`,
+      );
+      await auditBestEffort(deps, 'failover', d.buildId, {
+        subject: 'control-plane',
+        decision: 'build_moved',
+        buildId: d.buildId,
+        host: d.to,
+        fromHost: o.host,
+        ownerEpoch: d.epoch + 1,
+      });
+      return;
+    }
+  }
+}
+
+/**
+ * Starts the sweep: one tick every everyMs, and a tick starts only after the previous one ends (a
+ * slow Redis skips intervals, it never runs two at once). Unref'ed, as startGateSweep is. Returns
+ * stop.
+ */
+export function startFailoverSweep(deps: CpDeps, everyMs = FAILOVER_SWEEP_MS): () => void {
+  if (deps.failover) deps.failover.startedMs ??= deps.now();
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    // Nothing may reject out of a setInterval callback on Node 22 (notify-sweep.ts).
+    void sweepFailover(deps)
+      .catch((e) => console.error(`failover: sweep failed: ${errText(e)}`))
+      .finally(() => {
+        running = false;
+      });
+  }, everyMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}

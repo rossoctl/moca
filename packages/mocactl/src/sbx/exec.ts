@@ -154,6 +154,61 @@ const MINT_RETRY_DEFAULT_S = 30;
  */
 const MINT_WAITS: ReadonlySet<string> = new Set(['template_not_active', 'no_active_slot']);
 
+/**
+ * A mint refusal the wait takes (§7.4): MINT_WAITS' 409s, and `503 host_unavailable`, a build whose
+ * host is lost waiting for another host to take it over (host failover §6.4). Any other 503 is not.
+ */
+const mintWaits = (err: unknown): err is ApiError =>
+  err instanceof ApiError &&
+  ((err.status === 409 && MINT_WAITS.has(err.code)) ||
+    (err.status === 503 && err.code === 'host_unavailable'));
+
+/** Why no other host can take a build over: `host_unavailable`'s `stuck`, in words. */
+const STUCK: Record<string, string> = {
+  no_failover_target: 'no other host holds a verified copy',
+  no_report: 'no host has reported its fence terms',
+  incomplete: "a host's fence report is incomplete",
+  blocklist_off: "a host reports CephFS's blocklist on session timeout off",
+  fsync_not_below_timeout: "a host's fsync bound is not below its CephFS session timeout",
+  relay_too_old:
+    "the build's record shows no live write from a relay at this release since it was written (most likely an un-upgraded relay: upgrade it first)",
+};
+
+/**
+ * The line for `503 host_unavailable`, on each wait and on giving up: the expected takeover time
+ * (`until`, epoch s), or that it is overdue once passed (the move lands at the sweep's next tick),
+ * or why no other host can take the build over (`stuck`).
+ */
+function hostUnavailableText(err: ApiError, nowMs: number): string {
+  const head = "the sandbox's host is unavailable";
+  if (err.until !== undefined) {
+    const at = new Date(err.until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    return err.until * 1000 > nowMs
+      ? `${head}; another host is due to take it over at ${at}`
+      : `${head}; its takeover by another host, due at ${at}, is overdue`;
+  }
+  if (err.stuck === undefined) return head;
+  return `${head}, and no other host can take it over yet: ${STUCK[err.stuck] ?? err.stuck}`;
+}
+
+/** A host_unavailable given up on after the wait: its own line, not the server's "retry after". */
+const gaveUp = (err: ApiError, nowMs: number): ApiError =>
+  err.code !== 'host_unavailable'
+    ? err
+    : new ApiError(
+        err.source,
+        err.status,
+        err.code,
+        hostUnavailableText(err, nowMs),
+        err.retryAfterS,
+        err.causeCode,
+        err.reason,
+        {
+          ...(err.until !== undefined ? { until: err.until } : {}),
+          ...(err.stuck !== undefined ? { stuck: err.stuck } : {}),
+        },
+      );
+
 /** How a token mint waits out a worker that is not attached (§7.4). */
 export interface MintWait {
   /** Called before each wait, with the refusal's message and the wait. */
@@ -196,7 +251,8 @@ export function mintWaitOf(c: Pick<SbxCtx, 'io' | 'rt' | 'sleep' | 'signal'>): M
  * never shares a no-activity mint: it waits that one out and mints its own.
  *
  * A mint refused `409 template_not_active` or `409 no_active_slot` (the sandbox's worker is not
- * attached: starting, or waiting for room; §7.4) is asked again after its Retry-After (default
+ * attached: starting, or waiting for room; §7.4), or `503 host_unavailable` (its host is lost and
+ * the build waits for a takeover; host failover §6.4) is asked again after its Retry-After (default
  * 30 s), `wait.onWait` told each time, until `wait.waitBudgetMs` is spent: then that refusal is
  * thrown. Any other refusal is thrown at once.
  */
@@ -264,13 +320,16 @@ export function sandboxTokenFn(
           ...(activity ? {} : { activity: false }),
         });
       } catch (err) {
-        if (!(err instanceof ApiError && err.status === 409 && MINT_WAITS.has(err.code))) throw err;
+        if (!mintWaits(err)) throw err;
         const left = budget - Math.max(slept, now() - start);
-        if (left <= 0) throw err;
+        if (left <= 0) throw slept > 0 ? gaveUp(err, now()) : err;
         const waitMs = Math.min(Math.max(1, err.retryAfterS ?? MINT_RETRY_DEFAULT_S) * 1000, left);
-        // The why beside the message: memory short, stopped for a system-wide template (§7.4).
-        const why = whyUnavailable(err.reason);
-        wait.onWait?.(why ? `${err.message} (${why})` : err.message, waitMs);
+        if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err, now()), waitMs);
+        else {
+          // The why beside the message: memory short, stopped for a system-wide template (§7.4).
+          const why = whyUnavailable(err.reason);
+          wait.onWait?.(why ? `${err.message} (${why})` : err.message, waitMs);
+        }
         await sleep(waitMs, signal);
         slept += waitMs;
         if (signal?.aborted) throw signal.reason;

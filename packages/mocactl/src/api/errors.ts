@@ -25,6 +25,10 @@ export class ApiError extends Error {
    */
   readonly costMib?: number;
   readonly limitMib?: number;
+  /** `host_unavailable` (host failover §6.4): the expected takeover time, epoch seconds. */
+  readonly until?: number;
+  /** `host_unavailable`: why no other host can take the build over (a fence refusal, or no target). */
+  readonly stuck?: string;
   constructor(
     readonly source: ErrorSource,
     readonly status: number,
@@ -44,6 +48,8 @@ export class ApiError extends Error {
     if (details.heldBy !== undefined) this.heldBy = details.heldBy;
     if (details.costMib !== undefined) this.costMib = details.costMib;
     if (details.limitMib !== undefined) this.limitMib = details.limitMib;
+    if (details.until !== undefined) this.until = details.until;
+    if (details.stuck !== undefined) this.stuck = details.stuck;
   }
 }
 
@@ -54,6 +60,8 @@ export interface ApiErrorDetails {
   heldBy?: HeldBy[];
   costMib?: number;
   limitMib?: number;
+  until?: number;
+  stuck?: string;
 }
 
 /** One entry of a memory refusal's `heldBy`: a charged template and its cost. */
@@ -88,6 +96,8 @@ export async function errorFromResponse(source: ErrorSource, res: Response): Pro
     if (typeof body.quota === 'string') details.quota = body.quota;
     if (typeof body.costMib === 'number') details.costMib = body.costMib;
     if (typeof body.limitMib === 'number') details.limitMib = body.limitMib;
+    if (Number.isSafeInteger(body.until)) details.until = body.until as number;
+    if (typeof body.stuck === 'string') details.stuck = body.stuck;
     if (Array.isArray(body.heldBy)) {
       details.heldBy = body.heldBy.flatMap((h: unknown) => {
         const x = h as Record<string, unknown> | null;
@@ -186,6 +196,9 @@ export function classify(err: ApiError): UiAction {
   // A 503 no retry clears: the deployment has no template host (#1142). Shown as sent, since it
   // says who can fix it.
   if (err.code === 'no_build_host') return { kind: 'show', message: err.message };
+  // A 503 whose message says what the wait is for: the build's host is lost and another takes it
+  // over at a stated time, or cannot (host failover §6.4). "Try again shortly" would hide both.
+  if (err.code === 'host_unavailable') return { kind: 'show', message: err.message };
   if (err.source === 'harness' && err.status === 503 && err.retryAfterS !== undefined) {
     return { kind: 'retry-after', seconds: err.retryAfterS };
   }

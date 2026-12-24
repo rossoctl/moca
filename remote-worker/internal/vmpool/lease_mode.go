@@ -103,6 +103,7 @@ const (
 	LeaseEndModeChange     LeaseEndReason = "mode_change"
 	LeaseEndMemoryReclaim  LeaseEndReason = "memory_reclaim"
 	LeaseEndWorkerRestart  LeaseEndReason = "worker_restart"
+	LeaseEndHostMoved      LeaseEndReason = "host_moved" // open on another host, adopted here (host failover §7)
 	LeaseEndTeardownFailed LeaseEndReason = "teardown_failed"
 	LeaseEndAgentDead      LeaseEndReason = "agent_dead"
 	LeaseEndSandboxDeleted LeaseEndReason = "sandbox_deleted"

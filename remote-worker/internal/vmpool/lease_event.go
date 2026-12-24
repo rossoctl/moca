@@ -310,10 +310,21 @@ func (p *pool) peekLeaseStateLocked(key string, rp *runPool) leaseState {
 	return loadLeaseStateIfAny(p.cfg.WorkspaceRoot, key)
 }
 
+// leaseEndAtStart is the reason a lease found open at start ends with: host_moved when
+// it was opened on another host, worker_restart when on this one or when either host is
+// unknown (a state file older than the open record's host reads as a restart).
+func leaseEndAtStart(openedOn, here string) LeaseEndReason {
+	if openedOn != "" && here != "" && openedOn != here {
+		return LeaseEndHostMoved
+	}
+	return LeaseEndWorkerRestart
+}
+
 // endLeasesOpenAtStart reports every lease the previous process left open: a lease does
 // not survive its worker (spec §8.4). Each state file with Open set gets Pending = {end,
-// worker_restart} and Open = nil, and is saved, before New returns, so before the pool
-// serves. The age is the lease's at this restart. Done once per file: the rewritten file
+// worker_restart} and Open = nil, and is saved, before New returns (unshared) or at Adopt
+// (shared), so before the pool serves. The reason is host_moved instead when the open
+// record names a host and this worker knows its own, and they differ (host failover §7). The age is the lease's at this restart. Done once per file: the rewritten file
 // has no open lease, so a later restart reports nothing again.
 func (p *pool) endLeasesOpenAtStart() {
 	root := p.cfg.WorkspaceRoot
@@ -338,20 +349,21 @@ func (p *pool) endLeasesOpenAtStart() {
 			continue
 		}
 		age := now.Sub(o.Started)
+		reason := leaseEndAtStart(o.Host, p.cfg.Hostname)
 		s.Open = nil
 		// The processes running when the mirror was last saved (Review Focus 4): the
 		// guest died with this worker, so they are gone.
 		run := runningTracked(o.Tracked)
-		s.Pending = &LeaseEvent{State: leaseEventEnd, Reason: LeaseEndWorkerRestart, At: leaseEventAt(now), Mode: o.Mode, Age: age,
+		s.Pending = &LeaseEvent{State: leaseEventEnd, Reason: reason, At: leaseEventAt(now), Mode: o.Mode, Age: age,
 			Processes: displays(run), Tracked: run}
 		if err := saveLeaseState(root, key, s); err != nil {
 			// The next lease start overwrites the open record: this notice is lost, not
 			// safety (the same trade as startLease's failed save).
 			log.Printf("vmpool: lease end for %q: %v", key, err)
 		}
-		p.counters.leaseEnded(LeaseEndWorkerRestart)
+		p.counters.leaseEnded(reason)
 		// The state file keeps no idle clock, timeout or charge, so those fields are "-" here.
 		log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s idle=- idle_timeout=- charge_mib=-%s",
-			key, o.VMID, o.Mode, LeaseEndWorkerRestart, age.Round(time.Millisecond), trackedAuditField(o.Tracked))
+			key, o.VMID, o.Mode, reason, age.Round(time.Millisecond), trackedAuditField(o.Tracked))
 	}
 }

@@ -71,7 +71,7 @@ func verifyCachePath(get func(string) string, snapDir string) (string, error) {
 }
 
 // runCLI is microvm-worker invoked with arguments; with none, main runs the worker. It has
-// two modes, one per run:
+// three modes, one per run:
 //
 //   - -verify-snapshot DIR: the full start-time verify of DIR (memfile included), recording
 //     what matched in the cache the worker for DIR will read. build-snapshot.sh runs it after
@@ -80,7 +80,9 @@ func verifyCachePath(get func(string) string, snapDir string) (string, error) {
 //     build touched last). Exit 0 verified, 1 not, 2 usage.
 //   - -probe-restore DIR: that verify, then one VM restored from DIR on this host
 //     (probeRestore, probe_restore.go). Exit 0, 2, 3, 4 or 5, as probeRestore documents.
-func runCLI(args []string, get func(string) string, stderr io.Writer) int {
+//   - -fence-times: the worker's fence terms, one JSON line on stdout (fenceTimes,
+//     fence_times.go). Exit 0, or 2 for a setting the worker would refuse.
+func runCLI(args []string, get func(string) string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("microvm-worker", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("verify-snapshot", "", "verify the snapshot in `DIR` against its manifest.json, "+
@@ -88,14 +90,26 @@ func runCLI(args []string, get func(string) string, stderr io.Writer) int {
 	probe := fs.String("probe-restore", "", "verify the snapshot in `DIR` as -verify-snapshot does but in full (no verify cache), check its instance type, "+
 		"then restore one VM from it on this host, run `true` and destroy it; then exit (0 ok, 2 usage or unverified, "+
 		"3 other instance type, 4 the restore or the command failed, 5 the probe could not run on this host)")
+	times := fs.Bool("fence-times", false, "print the worker's fence terms (selfFenceS, fsyncS, detectS, flushS) as one JSON line, "+
+		"read from its environment as the worker reads them; then exit (0 ok, 2 a setting the worker would refuse)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if (*dir == "") == (*probe == "") || fs.NArg() != 0 {
+	modes := 0
+	for _, on := range []bool{*dir != "", *probe != "", *times} {
+		if on {
+			modes++
+		}
+	}
+	if modes != 1 || fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "usage: microvm-worker            (the worker, configured by its environment)")
 		fmt.Fprintln(stderr, "       microvm-worker -verify-snapshot DIR")
 		fmt.Fprintln(stderr, "       microvm-worker -probe-restore DIR")
+		fmt.Fprintln(stderr, "       microvm-worker -fence-times")
 		return 2
+	}
+	if *times {
+		return printFenceTimes(get, stdout, stderr)
 	}
 	if *probe != "" {
 		return probeRestore(*probe, get, productionProbeHost(stderr))

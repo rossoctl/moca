@@ -116,7 +116,8 @@ type fcFault struct {
 
 // fcRefusal is Firecracker's own refusal of a request: an answer with a status of 300 or more and
 // a fault_message. Unlike a transport error (no answer: a VMM the host killed, or that crashed), it
-// is the VMM saying why, which is what Restore marks as the snapshot's (ErrSnapshotLoad).
+// is the VMM saying why, which is what Restore and Resume mark as the snapshot's (ErrSnapshotLoad,
+// ErrSnapshotResume).
 type fcRefusal struct {
 	method, path, fault string
 	status              int
