@@ -52,9 +52,10 @@ describe('leaseNotice (spec §5 copy)', () => {
     ).toMatch(/gone; stopped: a \(pid 1\); stopped: b \(pid 2\)$/);
   });
 
-  it('says a host_moved end kept the files only as of the last end (host failover §7)', () => {
+  it("says a host_moved end lost the guest's state and kept the files only as of the last end (host failover §7)", () => {
     expect(leaseNotice(ev({ state: 'end', reason: 'host_moved' }), AT)).toBe(
       "[sandbox] the sandbox's host went away (host_moved, 14:02); it now runs on another host. " +
+        '/tmp, installs outside /workspace and background processes are gone. ' +
         "Files are kept as of the session's last end.",
     );
     expect(

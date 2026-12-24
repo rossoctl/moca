@@ -47,7 +47,8 @@ that holds a verified copy. Additive:
 - New lease end reason `host_moved`, on the sandbox wire (`LeaseEvent.reason`, a string, no proto
   change): a worker on another host that took the build over ends the lease it found open there.
   `mocactl sbx` and its MCP server print "the sandbox's host went away (host_moved, HH:MM); it now
-  runs on another host. Files are kept as of the session's last end."
+  runs on another host. /tmp, installs outside /workspace and background processes are gone. Files
+  are kept as of the session's last end."
 
 What clients should know:
 

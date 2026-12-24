@@ -826,7 +826,8 @@ attached worker already answers it.
 
 A lease open on the lost host ends `host_moved` when the new host's worker starts, and the session
 is told: `[sandbox] the sandbox's host went away (host_moved, HH:MM); it now runs on another host.
-Files are kept as of the session's last end.` The guest's state is gone. Per-Exec writes are kept up
+/tmp, installs outside /workspace and background processes are gone. Files are kept as of the
+session's last end.` The guest's state is gone. Per-Exec writes are kept up
 to the last Exec reported done; a lease's writes since its last end may be lost. A lease whose state
 file names no host (opened by an older worker) ends `worker_restart` instead.
 

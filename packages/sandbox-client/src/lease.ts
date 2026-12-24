@@ -227,7 +227,8 @@ export function leaseNotice(ev: LeaseEvent, nowMs: number): string | undefined {
         const who = ev.processes.length > 0 ? ` Stopped: ${ev.processes.join(', ')}.` : '';
         return (
           `[sandbox] the sandbox's host went away (host_moved, ${hhmm(ev.atUnixMs)}); ` +
-          "it now runs on another host. Files are kept as of the session's last end." +
+          'it now runs on another host. /tmp, installs outside /workspace and background ' +
+          "processes are gone. Files are kept as of the session's last end." +
           who
         );
       }

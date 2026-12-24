@@ -793,7 +793,8 @@ ends it `host_moved` when the record names a host and the worker knows its own a
 the field, or a worker that could not read its hostname). The reason is a plain string on the wire
 (`LeaseEvent.reason`), so no proto change. The client's notice (`leaseNotice`,
 `packages/sandbox-client/src/lease.ts`) reads: "the sandbox's host went away (host_moved, HH:MM);
-it now runs on another host. Files are kept as of the session's last end.", followed by the stopped
+it now runs on another host. /tmp, installs outside /workspace and background processes are gone.
+Files are kept as of the session's last end.", followed by the stopped
 processes at level 2. There is no drain yet (plan 4b), so no notice promises every file.
 
 ## 8. Settings
