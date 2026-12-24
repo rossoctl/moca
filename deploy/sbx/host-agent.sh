@@ -726,26 +726,41 @@ memory_report() {
 # fence_report: the inventory's `fence` (host failover §6.4) into FENCE, as a JSON object: the terms
 # a takeover of this host's workspaces is bounded by. sessionTimeoutS, sessionAutocloseS and
 # blocklistOnTimeout are SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S and
-# SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset; selfFenceS, fsyncS,
-# detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them
-# with the worker defaults (probe_env), so they are what this host's workers run with. A worker that
-# cannot say (none, an older build without the flag, a setting it refuses, a line that is not the
-# four whole numbers) leaves its four out, with an error line.
+# SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset. selfFenceS, fsyncS,
+# detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
+# each the largest over a run with the worker defaults (probe_env: a worker yet to be installed) and
+# one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env over the unit's Environment=
+# lines, as sbx-worker@.service layers them (install-host.sh writes the defaults into that file). A
+# longer term is the safe reading, so a worker an operator gave a longer one raises the report, and
+# none lowers it. The agent's own environment never sets the two terms a worker reads (the agent's
+# host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
+# flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the four
+# whole numbers) leaves all four out, with an error line naming its env file: no worker terms is no
+# failover of this host.
 fence_report() {
-  local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' out rc=0
-  local -a PROBE_ENV
+  local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f line
+  local -a PROBE_ENV envs
   if [[ ! -x "$bin" ]]; then
     error "fence terms: no worker binary at $bin (SBX_WORKER_BIN): the inventory's fence leaves the worker's out"
   else
     probe_env
-    out="$(env "${PROBE_ENV[@]}" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
-    if ((rc == 0)) && terms="$(jq -ce '{selfFenceS, fsyncS, detectS, flushS}
-        | select(all(.[]; type == "number" and . >= 1 and . == floor))' <<<"$out" 2>/dev/null)"; then
-      :
-    else
-      terms='{}'
-      error "fence terms: microvm-worker -fence-times exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
-    fi
+    fence_run "$SBX_AGENT_BUNDLE/worker-defaults.env" "${PROBE_ENV[@]}" || failed=1
+    for f in "$SBX_ENV_DIR"/workers/*.env; do
+      [[ -e "$f" ]] || continue
+      if [[ ! -f "$f" || ! -r "$f" ]]; then
+        error "fence terms: cannot read $f: the inventory's fence leaves the worker's out"
+        failed=1
+        continue
+      fi
+      envs=("${WORKER_UNIT_ENV[@]}")
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || envs+=("$line")
+      done <"$f"
+      fence_run "$f" "${envs[@]}" || failed=1
+    done
+    [[ -n "$failed" ]] ||
+      terms="$(jq -cs '{selfFenceS: (map(.selfFenceS) | max), fsyncS: (map(.fsyncS) | max),
+        detectS: (map(.detectS) | max), flushS: (map(.flushS) | max)}' <<<"$runs")"
   fi
   FENCE="$(jq -cn --arg t "${SBX_CEPH_SESSION_TIMEOUT_S:-}" --arg a "${SBX_CEPH_SESSION_AUTOCLOSE_S:-}" \
     --arg b "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" --argjson w "$terms" '
@@ -753,6 +768,26 @@ fence_report() {
     + (if $a == "" then {} else {sessionAutocloseS: ($a | tonumber)} end)
     + (if $b == "" then {} else {blocklistOnTimeout: ($b == "1")} end)
     + $w')"
+}
+
+# fence_run ENV_FILE VAR=VALUE...: fence_report's one run of $bin -fence-times with that environment
+# (ENV_FILE names it in an error line), its four terms appended to fence_report's runs as one line;
+# false, with an error line, when it exits other than 0 or prints anything but exactly one JSON
+# object of the four whole numbers of seconds.
+fence_run() {
+  local name="$1" out rc=0 t
+  shift
+  out="$(env -u SH_WORKER_SELF_FENCE_SECONDS -u SH_EXEC_FSYNC_SECONDS "$@" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
+  if ((rc != 0)); then
+    error "fence terms: microvm-worker -fence-times with $name exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
+    return 1
+  fi
+  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | {selfFenceS, fsyncS, detectS, flushS}
+      | select(all(.[]; type == "number" and . >= 1 and . == floor)) | map_values(floor)' <<<"$out" 2>/dev/null)"; then
+    error "fence terms: microvm-worker -fence-times with $name printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one JSON object of the four whole numbers of seconds: the inventory's fence leaves the worker's out"
+    return 1
+  fi
+  runs+="$t"$'\n'
 }
 
 # The snapshots this host holds, by manifest hash, as template-build.sh's records name them, each
@@ -1875,11 +1910,13 @@ held_build() {
   return 1
 }
 
+# The VMM settings sbx-worker@.service sets (its Environment= lines a worker's run depends on).
+WORKER_UNIT_ENV=(SH_JAILER_BIN=/usr/local/bin/jailer SH_FIRECRACKER_BIN=/usr/local/bin/firecracker SH_VMM=firecracker)
 # probe_env: the probe's environment into PROBE_ENV: the VMM settings sbx-worker@.service sets, the
 # worker defaults' KEY=VALUE lines (never sourced), then the probe slice and the workers' jail base.
 probe_env() {
   local line f="$SBX_AGENT_BUNDLE/worker-defaults.env"
-  PROBE_ENV=(SH_JAILER_BIN=/usr/local/bin/jailer SH_FIRECRACKER_BIN=/usr/local/bin/firecracker SH_VMM=firecracker)
+  PROBE_ENV=("${WORKER_UNIT_ENV[@]}")
   if [[ -r "$f" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
       [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || PROBE_ENV+=("$line")

@@ -4,6 +4,11 @@ package main
 // the host agent, which reports them in its inventory's `fence` beside the host's Ceph session
 // settings. The control plane checks the bound from what hosts report, so each term is read here
 // from the setting or the constant the worker itself runs with, never from a copy of its value.
+//
+// The worker's side of the bound is detect + fsync + self + flush, not detect + self + flush: the
+// self-fence timer starts (detach, main.go) only once Serve has returned, and Serve first waits for
+// the Execs in flight, whose end-of-Exec workspace fsync is bounded by T_fsync. So the control
+// plane adds fsyncS to the worker's term as well as checking it against the Ceph session timeout.
 
 import (
 	"encoding/json"
