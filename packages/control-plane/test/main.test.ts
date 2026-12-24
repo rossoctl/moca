@@ -526,10 +526,14 @@ describe('failover settings in every profile (host failover §6.4)', () => {
       expect(() => configFromEnv({ ...e, SH_FAILOVER_MARGIN_SECONDS: bad })).toThrow(
         'SH_FAILOVER_MARGIN_SECONDS',
       );
-    for (const bad of ['0', '-1', '1.5', 'ten', '010'])
+    for (const bad of ['0', '89', '-1', '1.5', 'ten', '010'])
       expect(() => configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: bad })).toThrow(
         'SH_OWNER_LIVE_SECONDS',
       );
+    expect(() => configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: '89' })).toThrow(
+      'the relay drops a session whose live writes fail only after 60 s',
+    );
+    expect(configFromEnv({ ...e, SH_OWNER_LIVE_SECONDS: '90' }).ownerLiveS).toBe(90);
   });
 });
 

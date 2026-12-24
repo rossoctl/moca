@@ -23,13 +23,25 @@ export const FAILOVER_SWEEP_MS = 15_000;
  */
 export const HOST_SILENT_S = 60;
 
+/** SH_FAILOVER_MARGIN_SECONDS's default: added to the largest reported fence time. */
+export const DEFAULT_FAILOVER_MARGIN_S = 30;
+
+/**
+ * SH_OWNER_LIVE_SECONDS's default and its floor. Must stay above the relay's RELAY_LIVE_LOST_MS
+ * (60 s, sandbox-relay relay.ts), which drops a session whose live writes have not landed for that
+ * long: the marker must outlast the drop, so a build is never marked while its worker is attached.
+ */
+export const DEFAULT_OWNER_LIVE_S = 90;
+export const OWNER_LIVE_MIN_S = 90;
+
 /** Why an orphaned build does not move: a fence refusal, or no host to move it to. */
 export type FailoverRefusal = FenceRefusal | 'no_failover_target';
 
 export type Decision =
   | { kind: 'mark'; buildId: string; epoch: number }
   | { kind: 'clear'; buildId: string; epoch: number }
-  | { kind: 'move'; buildId: string; epoch: number; to: string }
+  /** `orphanAt`: the mark the wait ran from; the move lands only while the record still has it. */
+  | { kind: 'move'; buildId: string; epoch: number; to: string; orphanAt: number }
   /** Orphaned, T_fence not yet passed: `until` is orphanAt + T_fence, epoch ms. */
   | { kind: 'wait'; buildId: string; until: number }
   | { kind: 'stuck'; buildId: string; reason: FailoverRefusal };
@@ -58,6 +70,11 @@ export class FailoverMemory {
   /** Hosts logged as unknown (no record, or a malformed one), and malformed owner records. */
   readonly loggedHosts = new Set<string>();
   readonly loggedOwners = new Set<string>();
+  /**
+   * When this process's sweep started, epoch ms (startFailoverSweep, or the first tick): no host
+   * reads as silent until HOST_SILENT_S after it, since this process could not hear the hosts before.
+   */
+  startedMs?: number;
 
   state(buildId: string): FailoverState | undefined {
     const s = this.states.get(buildId);
@@ -145,8 +162,14 @@ function targetOf(
  * records' orphanAt and liveAt are epoch ms; HostRecord.at and HostLive.at are epoch s.
  *
  * A build is orphaned iff its owner's record is shared, the owner's last inventory is older than
- * silentS, and its live marker is absent or at least liveS old (markOrphan's and move's guard).
+ * silentS, and its live marker is absent or at least liveS old (markOrphan's and move's guard). The
+ * last inventory is the later of the persisted HostRecord.at and the in-memory view's at (a
+ * failed Redis write must not make a reporting host silent).
  * - Owner unknown (no record, or a malformed one): no decision.
+ * - Owner silent by its reports, but this process's sweep started (startedMs) at most silentS ago:
+ *   no decision. After a control-plane outage every persisted `at` is old because nobody listened,
+ *   not because the hosts were silent; their next inventory comes within the grace. A mark already
+ *   set is kept, neither cleared (the wait would restart) nor acted on.
  * - Not orphaned: `clear`, only when orphanAt is set (clearOrphan writes even when it is absent).
  * - Orphaned, no orphanAt: `mark`, then this tick's wait or stuck as though orphanAt were nowMs (the
  *   state readiness reads at once; the sweep keeps it only when the mark lands). Never a move.
@@ -163,6 +186,7 @@ export function orphanDecisions(i: {
   silentS: number;
   liveS: number;
   marginS: number;
+  startedMs: number;
 }): Decision[] {
   const out: Decision[] = [];
   const unknown = unknownHosts(i.owners, i.hosts);
@@ -170,12 +194,15 @@ export function orphanDecisions(i: {
   for (const [buildId, o] of i.owners) {
     if (unknown.has(o.host)) continue;
     const rec = i.hosts.records.get(o.host)!;
-    const silent = i.nowMs - rec.at * 1000 > i.silentS * 1000;
+    const lastS = Math.max(rec.at, i.live.get(o.host)?.at ?? -Infinity);
+    const silent = i.nowMs - lastS * 1000 > i.silentS * 1000;
+    const graced = i.nowMs - i.startedMs <= i.silentS * 1000;
     const liveGone = o.liveAt === undefined || i.nowMs - o.liveAt >= i.liveS * 1000;
     if (!(rec.shared === true && silent && liveGone)) {
       if (o.orphanAt !== undefined) out.push({ kind: 'clear', buildId, epoch: o.epoch });
       continue;
     }
+    if (graced) continue;
     if (o.orphanAt === undefined) out.push({ kind: 'mark', buildId, epoch: o.epoch });
     const orphanAt = o.orphanAt ?? i.nowMs;
     if (!fence.ok) {
@@ -189,7 +216,7 @@ export function orphanDecisions(i: {
     }
     const until = orphanAt + fence.fenceS * 1000;
     if (o.orphanAt === undefined || i.nowMs < until) out.push({ kind: 'wait', buildId, until });
-    else out.push({ kind: 'move', buildId, epoch: o.epoch, to });
+    else out.push({ kind: 'move', buildId, epoch: o.epoch, to, orphanAt: o.orphanAt });
   }
   return out;
 }
@@ -209,7 +236,8 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
   const mem = deps.failover;
   if (deps.config.failover !== true || !owners || !fenceStore || !mem) return;
   const nowMs = deps.now();
-  const liveS = deps.config.ownerLiveS ?? 90;
+  mem.startedMs ??= nowMs;
+  const liveS = deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S;
   const liveMs = liveS * 1000;
   const all = await owners.all();
   for (const id of all.malformed)
@@ -239,7 +267,8 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
     nowMs,
     silentS: HOST_SILENT_S,
     liveS,
-    marginS: deps.config.failoverMarginS ?? 30,
+    marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
+    startedMs: mem.startedMs,
   });
   const decided = new Set(decisions.map((d) => d.buildId));
   for (const id of all.owners.keys()) if (!decided.has(id)) mem.delete(id);
@@ -267,7 +296,9 @@ async function apply(
   const owners = deps.buildOwners!;
   switch (d.kind) {
     case 'mark': {
-      const r = await owners.markOrphan(d.buildId, d.epoch, nowMs, liveMs);
+      // The time of the write, not the tick's: orphanAt is never before a detach that landed
+      // while this tick worked through the builds before this one.
+      const r = await owners.markOrphan(d.buildId, d.epoch, deps.now(), liveMs);
       if (r === 'marked')
         console.error(
           `failover: build ${d.buildId} orphaned: owner ${o.host} silent, no live worker`,
@@ -278,7 +309,7 @@ async function apply(
     case 'clear':
       await owners.clearOrphan(d.buildId, d.epoch);
       mem.delete(d.buildId);
-      console.error(`failover: build ${d.buildId} no longer orphaned: owner ${o.host} is back`);
+      console.error(`failover: build ${d.buildId} no longer orphaned (owner ${o.host})`);
       return;
     case 'wait':
     case 'stuck': {
@@ -293,16 +324,22 @@ async function apply(
       return;
     }
     case 'move': {
-      const r = await owners.move(d.buildId, d.epoch, d.to, nowMs, liveMs);
+      // Against the orphanAt the wait ran from: a re-attach and a clean detach since this tick's read
+      // leave no marker but no orphanAt either, and the store answers 'reset' (nothing moves).
+      const r = await owners.move(d.buildId, d.epoch, d.to, nowMs, liveMs, d.orphanAt);
       if (r !== 'moved') {
+        // Every other answer means the record is not the one decided on: the next tick recomputes
+        // its state from the record as it is, so none is kept (no imminent wait for a moved build).
+        mem.delete(d.buildId);
         console.error(
-          `failover: build ${d.buildId} move to ${d.to} answered ${r}; retrying next tick`,
+          r === 'reset'
+            ? `failover: build ${d.buildId} not moved: its orphan mark was cleared since it was read; the wait starts again`
+            : `failover: build ${d.buildId} move to ${d.to} answered ${r}; retrying next tick`,
         );
-        mem.set(d.buildId, { kind: 'wait', until: nowMs });
         return;
       }
       mem.delete(d.buildId);
-      const afterS = Math.floor((nowMs - (o.orphanAt ?? nowMs)) / 1000);
+      const afterS = Math.floor((nowMs - d.orphanAt) / 1000);
       console.error(
         `failover: build ${d.buildId} moved from ${o.host} to ${d.to} at epoch ${d.epoch + 1} after ${afterS} s`,
       );
@@ -325,6 +362,7 @@ async function apply(
  * stop.
  */
 export function startFailoverSweep(deps: CpDeps, everyMs = FAILOVER_SWEEP_MS): () => void {
+  if (deps.failover) deps.failover.startedMs ??= deps.now();
   let running = false;
   const timer = setInterval(() => {
     if (running) return;

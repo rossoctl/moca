@@ -4897,7 +4897,9 @@ describe("placement's owner pin (host failover §6.2)", () => {
     it('pins a build to its owner, else its builder (claim.host); a build with no claim is unpinned', async () => {
       const owners = new MemoryBuildOwners();
       await owners.ensure(hash('a'), 'h1');
-      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      // The sweep's move: marked orphaned, then moved against that orphanAt.
+      await owners.markOrphan(hash('a'), 0, 1e15, 0);
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0, 1e15)).toBe('moved');
       const d = makeDeps({ buildOwners: owners });
       d.config.workerTokens = true;
       const pins = await pinsOf(d, catalog());
@@ -4910,7 +4912,8 @@ describe("placement's owner pin (host failover §6.2)", () => {
     it('with worker tokens off, pins every build to its builder: the records are not read', async () => {
       const owners = new MemoryBuildOwners();
       await owners.ensure(hash('a'), 'h1');
-      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      await owners.markOrphan(hash('a'), 0, 1e15, 0);
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0, 1e15)).toBe('moved');
       const all = vi.spyOn(owners, 'all');
       const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
       expect([...pins].sort()).toEqual([
@@ -4931,7 +4934,9 @@ describe("placement's owner pin (host failover §6.2)", () => {
     it('falls back to the builders when the records cannot be read, logging once', async () => {
       const owners = new MemoryBuildOwners();
       await owners.ensure(hash('a'), 'h1');
-      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      // The sweep's move: marked orphaned, then moved against that orphanAt.
+      await owners.markOrphan(hash('a'), 0, 1e15, 0);
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0, 1e15)).toBe('moved');
       vi.spyOn(owners, 'all').mockRejectedValue(new Error('redis down'));
       const err = vi.spyOn(console, 'error').mockImplementation(() => {});
       const d = makeDeps({ buildOwners: owners });

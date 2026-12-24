@@ -1498,7 +1498,9 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     it('refuses the building host once the build has moved away, and audits nothing', async () => {
       const { d, worker, owners } = await owned();
       expect((await tokenOf(d, 'host-1', worker)).status).toBe(200);
-      expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+      // The sweep's move: marked orphaned, then moved against that orphanAt.
+      await owners.markOrphan(HASH, 0, NOW_MS, 0);
+      expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0, NOW_MS)).toBe('moved');
       const before = issued(d).length;
       expect(await refusal(d, 'host-1', worker)).toEqual({
         code: 'forbidden',
@@ -1511,8 +1513,12 @@ describe('worker tokens (self-serve templates §3.2)', () => {
     it("carries the record's epoch: 2 after a move away and back", async () => {
       const { d, worker, owners } = await owned();
       await owners.ensure(HASH, 'host-1');
-      expect(await owners.move(HASH, 0, 'host-2', 1e15, 0)).toBe('moved');
-      expect(await owners.move(HASH, 1, 'host-1', 1e15, 0)).toBe('moved');
+      // The sweep's move: marked orphaned, then moved against that orphanAt.
+      await owners.markOrphan(HASH, 0, 1e15, 0);
+      expect(await owners.move(HASH, 0, 'host-2', 1e15, 0, 1e15)).toBe('moved');
+      // The sweep's move: marked orphaned, then moved against that orphanAt.
+      await owners.markOrphan(HASH, 1, 1e15, 0);
+      expect(await owners.move(HASH, 1, 'host-1', 1e15, 0, 1e15)).toBe('moved');
       const r = await tokenOf(d, 'host-1', worker);
       expect(r.status).toBe(200);
       expect(claimsOf(d, r.body as Body, worker).epoch).toBe(2);
@@ -1542,7 +1548,9 @@ describe('worker tokens (self-serve templates §3.2)', () => {
           code: 'forbidden',
           message: 'this host does not own this build',
         });
-        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        // The sweep's move: marked orphaned, then moved against that orphanAt.
+        await owners.markOrphan(HASH, 0, NOW_MS, 0);
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0, NOW_MS)).toBe('moved');
         const r = await tokenOf(d, 'host-2', worker);
         expect(r.status).toBe(200);
         const c = verifyWorkerToken((r.body as Body).token, d.verifyKeys, {
@@ -1569,7 +1577,9 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       it('refuses an assigned host that does not hold it, even reported built after its inventory', async () => {
         const { d, worker, owners } = await assigned();
         await owners.ensure(HASH, 'host-1');
-        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        // The sweep's move: marked orphaned, then moved against that orphanAt.
+        await owners.markOrphan(HASH, 0, NOW_MS, 0);
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0, NOW_MS)).toBe('moved');
         // host-2's inventory is older than the build's `built` report: that rule is the builder's.
         at(d, -60);
         await inventory(d, 'host-2', []);
@@ -1584,7 +1594,9 @@ describe('worker tokens (self-serve templates §3.2)', () => {
           at: NOW_S,
         });
         await owners.ensure(HASH, 'host-1');
-        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        // The sweep's move: marked orphaned, then moved against that orphanAt.
+        await owners.markOrphan(HASH, 0, NOW_MS, 0);
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0, NOW_MS)).toBe('moved');
         at(d, 60);
         await inventory(d, 'host-2', [HASH]);
         expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.host);
@@ -1597,7 +1609,9 @@ describe('worker tokens (self-serve templates §3.2)', () => {
           at: NOW_S,
         });
         await owners.ensure(HASH, 'host-1');
-        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0)).toBe('moved');
+        // The sweep's move: marked orphaned, then moved against that orphanAt.
+        await owners.markOrphan(HASH, 0, NOW_MS, 0);
+        expect(await owners.move(HASH, 0, 'host-2', NOW_MS, 0, NOW_MS)).toBe('moved');
         at(d, 60);
         await inventory(d, 'host-2', []);
         expect(await refusal(d, 'host-2', worker)).toEqual(FORBIDDEN.held);
@@ -1609,7 +1623,9 @@ describe('worker tokens (self-serve templates §3.2)', () => {
       it('refuses an unassigned host that lists the build, with the new message', async () => {
         const { d, worker, owners } = await owned();
         await owners.ensure(HASH, 'host-1');
-        expect(await owners.move(HASH, 0, 'host-3', NOW_MS, 0)).toBe('moved');
+        // The sweep's move: marked orphaned, then moved against that orphanAt.
+        await owners.markOrphan(HASH, 0, NOW_MS, 0);
+        expect(await owners.move(HASH, 0, 'host-3', NOW_MS, 0, NOW_MS)).toBe('moved');
         at(d, 60);
         await inventory(d, 'host-3', [HASH]);
         expect(await refusal(d, 'host-3', worker)).toEqual(FORBIDDEN.host);
@@ -1658,7 +1674,8 @@ describe('the wanted pass heals a missing ownership record (host failover §6.2)
     await owners.ensure(HASH, 'host-1');
     for (let e = 0; e < 4; e++) {
       const to = e % 2 === 0 ? 'host-2' : 'host-1';
-      expect(await owners.move(HASH, e, to, 1e15, 0)).toBe('moved');
+      await owners.markOrphan(HASH, e, 1e15, 0);
+      expect(await owners.move(HASH, e, to, 1e15, 0, 1e15)).toBe('moved');
     }
     const d = await placed(owners);
     expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 4 });

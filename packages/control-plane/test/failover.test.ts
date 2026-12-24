@@ -84,6 +84,7 @@ function input(
     docs?: TemplateDoc[];
     live?: Record<string, HostLive>;
     nowMs?: number;
+    startedMs?: number;
   } = {},
 ) {
   return {
@@ -100,6 +101,8 @@ function input(
     silentS: HOST_SILENT_S,
     liveS: LIVE_S,
     marginS: 30,
+    // A sweep running for an hour: past its start-up grace.
+    startedMs: over.startedMs ?? NOW_MS - 3_600_000,
   };
 }
 
@@ -119,7 +122,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
       [{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }],
     );
     expect(orphanDecisions(input({ owner: { orphanAt }, ...at(orphanAt + FENCE_MS) }))).toEqual([
-      { kind: 'move', buildId: BUILD, epoch: 0, to: 'host-b' },
+      { kind: 'move', buildId: BUILD, epoch: 0, to: 'host-b', orphanAt },
     ]);
   });
 
@@ -142,7 +145,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
   it('the move uses the persisted orphanAt and the record epoch', () => {
     const orphanAt = NOW_MS - FENCE_MS;
     expect(orphanDecisions(input({ owner: { epoch: 3, orphanAt } }))).toEqual([
-      { kind: 'move', buildId: BUILD, epoch: 3, to: 'host-b' },
+      { kind: 'move', buildId: BUILD, epoch: 3, to: 'host-b', orphanAt },
     ]);
   });
 
@@ -171,6 +174,34 @@ describe('orphanDecisions (host failover §6.4)', () => {
     expect(
       orphanDecisions(input({ owner: { orphanAt: NOW_MS - 1, epoch: 2, liveAt: NOW_MS - 1000 } })),
     ).toEqual([{ kind: 'clear', buildId: BUILD, epoch: 2 }]);
+  });
+
+  it("the owner's in-memory inventory counts: a failed Redis write does not make it silent", () => {
+    expect(
+      orphanDecisions(
+        input({
+          owner: { orphanAt: NOW_MS - FENCE_MS },
+          live: { 'host-a': view({ at: NOW_S }), 'host-b': view() },
+        }),
+      ),
+    ).toEqual([{ kind: 'clear', buildId: BUILD, epoch: 0 }]);
+  });
+
+  it('within silentS of the sweep start a silent owner gets no decision, a mark kept as it is', () => {
+    expect(orphanDecisions(input({ startedMs: NOW_MS - HOST_SILENT_S * 1000 }))).toEqual([]);
+    expect(
+      orphanDecisions(
+        input({ startedMs: NOW_MS - HOST_SILENT_S * 1000, owner: { orphanAt: NOW_MS - FENCE_MS } }),
+      ),
+    ).toEqual([]);
+    expect(
+      orphanDecisions(input({ startedMs: NOW_MS - HOST_SILENT_S * 1000 - 1 })).map((d) => d.kind),
+    ).toEqual(['mark', 'wait']);
+    // A reporting owner is cleared in the grace too: that needs no listening time.
+    const fresh = { 'host-a': shared(NOW_S - 5), 'host-b': shared(NOW_S) };
+    expect(
+      orphanDecisions(input({ startedMs: NOW_MS, records: fresh, owner: { orphanAt: 1 } })),
+    ).toEqual([{ kind: 'clear', buildId: BUILD, epoch: 0 }]);
   });
 
   it('a build on an unshared owner is never orphaned, and a mark left on it is cleared', () => {
@@ -297,7 +328,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
     });
 
     it('the owner itself is never the target', () => {
-      expect(target({ live: { 'host-a': view() } })).toBe('stuck');
+      expect(target({ live: { 'host-a': view({ at: NOW_S - 61 }) } })).toBe('stuck');
     });
 
     it('a target must be fresh: an inventory 60 s old is not', () => {
@@ -389,14 +420,20 @@ describe('the failover sweep', () => {
   type Stores = ReturnType<typeof stores>;
 
   /** A control plane on the stores, with its own clock, host registry and failover memory. */
-  function plane(s: Stores, startMs = NOW_MS) {
+  /**
+   * `restarted`: this process's sweep starts at startMs (a control-plane start); otherwise it has
+   * been running for an hour, past its start-up grace.
+   */
+  function plane(s: Stores, startMs = NOW_MS, restarted = false) {
     const clock = { ms: startMs };
+    const failover = new FailoverMemory();
+    failover.startedMs = restarted ? startMs : startMs - 3_600_000;
     const hosts = new HostRegistry();
     const d: TestDeps = makeDeps({
       config: { failover: true, ownerLiveS: LIVE_S, failoverMarginS: 30 },
       buildOwners: s.owners,
       hostFence: s.fence,
-      failover: new FailoverMemory(),
+      failover,
       templates: { list: async () => s.docs, get: async () => null },
       hosts,
       now: () => clock.ms,
@@ -508,7 +545,7 @@ describe('the failover sweep', () => {
     expect(d.failover!.state(BUILD)).toBeUndefined();
   });
 
-  it('a live write landing between the sweep read and its move wins: the move answers live', async () => {
+  it('a live write landing between the sweep read and its move wins: it cleared the orphan, the move is reset', async () => {
     const s = stores();
     await crashed(s);
     await s.owners.markOrphan(BUILD, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
@@ -523,7 +560,7 @@ describe('the failover sweep', () => {
     expect((await s.owners.get(BUILD))!.host).toBe('host-a');
     expect(audits(d)).toEqual([]);
     expect(lines()).toContain(
-      `failover: build ${BUILD} move to host-b answered live; retrying next tick`,
+      `failover: build ${BUILD} not moved: its orphan mark was cleared since it was read; the wait starts again`,
     );
   });
 
@@ -554,6 +591,9 @@ describe('the failover sweep', () => {
     expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
     expect([...audits(one.d), ...audits(two.d)]).toHaveLength(1);
     expect(lines().filter((l) => l.includes('answered stale'))).toHaveLength(1);
+    // The replica whose move was stale keeps no imminent wait for a build already moved.
+    expect(one.d.failover!.state(BUILD)).toBeUndefined();
+    expect(two.d.failover!.state(BUILD)).toBeUndefined();
   });
 
   it('a restart keeps orphanAt: the wait runs from the first sighting, not the restart', async () => {
@@ -562,10 +602,16 @@ describe('the failover sweep', () => {
     const first = plane(s);
     await first.inventoryB();
     await sweepFailover(first.d);
-    // A new control plane: empty registry and memory, same Redis. Before host-b reports, no target.
-    const second = plane(s, NOW_MS + 200_000);
+    // A new control plane at +200 s: empty registry and memory, same Redis. In its start-up grace
+    // the silent owner gets no decision: the mark is kept, neither cleared nor acted on.
+    const second = plane(s, NOW_MS + 200_000, true);
+    second.clock.ms = NOW_MS + 260_000;
     await sweepFailover(second.d);
     expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS);
+    expect(second.d.failover!.state(BUILD)).toBeUndefined();
+    // Past the grace, before host-b reports: no target.
+    second.clock.ms = NOW_MS + 260_001;
+    await sweepFailover(second.d);
     expect(second.d.failover!.state(BUILD)).toEqual({
       kind: 'stuck',
       reason: 'no_failover_target',
@@ -577,6 +623,109 @@ describe('the failover sweep', () => {
     await second.inventoryB();
     await sweepFailover(second.d);
     expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
+  });
+
+  it('a restart after a long outage marks no healthy host: silence counts from the sweep start', async () => {
+    const s = stores();
+    const OTHER = `sha256:${'c'.repeat(64)}`;
+    // Every persisted report is an hour old: nobody listened, the hosts were not silent.
+    await crashed(s, NOW_S - 3600);
+    await s.owners.ensure(OTHER, 'host-c');
+    await s.fence.put('host-c', shared(NOW_S - 3600));
+    const { d, clock, hosts, inventoryB } = plane(s, NOW_MS, true);
+    clock.ms = NOW_MS + 15_000;
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(OTHER)).toEqual({ host: 'host-c', epoch: 0 });
+    // host-a's agent reports again; host-c stays silent.
+    clock.ms = NOW_MS + 20_000;
+    hosts.set('host-a', hostState(NOW_S + 20, {}));
+    await s.fence.put('host-a', shared(NOW_S + 20));
+    await inventoryB();
+    clock.ms = NOW_MS + 60_000;
+    await sweepFailover(d);
+    expect(await s.owners.get(OTHER)).toEqual({ host: 'host-c', epoch: 0 });
+    clock.ms = NOW_MS + 60_001;
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(OTHER)).toEqual({
+      host: 'host-c',
+      epoch: 0,
+      orphanAt: NOW_MS + 60_001,
+    });
+  });
+
+  it('startFailoverSweep starts the grace when it is called, not at its first tick', async () => {
+    const s = stores();
+    const { d } = plane(s);
+    d.failover = new FailoverMemory();
+    const stop = startFailoverSweep(d);
+    stop();
+    expect(d.failover.startedMs).toBe(NOW_MS);
+  });
+
+  it('a re-attach and a clean detach between the read and the move: the move is reset, the wait restarts', async () => {
+    const s = stores();
+    await crashed(s);
+    await s.owners.markOrphan(BUILD, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
+    const { d, clock, inventoryB } = plane(s);
+    await inventoryB();
+    const move = s.owners.move.bind(s.owners);
+    s.owners.move = async (...a) => {
+      // The tick's snapshot is already read: the owner's worker re-attaches, serves, detaches cleanly.
+      await s.owners.live(BUILD, 'host-a', 0, clock.ms);
+      await s.owners.clearLive(BUILD, 'host-a', 0);
+      return move(...a);
+    };
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(audits(d)).toEqual([]);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect(
+      lines().filter((l) => l.includes('not moved: its orphan mark was cleared since it was read')),
+    ).toHaveLength(1);
+    // The next tick marks it anew: the wait runs from now, not from the first detach.
+    s.owners.move = move;
+    clock.ms = NOW_MS + 15_000;
+    await inventoryB();
+    await sweepFailover(d);
+    expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS + 15_000);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 15_000 + FENCE_MS });
+  });
+
+  it('orphanAt is the time of the mark write, not of the tick start', async () => {
+    const s = stores();
+    await crashed(s);
+    const { d, clock, inventoryB } = plane(s);
+    await inventoryB();
+    // A slow catalog read: the clock moves on between the snapshot and the write.
+    d.templates = {
+      list: async () => {
+        clock.ms = NOW_MS + 5_000;
+        return s.docs;
+      },
+      get: async () => null,
+    };
+    await sweepFailover(d);
+    expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS + 5_000);
+  });
+
+  it('a fence term raised mid-wait extends the wait at once', async () => {
+    const s = stores();
+    await crashed(s);
+    const { d, clock, hosts } = plane(s);
+    const report = async (fence: FenceReport) => {
+      const at = Math.floor(clock.ms / 1000);
+      hosts.set('host-b', hostState(at, { [BUILD]: 't1' }));
+      await s.fence.put('host-b', shared(at, fence));
+    };
+    await report(FENCE);
+    await sweepFailover(d);
+    clock.ms = NOW_MS + FENCE_MS;
+    await report({ ...FENCE, sessionAutocloseS: 600 });
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 630_000 });
   });
 
   it('an owner with no persisted report is unknown: never marked, logged once per process', async () => {

@@ -629,7 +629,9 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     t.relay.onAttach(a as never);
     a.emitData(hello(ID, ['python3', WELCOME]));
     await until(() => a.written.length > 0);
-    expect(await store.move(BLD, 0, 'h2', WALL, 0)).toBe('moved');
+    // The sweep's move: marked orphaned, then moved against that orphanAt.
+    await store.markOrphan(BLD, 0, WALL, 0);
+    expect(await store.move(BLD, 0, 'h2', WALL, 0, WALL)).toBe('moved');
     expect((await store.get(BLD))!.liveAt).toBeUndefined();
 
     const b = fakeAttach('wt-1');

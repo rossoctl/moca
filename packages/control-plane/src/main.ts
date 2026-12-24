@@ -73,7 +73,13 @@ import type { ResultRedisLike } from './turn-result.js';
 import { parseDestination } from './egress-destination.js';
 import { NotifyStore } from './notify-store.js';
 import { startNotifySweep } from './notify-sweep.js';
-import { FailoverMemory, startFailoverSweep } from './failover.js';
+import {
+  DEFAULT_FAILOVER_MARGIN_S,
+  DEFAULT_OWNER_LIVE_S,
+  FailoverMemory,
+  OWNER_LIVE_MIN_S,
+  startFailoverSweep,
+} from './failover.js';
 import { WantedWake } from './wanted-wake.js';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -184,13 +190,11 @@ function copyDiskMarginFromEnv(env: NodeJS.ProcessEnv): { copyDiskMarginGb: numb
  *                               Unset, 0 or empty: off (the hosts' fence reports are still kept).
  *                               1 needs SH_WORKER_TOKENS=1: the move rides on the token's epoch.
  *   SH_FAILOVER_MARGIN_SECONDS  added to the largest reported fence time; whole, default 30.
- *   SH_OWNER_LIVE_SECONDS       how long a relay's live marker holds off an orphan or a move; whole
- *                               and positive, default 90 (0 would let a move pass a live owner).
+ *   SH_OWNER_LIVE_SECONDS       how long a relay's live marker holds off an orphan or a move; whole,
+ *                               at least OWNER_LIVE_MIN_S (90), default 90.
  *
  * Any other value refuses the boot, so a typo never leaves failover silently off or unsafe.
  */
-export const DEFAULT_FAILOVER_MARGIN_S = 30;
-export const DEFAULT_OWNER_LIVE_S = 90;
 
 function failoverFromEnv(env: NodeJS.ProcessEnv): {
   failover: boolean;
@@ -204,8 +208,14 @@ function failoverFromEnv(env: NodeJS.ProcessEnv): {
       'SH_FAILOVER=1 needs SH_WORKER_TOKENS=1: a move rides on the worker token epoch',
     );
   const ownerLiveS = countEnv(env, 'SH_OWNER_LIVE_SECONDS', DEFAULT_OWNER_LIVE_S);
-  if (ownerLiveS === 0)
-    throw new Error('SH_OWNER_LIVE_SECONDS must be a positive integer, got "0"');
+  // Must stay above the relay's RELAY_LIVE_LOST_MS (60 s, sandbox-relay relay.ts): a relay whose
+  // live writes fail drops the session 60 s after its last landed write, so the marker must outlast
+  // that, or a still-attached worker's build could be marked and moved.
+  if (ownerLiveS < OWNER_LIVE_MIN_S)
+    throw new Error(
+      `SH_OWNER_LIVE_SECONDS must be at least ${OWNER_LIVE_MIN_S}, got "${ownerLiveS}": ` +
+        'the relay drops a session whose live writes fail only after 60 s, and the marker must outlast that',
+    );
   return {
     failover: on === '1',
     failoverMarginS: countEnv(env, 'SH_FAILOVER_MARGIN_SECONDS', DEFAULT_FAILOVER_MARGIN_S),

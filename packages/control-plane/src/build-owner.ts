@@ -16,7 +16,7 @@ export interface BuildOwner {
 }
 
 export type LiveResult = 'ok' | 'stale' | 'missing';
-export type MoveResult = 'moved' | 'live' | 'stale' | 'missing';
+export type MoveResult = 'moved' | 'live' | 'stale' | 'missing' | 'reset';
 export type OrphanResult = 'marked' | 'already' | 'live' | 'stale' | 'missing';
 
 /** Every record that parses, and the ids of those that do not: one bad field costs only itself. */
@@ -61,10 +61,14 @@ export interface BuildOwners {
   clearLive(buildId: string, host: string, epoch: number): Promise<void>;
   /**
    * {host: toHost, epoch: fromEpoch + 1}, liveAt, liveEpoch and orphanAt removed, iff the record's epoch is
-   * fromEpoch and liveAt is absent or nowMs - liveAt >= liveMs. Checks in order: no record 'missing'; epoch differs
-   * 'stale'; toHost the record's host throws RangeError; marker fresh 'live'; else 'moved'. Stale
-   * before the throw: a mover retrying on an out-of-date view (a lost reply, the record already at
-   * {toHost, fromEpoch + 1}) gets 'stale', not a crash.
+   * fromEpoch, its orphanAt is expectOrphanAt, and liveAt is absent or nowMs - liveAt >= liveMs.
+   * Checks in order: no record 'missing'; epoch differs 'stale'; toHost the record's host throws
+   * RangeError; orphanAt absent or not expectOrphanAt 'reset'; marker fresh 'live'; else 'moved'.
+   * Stale before the throw: a mover retrying on an out-of-date view (a lost reply, the record already
+   * at {toHost, fromEpoch + 1}) gets 'stale', not a crash. 'reset': the orphan the mover waited
+   * T_fence on is not the record's any more (a re-attach cleared it, then a clean detach removed the
+   * marker; or the owner reported and a sweep cleared it), so the wait must start again. Nothing is
+   * written on any answer but 'moved'.
    */
   move(
     buildId: string,
@@ -72,6 +76,7 @@ export interface BuildOwners {
     toHost: string,
     nowMs: number,
     liveMs: number,
+    expectOrphanAt: number,
   ): Promise<MoveResult>;
 }
 
@@ -148,11 +153,13 @@ export class MemoryBuildOwners implements BuildOwners {
     toHost: string,
     nowMs: number,
     liveMs: number,
+    expectOrphanAt: number,
   ): Promise<MoveResult> {
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
     if (r.epoch !== fromEpoch) return 'stale';
     if (r.host === toHost) throw sameHost(buildId, toHost);
+    if (r.orphanAt === undefined || r.orphanAt !== expectOrphanAt) return 'reset';
     if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return 'live';
     this.recs.set(buildId, { host: toHost, epoch: fromEpoch + 1 });
     return 'moved';
@@ -250,8 +257,8 @@ redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
 return 'ok'
 `;
 
-// KEYS: hash. ARGV: build id, fromEpoch, toHost, nowMs, liveMs.
-// 'same_host' is the wrapper's RangeError. The new record carries no liveAt or liveEpoch: the old
+// KEYS: hash. ARGV: build id, fromEpoch, toHost, nowMs, liveMs, expectOrphanAt.
+// 'same_host' is the wrapper's RangeError. 'reset': the record's orphanAt is gone or another one. The new record carries no liveAt or liveEpoch: the old
 // host's marker does not hold off the new owner's attach. Nor orphanAt: the new owner is not gone.
 const MOVE = `${DECODE}
 local v = redis.call('HGET', KEYS[1], ARGV[1])
@@ -261,6 +268,7 @@ if not o then return 'malformed' end
 local from = tonumber(ARGV[2])
 if o.epoch ~= from then return 'stale' end
 if o.host == ARGV[3] then return 'same_host' end
+if o.orphanAt == nil or o.orphanAt ~= tonumber(ARGV[6]) then return 'reset' end
 if o.liveAt ~= nil and tonumber(ARGV[4]) - o.liveAt < tonumber(ARGV[5]) then return 'live' end
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[3], epoch = from + 1 }))
 return 'moved'
@@ -340,12 +348,14 @@ export class RedisBuildOwners implements BuildOwners {
     toHost: string,
     nowMs: number,
     liveMs: number,
+    expectOrphanAt: number,
   ): Promise<MoveResult> {
     const out = await this.verdict(buildId, MOVE, [
       String(fromEpoch),
       toHost,
       String(nowMs),
       String(liveMs),
+      String(expectOrphanAt),
     ]);
     if (out === 'same_host') throw sameHost(buildId, toHost);
     return out as MoveResult;
