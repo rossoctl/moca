@@ -423,8 +423,8 @@ export interface RelayLiveness {
  */
 export interface Welcome {
   /**
-   * Whether this relay enforces the workspace ownership-epoch check on the worker's behalf.
-   * Always false until the relay's epoch check exists.
+   * Whether this relay enforced the workspace ownership-epoch check on this attach (host failover
+   * §6.2): true only for an attach a worker token admitted while the relay's SH_FAILOVER is on.
    */
   epochChecked: boolean;
   /**

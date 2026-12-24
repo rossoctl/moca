@@ -852,6 +852,8 @@ export function createRelay(deps: RelayDeps): Relay {
           console.error(`liveness frame to ${id} failed, no more are sent: ${message}`);
           return;
         }
+        // The write may have run the stream's end path, and teardown found no handle to clear.
+        if (sessions.get(id) !== session) return;
         handle = timers.setTimeout(liveness, RELAY_LIVENESS_MS);
       };
       session.cancelLiveness = () => {

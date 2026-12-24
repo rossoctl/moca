@@ -757,8 +757,8 @@ func (*RelayLiveness) Descriptor() ([]byte, []int) {
 // sbx:welcome-v1 (a worker from before it would drop the frame unread). A refused Hello gets none.
 type Welcome struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Whether this relay enforces the workspace ownership-epoch check on the worker's behalf.
-	// Always false until the relay's epoch check exists.
+	// Whether this relay enforced the workspace ownership-epoch check on this attach (host failover
+	// §6.2): true only for an attach a worker token admitted while the relay's SH_FAILOVER is on.
 	EpochChecked bool `protobuf:"varint,1,opt,name=epoch_checked,json=epochChecked,proto3" json:"epoch_checked,omitempty"`
 	// How often this relay sends a RelayLiveness frame on this stream, ms. 0: it sends none, because
 	// the Hello did not list sbx:relay-liveness-v1 or the relay predates the frame.

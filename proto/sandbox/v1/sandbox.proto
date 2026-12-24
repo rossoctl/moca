@@ -76,8 +76,8 @@ message RelayLiveness {}
 // The relay's answer to an accepted Hello, sent once and only to a worker whose Hello lists
 // sbx:welcome-v1 (a worker from before it would drop the frame unread). A refused Hello gets none.
 message Welcome {
-  // Whether this relay enforces the workspace ownership-epoch check on the worker's behalf.
-  // Always false until the relay's epoch check exists.
+  // Whether this relay enforced the workspace ownership-epoch check on this attach (host failover
+  // §6.2): true only for an attach a worker token admitted while the relay's SH_FAILOVER is on.
   bool epoch_checked = 1;
   // How often this relay sends a RelayLiveness frame on this stream, ms. 0: it sends none, because
   // the Hello did not list sbx:relay-liveness-v1 or the relay predates the frame.

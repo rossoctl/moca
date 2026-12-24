@@ -179,6 +179,24 @@ describe('relay liveness frame', () => {
     expect(t.armed).toHaveLength(2);
   });
 
+  it('a write that tears the session down re-arms nothing', () => {
+    const t = manualTimers();
+    const relay = staticRelay(t.timers);
+    const s = fakeAttach('good', { quietEnd: true });
+    relay.onAttach(s as never);
+    s.emitData(hello('sbx-1', BOTH));
+    // As a stream whose write runs its own end path before returning.
+    const write = s.write;
+    s.write = (f) => {
+      write(f);
+      s.emit('end');
+    };
+    t.fire();
+    expect(relay.parked()).not.toContain('sbx-1');
+    expect(t.pending.size).toBe(0);
+    expect(t.armed).toHaveLength(1);
+  });
+
   it('a write that throws is logged once and stops the frames', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const t = manualTimers();
