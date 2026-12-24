@@ -12,6 +12,7 @@ import {
   type HostFenceRedisLike,
   type HostFenceStore,
   type HostRecord,
+  type HostRecords,
 } from '../src/host-fence.js';
 import { ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
@@ -31,10 +32,20 @@ const DEFAULTS: Required<FenceReport> = {
   detectS: 40,
   flushS: 60,
 };
-const recs = (...fences: (FenceReport | undefined)[]) =>
-  new Map<string, HostRecord>(
-    fences.map((fence, i) => [`h${i}`, { at: 1000, ...(fence ? { fence } : {}) }]),
-  );
+/** A shared host per fence block given, an unshared one (no block) per undefined. */
+const recs = (...fences: (FenceReport | undefined)[]): HostRecords => ({
+  records: new Map<string, HostRecord>(
+    fences.map((fence, i) => [
+      `h${i}`,
+      { at: 1000, ...(fence ? { shared: true as const, fence } : {}) },
+    ]),
+  ),
+  malformed: [],
+});
+const withRec = (r: HostRecords, host: string, rec: HostRecord): HostRecords => ({
+  ...r,
+  records: new Map([...r.records, [host, rec]]),
+});
 
 describe('fenceOf (host failover §6.4)', () => {
   it('is max(autoclose, detect + fsync + self + flush) + margin: 330 at the defaults', () => {
@@ -68,9 +79,39 @@ describe('fenceOf (host failover §6.4)', () => {
   });
 
   it('counts only hosts with a fence block; none: no_report', () => {
-    expect(fenceOf(new Map(), 30)).toEqual({ ok: false, reason: 'no_report' });
+    expect(fenceOf({ records: new Map(), malformed: [] }, 30)).toEqual({
+      ok: false,
+      reason: 'no_report',
+    });
     expect(fenceOf(recs(undefined, undefined), 30)).toEqual({ ok: false, reason: 'no_report' });
     expect(fenceOf(recs(undefined, DEFAULTS), 30)).toEqual({ ok: true, fenceS: 330 });
+  });
+
+  it('incomplete when a shared host has no fence block: its terms are unknown, not none', () => {
+    expect(fenceOf(withRec(recs(DEFAULTS), 'c', { at: 1000, shared: true }), 30)).toEqual({
+      ok: false,
+      reason: 'incomplete',
+    });
+    expect(fenceOf(recs(undefined, undefined), 30)).toEqual({ ok: false, reason: 'no_report' });
+  });
+
+  it('counts a fence block even on a record not marked shared', () => {
+    const big = { ...DEFAULTS, sessionAutocloseS: 600 };
+    expect(fenceOf(withRec(recs(DEFAULTS), 'c', { at: 1000, fence: big }), 30)).toEqual({
+      ok: true,
+      fenceS: 630,
+    });
+  });
+
+  it('incomplete while any stored record is malformed, whatever the rest says', () => {
+    expect(fenceOf({ ...recs(DEFAULTS, DEFAULTS), malformed: ['c'] }, 30)).toEqual({
+      ok: false,
+      reason: 'incomplete',
+    });
+    expect(fenceOf({ records: new Map(), malformed: ['c'] }, 30)).toEqual({
+      ok: false,
+      reason: 'incomplete',
+    });
   });
 
   it('incomplete when any report lacks any field', () => {
@@ -127,17 +168,18 @@ function storeContract(name: string, make: MakeStore): void {
   describe(`HostFenceStore contract (${name})`, () => {
     it('starts empty, and put replaces a host record whole', async () => {
       const { store, done } = await make();
-      expect(await store.all()).toEqual(new Map());
-      await store.put('h1', { at: 100, fence: DEFAULTS });
+      expect(await store.all()).toEqual({ records: new Map(), malformed: [] });
+      await store.put('h1', { at: 100, shared: true, fence: DEFAULTS });
       await store.put('h2', { at: 200 });
-      expect(await store.all()).toEqual(
-        new Map<string, HostRecord>([
-          ['h1', { at: 100, fence: DEFAULTS }],
+      expect(await store.all()).toEqual({
+        records: new Map<string, HostRecord>([
+          ['h1', { at: 100, shared: true, fence: DEFAULTS }],
           ['h2', { at: 200 }],
         ]),
-      );
-      await store.put('h1', { at: 300 });
-      expect((await store.all()).get('h1')).toEqual({ at: 300 });
+        malformed: [],
+      });
+      await store.put('h1', { at: 300, shared: true });
+      expect((await store.all()).records.get('h1')).toEqual({ at: 300, shared: true });
       await done();
     });
 
@@ -146,8 +188,8 @@ function storeContract(name: string, make: MakeStore): void {
       const rec: HostRecord = { at: 100, fence: { detectS: 40 } };
       await store.put('h1', rec);
       rec.fence!.detectS = 1;
-      (await store.all()).get('h1')!.fence!.detectS = 2;
-      expect((await store.all()).get('h1')).toEqual({ at: 100, fence: { detectS: 40 } });
+      (await store.all()).records.get('h1')!.fence!.detectS = 2;
+      expect((await store.all()).records.get('h1')).toEqual({ at: 100, fence: { detectS: 40 } });
       await done();
     });
   });
@@ -176,15 +218,38 @@ describe('RedisHostFenceStore', () => {
     await client.hDel('sbx:host-fence', field);
   });
 
-  it('leaves out a malformed field and keeps the rest', async () => {
+  it('names each malformed field, keeps the rest, and logs each host once per process', async () => {
     const { key, store, done } = isolated();
-    await store.put('good', { at: 1, fence: DEFAULTS });
+    await store.put('good', { at: 1, shared: true, fence: DEFAULTS });
     await client.hSet(key, {
       junk: 'not json',
       noAt: JSON.stringify({ fence: DEFAULTS }),
       badFence: JSON.stringify({ at: 1, fence: 7 }),
+      badShared: JSON.stringify({ at: 1, shared: 'yes' }),
     });
-    expect(await store.all()).toEqual(new Map([['good', { at: 1, fence: DEFAULTS }]]));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const read = await store.all();
+      expect(read.records).toEqual(new Map([['good', { at: 1, shared: true, fence: DEFAULTS }]]));
+      expect(read.malformed.sort()).toEqual(['badFence', 'badShared', 'junk', 'noAt']);
+      await store.all();
+      await client.hSet(key, 'later', '[]');
+      expect((await store.all()).malformed.sort()).toEqual([
+        'badFence',
+        'badShared',
+        'junk',
+        'later',
+        'noAt',
+      ]);
+      const lines = err.mock.calls.map((c) => String(c[0]));
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toContain('malformed');
+      for (const h of ['badFence', 'badShared', 'junk', 'noAt']) expect(lines[0]).toContain(h);
+      expect(lines[1]).toContain('later');
+      expect(lines[1]).not.toContain('junk');
+    } finally {
+      err.mockRestore();
+    }
     await done();
   });
 });
@@ -196,20 +261,54 @@ describe('hostInventory keeps the host record (host failover §6.4)', () => {
       { ...ctx({ params: { host }, body }), host } as ReturnType<typeof ctx>,
       d,
     );
-  const deps = (hostFence: HostFenceStore) =>
-    makeDeps({ now: () => NOW_MS, hosts: new HostRegistry(), hostFence });
+  let now = NOW_MS;
+  const deps = (hostFence: HostFenceStore) => {
+    now = NOW_MS;
+    return makeDeps({ now: () => now, hosts: new HostRegistry(), hostFence });
+  };
+  const shared = { shared: true };
 
-  it('stores the inventory time and the parsed fence block, every inventory', async () => {
+  it('stores the inventory time, shared and the parsed fence block, each inventory moving at', async () => {
     const hostFence = new MemoryHostFenceStore();
     const d = deps(hostFence);
-    const r = await inventory(d, 'h1', { holds: [], fence: { ...DEFAULTS, flushS: -1, x: 1 } });
+    const r = await inventory(d, 'h1', {
+      holds: [],
+      limits: shared,
+      fence: { ...DEFAULTS, flushS: -1, x: 1 },
+    });
     expect(r.status).toBe(200);
     const { flushS: _f, ...kept } = DEFAULTS;
-    expect(await hostFence.all()).toEqual(new Map([['h1', { at: NOW_S, fence: kept }]]));
+    expect((await hostFence.all()).records).toEqual(
+      new Map([['h1', { at: NOW_S, shared: true, fence: kept }]]),
+    );
     // The same clock as the registry's HostState.at.
     expect(d.hosts!.get('h1')!.at).toBe(NOW_S);
+    now += 15_000;
+    await inventory(d, 'h1', { holds: [], limits: shared, fence: DEFAULTS });
+    expect((await hostFence.all()).records.get('h1')).toEqual({
+      at: NOW_S + 15,
+      shared: true,
+      fence: DEFAULTS,
+    });
+    now += 15_000;
     await inventory(d, 'h1', { holds: [] });
-    expect(await hostFence.all()).toEqual(new Map([['h1', { at: NOW_S }]]));
+    expect((await hostFence.all()).records).toEqual(new Map([['h1', { at: NOW_S + 30 }]]));
+    expect(d.hosts!.get('h1')!.at).toBe(NOW_S + 30);
+  });
+
+  it('a shared host whose last inventory drops its block reads incomplete, never the old margin', async () => {
+    const hostFence = new MemoryHostFenceStore();
+    const d = deps(hostFence);
+    await inventory(d, 'a', { holds: [], limits: shared, fence: DEFAULTS });
+    await inventory(d, 'c', {
+      holds: [],
+      limits: shared,
+      fence: { ...DEFAULTS, sessionAutocloseS: 600 },
+    });
+    expect(fenceOf(await hostFence.all(), 30)).toEqual({ ok: true, fenceS: 630 });
+    now += 15_000;
+    await inventory(d, 'c', { holds: [], limits: shared });
+    expect(fenceOf(await hostFence.all(), 30)).toEqual({ ok: false, reason: 'incomplete' });
   });
 
   it('a store failure is logged once and the inventory still answers 200', async () => {
@@ -217,7 +316,7 @@ describe('hostInventory keeps the host record (host failover §6.4)', () => {
       put: async () => {
         throw new Error('redis down');
       },
-      all: async () => new Map(),
+      all: async () => ({ records: new Map(), malformed: [] }),
     };
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {

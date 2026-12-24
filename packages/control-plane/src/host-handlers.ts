@@ -1517,12 +1517,17 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
     for (const id of running) delete refused[id];
     const at = seconds(deps);
-    // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time in
-    // Redis, every inventory, so the orphan wait and T_fence survive a control-plane restart.
+    // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time and
+    // `shared` in Redis, every inventory, so the orphan wait and T_fence survive a control-plane
+    // restart, and a shared host's inventory without its block reads as unknown terms, not none.
     const fence = parseFence(b.fence);
     if (deps.hostFence) {
       try {
-        await deps.hostFence.put(host, { at, ...(fence ? { fence } : {}) });
+        await deps.hostFence.put(host, {
+          at,
+          ...(limits.shared ? { shared: true as const } : {}),
+          ...(fence ? { fence } : {}),
+        });
       } catch (e) {
         console.error(
           `host fence record write failed for ${host}: ${e instanceof Error ? e.message : String(e)}`,

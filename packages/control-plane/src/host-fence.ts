@@ -22,19 +22,28 @@ export interface FenceReport {
 }
 
 /**
- * One host's last inventory: `at`, epoch seconds on the control plane's clock (HostState.at's), and
- * its `fence` block. No `fence`: the host ran without SBX_SHARED, so its workspaces are local.
+ * One host's last inventory: `at`, epoch seconds on the control plane's clock (HostState.at's);
+ * `shared`, whether it reported `limits.shared` (SBX_SHARED); and its `fence` block, which only a
+ * shared host sends. A shared host with no block (an older agent, or one whose report failed) is
+ * one whose terms are unknown, not one that has none.
  */
 export interface HostRecord {
   at: number;
+  shared?: true;
   fence?: FenceReport;
+}
+
+/** Every record that parses, and the hosts whose stored value does not. */
+export interface HostRecords {
+  records: Map<string, HostRecord>;
+  malformed: string[];
 }
 
 export interface HostFenceStore {
   /** Replaces the host's record. */
   put(host: string, rec: HostRecord): Promise<void>;
-  /** Every host's record that parses; one that does not is left out and logged, and costs only itself. */
-  all(): Promise<Map<string, HostRecord>>;
+  /** Every host's record; a value that does not parse is named in `malformed`, never dropped unseen. */
+  all(): Promise<HostRecords>;
 }
 
 /** One hash; field = host id, value = JSON HostRecord. */
@@ -66,7 +75,10 @@ export function parseFence(raw: unknown): FenceReport | undefined {
   return out;
 }
 
-/** A stored value as a HostRecord: a number `at`, and a fence block re-parsed as parseFence does. */
+/**
+ * A stored value as a HostRecord: a finite number `at`, `shared` true if present, and a fence
+ * block re-parsed as parseFence does.
+ */
 function parseRecord(v: string): HostRecord | undefined {
   let o: unknown;
   try {
@@ -75,11 +87,12 @@ function parseRecord(v: string): HostRecord | undefined {
     return undefined;
   }
   if (typeof o !== 'object' || o === null) return undefined;
-  const { at, fence } = o as Record<string, unknown>;
+  const { at, shared, fence } = o as Record<string, unknown>;
   if (typeof at !== 'number' || !Number.isFinite(at)) return undefined;
-  if (fence === undefined) return { at };
-  const f = parseFence(fence);
-  return f ? { at, fence: f } : undefined;
+  if (shared !== undefined && shared !== true) return undefined;
+  const f = fence === undefined ? undefined : parseFence(fence);
+  if (fence !== undefined && !f) return undefined;
+  return { at, ...(shared ? { shared } : {}), ...(f ? { fence: f } : {}) };
 }
 
 /** The model the handler tests run on; it returns copies, so a caller can't edit a stored record. */
@@ -90,8 +103,11 @@ export class MemoryHostFenceStore implements HostFenceStore {
     this.recs.set(host, structuredClone(rec));
   }
 
-  async all(): Promise<Map<string, HostRecord>> {
-    return new Map([...this.recs].map(([h, r]) => [h, structuredClone(r)]));
+  async all(): Promise<HostRecords> {
+    return {
+      records: new Map([...this.recs].map(([h, r]) => [h, structuredClone(r)])),
+      malformed: [],
+    };
   }
 }
 
@@ -103,6 +119,9 @@ export interface HostFenceRedisLike {
 
 /** The production HostFenceStore: one hash, one field per host, each put a whole replacement. */
 export class RedisHostFenceStore implements HostFenceStore {
+  /** The hosts whose malformed field was logged: once per host per process, not every sweep tick. */
+  private readonly logged = new Set<string>();
+
   constructor(
     private readonly redis: HostFenceRedisLike,
     private readonly key: string = HOST_FENCE_KEY,
@@ -112,18 +131,23 @@ export class RedisHostFenceStore implements HostFenceStore {
     await this.redis.hSet(this.key, host, JSON.stringify(rec));
   }
 
-  async all(): Promise<Map<string, HostRecord>> {
+  async all(): Promise<HostRecords> {
     const raw = await this.redis.hGetAll(this.key);
-    const out = new Map<string, HostRecord>();
-    const bad: string[] = [];
+    const records = new Map<string, HostRecord>();
+    const malformed: string[] = [];
     for (const [host, v] of Object.entries(raw)) {
       const rec = parseRecord(v);
-      if (rec) out.set(host, rec);
-      else bad.push(host);
+      if (rec) records.set(host, rec);
+      else malformed.push(host);
     }
-    // A host left out is unknown: it is never orphaned, and its next inventory rewrites its field.
-    if (bad.length > 0) console.error(`host fence record malformed: ${bad.join(', ')}; left out`);
-    return out;
+    // fenceOf refuses while any is malformed; its next inventory rewrites a live host's field.
+    const fresh = malformed.filter((h) => !this.logged.has(h));
+    for (const h of fresh) this.logged.add(h);
+    if (fresh.length > 0)
+      console.error(
+        `host fence record malformed: ${fresh.join(', ')}; no failover until rewritten`,
+      );
+    return { records, malformed };
   }
 }
 
@@ -144,16 +168,21 @@ export type Fence = { ok: true; fenceS: number } | { ok: false; reason: FenceRef
  * can so write for `T_detect + T_fsync` before `T_self` even starts. At the defaults that side is
  * 40 + 30 + 60 + 60 = 190 s, under `T_ceph`'s 300, so the default stays max(300, 190) + 30 = 330 s.
  *
- * A host whose record has no fence block (no SBX_SHARED) is not counted: its builds are never
- * orphaned, and it is no target. No failover, in this order of checks, when no host sent one
- * (`no_report`), when any report lacks a field (`incomplete`), when any reports
+ * A host counts when its record is `shared` or carries a fence block. One that is neither (no
+ * SBX_SHARED) is not counted: its builds are never orphaned, and it is no target. Every unknown
+ * fails closed. No failover, in this order of checks, when any stored record is malformed
+ * (`incomplete`: its terms are unknown), when no host counts (`no_report`), when any counted host
+ * has no fence block or one lacking a field (`incomplete`: a shared host's last inventory without
+ * its block must not erase a larger term it reported before), when any reports
  * `blocklistOnTimeout` false (`blocklist_off`: the argument rests on the blocklist), or when any
  * reports `fsyncS` not below its own `sessionTimeoutS` (`fsync_not_below_timeout`: an exec's fsync
  * could then outlast the session and land after eviction is due).
  */
-export function fenceOf(records: Map<string, HostRecord>, marginS: number): Fence {
-  const fences = [...records.values()].flatMap((r) => (r.fence ? [r.fence] : []));
-  if (fences.length === 0) return { ok: false, reason: 'no_report' };
+export function fenceOf({ records, malformed }: HostRecords, marginS: number): Fence {
+  if (malformed.length > 0) return { ok: false, reason: 'incomplete' };
+  const counted = [...records.values()].filter((r) => r.shared || r.fence);
+  if (counted.length === 0) return { ok: false, reason: 'no_report' };
+  const fences = counted.map((r) => r.fence ?? {});
   const full = fences.filter(
     (f): f is Required<FenceReport> =>
       NUMBER_FIELDS.every((k) => f[k] !== undefined) && f.blocklistOnTimeout !== undefined,
