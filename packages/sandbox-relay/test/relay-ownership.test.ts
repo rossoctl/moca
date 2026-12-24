@@ -7,7 +7,13 @@ import {
   type LiveResult,
   type WorkerTokenClaims,
 } from '@moca/control-plane';
-import { createRelay, type RelayDeps, type RelayOwners, type RelayTimers } from '../src/relay.js';
+import {
+  createRelay,
+  RELAY_LIVE_LOST_MS,
+  type RelayDeps,
+  type RelayOwners,
+  type RelayTimers,
+} from '../src/relay.js';
 import type { SandboxRecord, RecordStore } from '@moca/harness';
 import { conditions } from './helpers/conditions.js';
 
@@ -142,16 +148,35 @@ function manualTimers() {
   let next = 0;
   const pending = new Map<number, { fn: () => void; ms: number }>();
   const delays: number[] = [];
+  // The live-lost timer (relay.ts's liveLost), kept apart from presence's: each arm's delay, and
+  // the one pending.
+  const lost = new Map<number, { fn: () => void; ms: number }>();
+  const lostDelays: number[] = [];
   const seen = conditions();
   const timers: RelayTimers = {
     setTimeout: (fn, ms) => {
       next += 1;
-      pending.set(next, { fn, ms });
-      delays.push(ms);
+      if (fn.name === 'liveLost') {
+        lost.set(next, { fn, ms });
+        lostDelays.push(ms);
+      } else {
+        pending.set(next, { fn, ms });
+        delays.push(ms);
+      }
       seen.changed();
       return next;
     },
-    clearTimeout: (h) => void pending.delete(h as number),
+    clearTimeout: (h) => {
+      pending.delete(h as number);
+      lost.delete(h as number);
+    },
+  };
+  /** Fire the pending live-lost timer. */
+  const fireLost = () => {
+    expect(lost.size).toBe(1);
+    const [h, t] = [...lost][0]!;
+    lost.delete(h);
+    t.fn();
   };
   const armed = (n: number) => seen.until(() => delays.length >= n);
   /** Fire the single pending timer (a checked session arms no expiry, so there is only presence's). */
@@ -161,7 +186,7 @@ function manualTimers() {
     pending.delete(h);
     t.fn();
   };
-  return { timers, pending, delays, fire, armed };
+  return { timers, pending, delays, fire, armed, lost, lostDelays, fireLost };
 }
 
 /**
@@ -171,7 +196,12 @@ function manualTimers() {
  */
 function setup(
   tokenClaims: WorkerTokenClaims[],
-  opts: { owners?: false | RelayOwners; timers?: RelayTimers; wallNow?: () => number } = {},
+  opts: {
+    owners?: false | RelayOwners;
+    timers?: RelayTimers;
+    wallNow?: () => number;
+    now?: () => number;
+  } = {},
 ) {
   const { store } = fakeRecords();
   const fo = fakeOwners();
@@ -187,6 +217,8 @@ function setup(
     presenceRefreshMs: 3_600_000,
     timers: opts.timers ?? { setTimeout: () => 0, clearTimeout: () => {} },
     wallNow: opts.wallNow ?? (() => WALL),
+    // A clock that stands still unless the test moves it: the live-lost timer's delays are exact.
+    now: opts.now ?? (() => 0),
     // No jitter: the refresh is armed at presenceRefreshMs exactly.
     random: () => 0,
     ...(opts.owners === false ? {} : { owners: opts.owners ?? fo.owners }),
@@ -603,6 +635,110 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     await mt.armed(3);
     expect(t.store.put).toHaveBeenCalledTimes(2);
     expect(mt.delays).toEqual([3_600_000, 250, 3_600_000]);
+  });
+
+  describe('a session whose live writes stop landing (RELAY_LIVE_LOST_MS)', () => {
+    /** A checked session on manual timers and a clock the test moves, parked at clock 0. */
+    async function parkedAt0() {
+      spyErrors();
+      const mt = manualTimers();
+      const clock = { ms: 0 };
+      const t = setup([claims()], { timers: mt.timers, now: () => clock.ms });
+      const s = fakeAttach('wt-0', { quietEnd: true });
+      await checkedPark(t, s, { host: 'h1', epoch: 2 });
+      await mt.armed(1);
+      return { t, s, mt, clock };
+    }
+    const dropped = `attach for ${ID} closed: its ownership live marker could not be refreshed for 60 s`;
+
+    it('is dropped 60 s after its last landed write while the refreshes fail', async () => {
+      const { t, s, mt, clock } = await parkedAt0();
+      // Armed at the park from the check's write, re-armed by the first attempt's.
+      expect(mt.lostDelays).toEqual([RELAY_LIVE_LOST_MS, RELAY_LIVE_LOST_MS]);
+      clock.ms = 30_000;
+      mt.fire();
+      await t.liveArrives();
+      t.lives[2]!.reject(new Error('redis down'));
+      await mt.armed(2);
+      // A failed write does not re-arm it.
+      expect(mt.lostDelays).toHaveLength(2);
+      expect(s.ended).toBe(false);
+      clock.ms = 60_000;
+      mt.fireLost();
+      await until(() => s.ended);
+      expect(errors).toHaveBeenCalledWith(dropped);
+      expect(t.relay.parked()).toEqual([]);
+      expect(t.store.remove).toHaveBeenCalledWith(ID);
+      // The pending retry went with the session.
+      expect(mt.pending.size).toBe(0);
+    });
+
+    it('a hung write counts as well: the timer runs while the write is pending', async () => {
+      const { t, s, mt, clock } = await parkedAt0();
+      clock.ms = 30_000;
+      mt.fire();
+      await t.liveArrives();
+      // Never answered.
+      clock.ms = 60_000;
+      mt.fireLost();
+      await until(() => s.ended);
+      expect(errors).toHaveBeenCalledWith(dropped);
+    });
+
+    it('each landed write re-arms it from the time the write was issued', async () => {
+      const { t, s, mt, clock } = await parkedAt0();
+      clock.ms = 30_000;
+      mt.fire();
+      await t.liveArrives();
+      clock.ms = 35_000;
+      t.lives[2]!.resolve('ok');
+      await mt.armed(2);
+      expect(mt.lostDelays.at(-1)).toBe(RELAY_LIVE_LOST_MS - 5_000);
+      // 'missing' is the store answering: it re-arms too, and keeps the attach.
+      clock.ms = 40_000;
+      mt.fire();
+      await t.liveArrives();
+      t.lives[3]!.resolve('missing');
+      await mt.armed(3);
+      expect(mt.lostDelays.at(-1)).toBe(RELAY_LIVE_LOST_MS);
+      expect(mt.lost.size).toBe(1);
+      expect(s.ended).toBe(false);
+    });
+
+    it("starts from the attach check's write, not the park", async () => {
+      spyErrors();
+      const mt = manualTimers();
+      const clock = { ms: 0 };
+      const t = setup([claims()], { timers: mt.timers, now: () => clock.ms });
+      const s = fakeAttach('wt-0', { quietEnd: true });
+      t.relay.onAttach(s as never);
+      s.emitData(hello(ID, ['python3', WELCOME]));
+      await t.getArrives();
+      t.gets[0]!.resolve({ host: 'h1', epoch: 2 });
+      await t.liveArrives();
+      // The check's write, issued at 0, lands at 10 s: the session parks.
+      clock.ms = 10_000;
+      t.lives[0]!.resolve('ok');
+      await t.liveArrives();
+      expect(mt.lostDelays).toEqual([RELAY_LIVE_LOST_MS - 10_000]);
+    });
+
+    it('a teardown cancels it', async () => {
+      const { s, mt } = await parkedAt0();
+      expect(mt.lost.size).toBe(1);
+      s.emit('end');
+      expect(mt.lost.size).toBe(0);
+    });
+
+    it('a session without an owner arms none', async () => {
+      const mt = manualTimers();
+      const t = setup([], { timers: mt.timers, owners: false });
+      const s = fakeAttach('static');
+      t.relay.onAttach(s as never);
+      s.emitData(hello(ID, ['python3']));
+      await until(() => vi.mocked(t.store.put).mock.calls.length === 1);
+      expect(mt.lostDelays).toEqual([]);
+    });
   });
 
   it('a stream end clears its own marker, after the record remove', async () => {
