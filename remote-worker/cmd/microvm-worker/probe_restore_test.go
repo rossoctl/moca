@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -332,10 +333,25 @@ func TestProbeRestoreRefusesOtherInstanceType(t *testing.T) {
 	wantCode(t, r, probeOK, "restored")
 }
 
+// A failed load of the snapshot (the launcher marks it, vmpool.ErrSnapshotLoad) is the
+// snapshot's: exit 4. Any other failed restore is the host's setup before the load (its cgroup,
+// jail, workspace image, jailer or API socket) and says nothing about the snapshot: exit 5.
 func TestProbeRestoreReportsAFailedRestore(t *testing.T) {
 	lc := newProbeLauncher()
-	lc.restoreErr = errors.New("snapshot load: bad vmstate")
+	lc.restoreErr = vmpool.MarkSnapshotLoad(errors.New("load snapshot: bad vmstate"))
 	wantCode(t, runProbeCase(t, probeCase{lc: lc}), probeIncompatible, "bad vmstate")
+	for _, setup := range []string{
+		"firecracker: restore vm-1: workspace image: mkfs.ext4: No space left on device",
+		"firecracker: restore vm-1: create jail: permission denied",
+		"firecracker: restore vm-1: cgroup pool: cannot create pool-0",
+		"firecracker: restore vm-1: start jailer: exec format error",
+		"firecracker: restore vm-1: API socket never appeared: timed out",
+	} {
+		lc := newProbeLauncher()
+		lc.restoreErr = errors.New(setup)
+		r := runProbeCase(t, probeCase{lc: lc})
+		wantCode(t, r, probeHostFailed, setup)
+	}
 }
 
 func TestProbeRestoreReportsAFailedCommand(t *testing.T) {
@@ -369,9 +385,20 @@ func TestProbeRestoreHostFailuresAreNotIncompatible(t *testing.T) {
 		wantCode(t, runProbeCase(t, probeCase{pool: fakeProbePool{closeErr: errors.New("destroy: EBUSY")}}),
 			probeHostFailed, "EBUSY")
 	})
-	t.Run("probe failure through the pool", func(t *testing.T) {
-		wantCode(t, runProbeCase(t, probeCase{pool: fakeProbePool{probeErr: errors.New("startup probe: guest did not answer")}}),
+	t.Run("the snapshot's failure through the pool", func(t *testing.T) {
+		err := fmt.Errorf("startup probe: guest did not answer: %w", vmpool.ErrProbeSnapshot)
+		wantCode(t, runProbeCase(t, probeCase{pool: fakeProbePool{probeErr: err}}),
 			probeIncompatible, "guest did not answer")
+	})
+	t.Run("an unmarked failure through the pool", func(t *testing.T) {
+		wantCode(t, runProbeCase(t, probeCase{pool: fakeProbePool{probeErr: errors.New("startup probe: could not restore a VM: EIO")}}),
+			probeHostFailed, "EIO")
+	})
+	t.Run("the probe's deadline", func(t *testing.T) {
+		// A busy host's as much as a wedged guest's, so never the snapshot's.
+		err := fmt.Errorf("startup probe: guest did not answer: context canceled (its deadline of 1m30s ran out): %w", vmpool.ErrProbeDeadline)
+		wantCode(t, runProbeCase(t, probeCase{pool: fakeProbePool{probeErr: err}}),
+			probeHostFailed, "deadline")
 	})
 	t.Run("cloud-hypervisor", func(t *testing.T) {
 		wantCode(t, runProbeCase(t, probeCase{env: map[string]string{"SH_VMM": "cloud-hypervisor"}}),
@@ -584,6 +611,9 @@ func TestProbeToolsNamesWhatIsMissing(t *testing.T) {
 	}
 	jailer, fc := exe("jailer", 0o755), exe("firecracker", 0o755)
 	exe("mkfs.ext4", 0o755)
+	prevKVM := kvmDevice
+	kvmDevice = exe("kvm", 0o600)
+	t.Cleanup(func() { kvmDevice = prevKVM })
 	t.Setenv("PATH", dir)
 	ok := envOf(map[string]string{"SH_JAILER_BIN": jailer, "SH_FIRECRACKER_BIN": fc})
 	if err := probeTools(ok); err != nil {
@@ -597,6 +627,12 @@ func TestProbeToolsNamesWhatIsMissing(t *testing.T) {
 			t.Errorf("%s: no error", name)
 		}
 	}
+	// Firecracker opens /dev/kvm only at the load, whose failure would read as the snapshot's.
+	kvmDevice = filepath.Join(dir, "no-kvm")
+	if err := probeTools(ok); err == nil || !strings.Contains(err.Error(), kvmDevice) || !strings.Contains(err.Error(), "read-write") {
+		t.Errorf("no /dev/kvm: err = %v, want one naming it", err)
+	}
+	kvmDevice = filepath.Join(dir, "kvm")
 	t.Setenv("PATH", t.TempDir())
 	if err := probeTools(ok); err == nil || !strings.Contains(err.Error(), "mkfs.ext4") {
 		t.Errorf("no mkfs.ext4 on PATH: err = %v, want one naming mkfs.ext4", err)

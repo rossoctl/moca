@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,16 +19,21 @@ import (
 
 // Exit codes of -probe-restore. The host agent turns probeIncompatible into a build that is
 // never placed on this host again, so it is kept for one meaning only: this snapshot was
-// asked to restore here, and the restore or its `true` failed. Anything that says nothing
-// about the snapshot (the host's own setup, an interrupted probe) is probeHostFailed, which
-// the agent may retry.
+// asked to restore here, and its load, its resume or its `true` failed (vmpool's
+// ErrProbeSnapshot). Anything that says nothing about the snapshot (the host's own setup
+// before the load, the probe's deadline, an interrupted probe) is probeHostFailed, which the
+// agent retries.
 const (
 	probeOK           = 0
 	probeUnusable     = 2 // usage, or a snapshot that fails verification or its own workspace check
 	probeOtherType    = 3 // the manifest's instance_type is not this host's
-	probeIncompatible = 4 // the restore or `true` failed
+	probeIncompatible = 4 // the snapshot's load, resume or `true` failed
 	probeHostFailed   = 5 // the probe could not run on this host
 )
+
+// kvmDevice is the device a Firecracker restore opens; a variable so a test can point the
+// preflight elsewhere.
+var kvmDevice = "/dev/kvm"
 
 // probeChrootDir is the subdirectory of SH_CHROOT_BASE the probe works under. Each run has its
 // own directory there (run-*), holding its jails and its workspace root, so a probe never
@@ -77,10 +83,12 @@ func productionProbeHost(stderr io.Writer) probeHost {
 // probeTools checks, before the probe touches anything, that this host has the programs a
 // Firecracker restore runs: the jailer and Firecracker binaries the launcher would pick
 // (SH_JAILER_BIN and SH_FIRECRACKER_BIN, else on PATH, else /usr/bin, the launcher's own
-// order), and mkfs.ext4 for the workspace image. Without one the restore fails, and the pool
-// says so as a failed restore, which the host agent would read as a snapshot that cannot run
-// here (exit 4, twice: incompatible for good). A missing program says nothing about the
-// snapshot: it is this host's, exit 5, and the copy is retried once the host is fixed.
+// order), and mkfs.ext4 for the workspace image; and that /dev/kvm opens read-write.
+// Firecracker opens /dev/kvm only when it loads the snapshot, so without this a host whose
+// /dev/kvm is gone or refused (the kvm module not loaded, a permission change) would fail
+// the load, which reads as the snapshot's own failure (exit 4, twice: incompatible for good).
+// A missing program or device says nothing about the snapshot: it is this host's, exit 5,
+// and the copy is retried once the host is fixed.
 func probeTools(get func(string) string) error {
 	for _, b := range []struct{ env, name, fallback string }{
 		{"SH_JAILER_BIN", "jailer", "/usr/bin/jailer"},
@@ -105,6 +113,11 @@ func probeTools(get func(string) string) error {
 	if _, err := exec.LookPath("mkfs.ext4"); err != nil {
 		return fmt.Errorf("no mkfs.ext4 on PATH, which the workspace image needs: %v", err)
 	}
+	f, err := os.OpenFile(kvmDevice, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("cannot open %s read-write, which the restore needs: %v", kvmDevice, err)
+	}
+	_ = f.Close()
 	return nil
 }
 
@@ -160,10 +173,13 @@ func probeSliceFor(parent string) string {
 // SIGTERM cancel the probe, whose VM is then destroyed and its run removed before exit.
 //
 // Exit 0 (probeOK): verified, restored, `true` ran and the VM was destroyed. 2: usage, or a
-// snapshot that fails verification. 3: another instance type. 4: the restore or `true`
-// failed. 5: the probe could not run on this host (a missing jailer, Firecracker or
-// mkfs.ext4, its setup, the launcher, the pool, a failed close, a signal). The last stderr line names the outcome. Firecracker only: the
-// Cloud Hypervisor arm's systemd scopes and run directory are not per-run, so it exits 5.
+// snapshot that fails verification. 3: another instance type. 4: the snapshot's load, its
+// resume or its `true` failed, within the probe's deadline (vmpool.ErrProbeSnapshot). 5: the
+// probe could not run on this host (a missing jailer, Firecracker or mkfs.ext4, a /dev/kvm
+// that does not open read-write, the restore's setup before the load: its cgroup, jail,
+// workspace image, jailer or API socket; the probe's deadline, the launcher, the pool, a
+// failed close, a signal). The last stderr line names the outcome. Firecracker only: the Cloud Hypervisor arm's systemd scopes and
+// run directory are not per-run, so it exits 5.
 func probeRestore(dir string, get func(string) string, h probeHost) int {
 	logger := log.New(h.stderr, "", log.LstdFlags)
 	var cleanups []func()
@@ -303,8 +319,11 @@ func runProbe(dir string, get func(string) string, h probeHost, logger *log.Logg
 	switch {
 	case got != nil:
 		return probeHostFailed, fmt.Sprintf("interrupted by %v; the VM was destroyed", got)
-	case probeErr != nil:
+	case errors.Is(probeErr, vmpool.ErrProbeSnapshot):
 		return probeIncompatible, probeErr.Error()
+	case probeErr != nil:
+		// The host's setup, or the probe's deadline: nothing said about the snapshot.
+		return probeHostFailed, fmt.Sprintf("the probe could not restore on this host: %v", probeErr)
 	case closeErr != nil:
 		return probeHostFailed, fmt.Sprintf("the probe passed, but closing its pool failed: %v", closeErr)
 	}

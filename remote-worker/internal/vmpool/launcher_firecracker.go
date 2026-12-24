@@ -701,7 +701,9 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	// uses it here instead of trying to guess or fix up the recorded path.
 	fc.setVsockOverride(vsockRelPath)
 	if err := fc.LoadSnapshot(ctx, filepath.Join("/", fileVMState), filepath.Join("/", fileMemory)); err != nil {
-		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: load snapshot: %w", req.ID, err), cleanup())
+		// Marked as the snapshot's own failure, unlike every failure above (the host's setup):
+		// -probe-restore bars a build from a host only for this one (ErrSnapshotLoad).
+		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: load snapshot: %w", req.ID, MarkSnapshotLoad(err)), cleanup())
 	}
 
 	if phaseLog != nil {
