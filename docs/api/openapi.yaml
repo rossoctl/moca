@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.64.0
+  version: 1.65.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -5068,6 +5068,21 @@ paths:
         copy is in progress on the host: a build's published copy is not unpublished while any host
         assigned its copy lists it there, or has sent no inventory since the control plane started.
         A malformed entry is dropped. A control plane before 1.64.0 ignores both.
+
+        `fence` (1.65.0, host failover design §6.4) is optional, sent only by a host with
+        `limits.shared: true`: the terms a takeover of the host's workspaces is bounded by. The
+        CephFS session settings as the operator set them on the host (`sessionTimeoutS`,
+        `sessionAutocloseS`, `blocklistOnTimeout`), and the worker's own (`selfFenceS`, `fsyncS`,
+        `detectS`, `flushS`, from `microvm-worker -fence-times`, each the largest over the host's
+        installed workers). A field the host does not know is left out. A field of the wrong type,
+        or a negative or non-finite number, is dropped. The control plane keeps every host's last
+        inventory time, `shared` and `fence` in Redis (`sbx:host-fence`), and with SH_FAILOVER=1
+        computes the takeover wait from them, over every host's last report:
+        max(max `sessionAutocloseS`, max `detectS` + max `fsyncS` + max `selfFenceS` + max
+        `flushS`) + SH_FAILOVER_MARGIN_SECONDS. No build fails over while a shared host's last
+        report lacks the block or a field of it, any host reports `blocklistOnTimeout: false`, or
+        any host's `fsyncS` is not below its own `sessionTimeoutS`. A control plane before 1.65.0
+        ignores it.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5085,6 +5100,45 @@ paths:
                     1.60.0, optional: the moca commit the reporting agent is (the checkout its
                     units run, $SBX_SRV/src by default). Absent from an older agent; a non-sha
                     value is dropped
+                fence:
+                  type: object
+                  description: |
+                    1.65.0, optional, only with `limits.shared: true`: the host's fence terms, in
+                    seconds (host failover design §6.4). Each field is present only when the host
+                    knows it; absent from an older agent or a host without SBX_SHARED
+                  properties:
+                    sessionTimeoutS:
+                      type: number
+                      minimum: 0
+                      description: the CephFS MDS session_timeout (SBX_CEPH_SESSION_TIMEOUT_S)
+                    sessionAutocloseS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        the CephFS MDS session_autoclose (SBX_CEPH_SESSION_AUTOCLOSE_S): T_ceph
+                    blocklistOnTimeout:
+                      type: boolean
+                      description: |
+                        mds_session_blocklist_on_timeout (SBX_CEPH_BLOCKLIST_ON_TIMEOUT); false
+                        gives no failover anywhere
+                    selfFenceS:
+                      type: number
+                      minimum: 0
+                      description: T_self, the worker's SH_WORKER_SELF_FENCE_SECONDS (default 60)
+                    fsyncS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        T_fsync, the worker's SH_EXEC_FSYNC_SECONDS (default 30); must be below
+                        sessionTimeoutS, or no failover
+                    detectS:
+                      type: number
+                      minimum: 0
+                      description: T_detect, the worker's relay keepalive, 30 + 10 (40)
+                    flushS:
+                      type: number
+                      minimum: 0
+                      description: T_flush, the fence's two bounded storage steps, 2 x 30 (60)
                 copying:
                   type: array
                   items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
@@ -6528,8 +6582,8 @@ paths:
             `Idempotency-Key` included: the key is read after this check), or
             `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
             flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16), or
-            `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is not
-            active and is orphaned on a lost host, waiting for a takeover; no lease is taken
+            `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is
+            orphaned on a lost host, waiting for a takeover; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

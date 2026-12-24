@@ -290,6 +290,12 @@ before the `end` or the `error`. `state` is `start`, `end` (with an end `reason`
   default). It is 0 on every other state, and from a worker that predates the field.
 - **`mocactl sbx` and its MCP server show each event as one line**, for example
   `[sandbox] guest restarted (idle, 14:02): ...` for an idle end.
+- **`host_moved`** is the `end` of a lease its sandbox's host lost (host failover): a worker on
+  another host, which took the build over after a crash, ends the lease it found open at its start.
+  The guest's state is gone with the old host. The workspace keeps every file as of the session's
+  last lease end; what the lease's Execs wrote since then may be lost (only what the guest had
+  already written back is there). A lease the same host's worker finds open at a restart ends
+  `worker_restart`, as does one opened by a worker that did not record its host.
 - **A per-exec Exec never carries one.** A downgrade's `mode_change` end therefore comes back in the
   `set_mode` result's `status.pending`.
 

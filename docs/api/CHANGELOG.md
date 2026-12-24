@@ -20,6 +20,46 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.65.0
+
+Crash takeover for host failover ([#1438](https://github.com/rossoctl/moca/issues/1438), host
+failover design §6.4, §7). With `SH_FAILOVER=1` on the control plane, a store build whose host has
+gone silent, with no live worker, is marked orphaned, waits `T_fence` and moves to another host
+that holds a verified copy. Additive:
+
+- New error code `host_unavailable`, `503` with Retry-After, on an activity token mint
+  (`POST /v1/sandboxes/{id}/token`), a sandbox or session create, and a template activation, while the build is orphaned on a lost host. It comes before every other answer about the build's worker, and no
+  lease is taken. The body has `readiness: unavailable`, `reason: host_unavailable`, and either
+  `until` (epoch seconds: when another host is due to take the build over) or `stuck` (why none
+  can: `no_report`, `incomplete`, `blocklist_off`, `fsync_not_below_timeout` or
+  `no_failover_target`). Retry-After is the seconds to `until` (at least 1) plus 30, or 30 with
+  `stuck`. A failed read of the build's ownership record there is `503 redis_unavailable`.
+- New `readinessReason` `host_unavailable`: an orphaned build reads `unavailable` whatever
+  placement and presence say, with the build's new `takeoverAt` (the body's `until`) or
+  `takeoverStuck` (its `stuck`).
+- `POST /v1/hosts/{host}/inventory` takes a top-level `fence` from a host with `limits.shared`:
+  `sessionTimeoutS`, `sessionAutocloseS` and `blocklistOnTimeout` (the CephFS settings the operator
+  set on the host) and `selfFenceS`, `fsyncS`, `detectS` and `flushS` (the worker's, from
+  `microvm-worker -fence-times`). The control plane keeps each host's last report in Redis and
+  computes `T_fence` from them.
+- New lease end reason `host_moved`, on the sandbox wire (`LeaseEvent.reason`, a string, no proto
+  change): a worker on another host that took the build over ends the lease it found open there.
+  `mocactl sbx` and its MCP server print "the sandbox's host went away (host_moved, HH:MM); it now
+  runs on another host. Files are kept as of the session's last end."
+
+What clients should know:
+
+- Nothing changes with `SH_FAILOVER` off (the default): no build is marked, no `host_unavailable`
+  is answered, and the fence reports are only stored.
+- `host_unavailable` is a wait, not a failure: retry after Retry-After. `mocactl` waits on it as
+  it waits on `409 template_not_active`, within the same 10 minutes, and prints the takeover time
+  or why there is none. A client that treats every 503 as Redis down should branch on the code.
+- `takeoverAt` and `until` are an expectation: the move lands at the failover sweep's next tick
+  (every 15 s) after it. For up to a minute after a control-plane start, readiness may not yet show
+  `host_unavailable` for a build marked before the start; the mint and the create still answer it.
+- A lease end reason a client does not know should be shown as it is: `host_moved` reaches only
+  sessions of builds that moved.
+
 ## 1.64.0
 
 Template distribution for host failover ([#1438](https://github.com/rossoctl/moca/issues/1438),

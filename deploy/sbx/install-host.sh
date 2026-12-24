@@ -26,7 +26,8 @@
 # minimum when that is larger (a guest over 2357 MiB), and the install says which.
 #
 # A re-install restarts the worker, and a restart ends what it runs: the reaper kills every VM in its
-# slice, and the next start ends every open lease as worker_restart. So a re-install of an active
+# slice, and the next start ends every open lease as worker_restart (host_moved when a worker on
+# another host adopts a shared lease it did not open). So a re-install of an active
 # worker that is busy -- a populated pool-N cgroup in its slice ($SBX_CGROUP_ROOT/sbx.slice/sbx-<id>.slice,
 # default /sys/fs/cgroup) or a lease state file with an open lease in its workspace root's
 # .lease-state -- is refused before anything is written, with what it found (#1066). --force
@@ -1136,7 +1137,8 @@ check_lease_state() {
 # check_worker_idle WORKER_ID: refuses to restart an active worker that runs VMs or holds open leases
 # (see the header). VMs: the pool-N cgroups in its slice that hold a process (reap-vms.sh's test:
 # `populated 1` in cgroup.events, or a pid in cgroup.procs). Leases: the key state files
-# (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart. The host
+# (<key>.json) whose `open` record is set, the ones the next start ends as worker_restart (or
+# host_moved, on another host that adopts them). The host
 # is read first, so an idle host asks systemd nothing; an inactive or failed unit has nothing a
 # start would not end too, but one between states (activating, deactivating, reloading) counts as active.
 # The leases are read in the workspace root (W_ROOT_BASE, check_shared): with SBX_SHARED, on the shared
@@ -1167,7 +1169,7 @@ check_worker_idle() {
   fi
   [[ -z "$SBX_SHARED" ]] ||
     shared="; $state is on the shared root (SBX_SHARED), so its open leases may be served by another host: --force restarts this worker regardless"
-  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart). Re-run when it is idle, or pass --force to restart it anyway$shared"
+  die "sbx-worker@$1 is busy: $vms VM cgroup(s) in use in $slice and $leases open lease(s) in $state; a re-install restarts it, which ends them (its leases as worker_restart, or host_moved where another host adopts them). Re-run when it is idle, or pass --force to restart it anyway$shared"
 }
 
 # clear_boot_marker WORKER_ID: deletes the worker's lease boot marker, .lease-state/.boot, before the

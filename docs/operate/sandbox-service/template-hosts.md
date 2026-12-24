@@ -690,6 +690,181 @@ ended `incompatible` is not waited for, nor is one silent longer (gone, or renam
   included. The assignments and their failures are the control plane's own records, on no read
   route.
 
+## Crash takeover
+
+With distribution copies in place, a build can move off a host that is lost (host failover design
+§6.4). It is off until the control plane runs with `SH_FAILOVER=1`. Then, when a host's agent stops
+reporting and no relay holds a live worker of one of its builds, the control plane marks the build
+orphaned, waits `T_fence`, and moves the build's ownership to another host that holds a verified
+copy. That host's agent starts the worker, which attaches with the new owner epoch, and the next
+Exec runs there against the same workspace. The old host, if it comes back, can no longer attach
+its worker: its token's epoch is below the record's.
+
+Only a store build on a host with `SBX_SHARED` moves. A declared template's or the default
+template's worker (a static relay token) stays on its host. A worker that crashes on a healthy host
+is restarted there by systemd: its agent keeps reporting, so the build is never orphaned.
+
+### Before you turn it on
+
+1. **Every host shares the workspaces and holds the copies.** `SBX_SHARED` on every host's
+   `host-agent.env`, the same storage on each ([Distribution copies](#distribution-copies-publish-and-copy)),
+   and the builds copied: `GET /v1/templates/{id}/builds/{build}`'s `heldBy` lists more than one
+   host. A build that only its own host holds has nowhere to go.
+2. **One egress CA across the hosts**, for egress builds: a snapshot runs only where its egress CA
+   is the host's, so a host with another CA never holds the copy.
+3. **The CephFS session settings, on every host.** The agent can't read them: a KVM host has no
+   Ceph CLI or keyring, and a kernel mount shows none of them. Read them once, off the KVM hosts,
+   with an admin credential or one with `mon 'allow r'`:
+
+   ```bash
+   ceph fs get <fs> | grep -E 'session_(timeout|autoclose)'
+   ceph config get mds mds_session_blocklist_on_timeout
+   ```
+
+   Then set them in each host's `host-agent.env` (default Ceph values shown):
+
+   ```bash
+   SBX_CEPH_SESSION_TIMEOUT_S=60
+   SBX_CEPH_SESSION_AUTOCLOSE_S=300
+   SBX_CEPH_BLOCKLIST_ON_TIMEOUT=1
+   ```
+
+   They are filesystem-wide settings, so every host has the same three. A host missing one keeps
+   failover off for the whole deployment, `blocklist_on_timeout` false gives no failover at all
+   (the safety argument rests on Ceph blocklisting a timed-out client), and so does a worker's
+   `SH_EXEC_FSYNC_SECONDS` that is not below `session_timeout`.
+
+4. **Upgraded workers, restarted.** The agent reports the worker's terms from
+   `microvm-worker -fence-times` on the binary on disk, with each installed worker's settings. A
+   worker still running an older binary is not what the report describes: after upgrading
+   `microvm-worker`, restart the workers before relying on failover.
+5. **`SH_FAILOVER=1` on the relay, then on the control plane.** Both need `SH_WORKER_TOKENS=1`. The
+   relay's turns on the epoch check, and must be on before every store worker re-attaches with a
+   checked token (its [configuration entry](../../reference/configuration.md#sandbox-relay)); the
+   control plane's turns on the sweep. `setup.sh` does not write either yet: set them on the
+   Deployments by hand. `SH_FAILOVER_MARGIN_SECONDS` (default 30) and `SH_OWNER_LIVE_SECONDS`
+   (default 90, at least 90) stay at their defaults unless you have a reason.
+6. **Control-plane replica clocks agree.** A host's last inventory time is the clock of the replica
+   that received it, and another replica's sweep compares it with its own.
+
+**Open risk: a host that keeps CephFS but loses both the relay and the control plane.** Its
+workers self-fence (they kill their VMs and bound the pool close and the shared root's `syncfs` by
+30 s each), but a `syncfs` that times out does not stop the kernel: it keeps writing the dirty pages
+back afterwards. That host's agent is silent, so the takeover goes ahead, and Ceph never evicts a
+client that still talks to it. Its late writeback can then land on a workspace another host now
+serves. The agent's mount recovery, in a later change, addresses this. Until then, do not rely on
+`SH_FAILOVER` where that partition is possible: a host whose network to the control plane and the
+relay can fail while its storage network stays up.
+
+### How the control plane decides
+
+A sweep runs every 15 s on each control-plane replica. A build is **orphaned** when its owner (the
+host its ownership record names) last reported `limits.shared`, that host's last inventory is over
+60 s old, and no relay's live marker on the record is fresher than `SH_OWNER_LIVE_SECONDS`. The
+first sweep that sees it writes `orphanAt` on the record, and the wait runs from there. Until 60 s
+after a control-plane process starts, no host reads as silent: after an outage every stored time is
+old because nobody was listening. A report or a re-attach clears the mark.
+
+`T_fence` is computed from every host's last `fence` report, kept in the Redis hash
+`sbx:host-fence` across control-plane restarts, the lost host's own included:
+
+    T_fence = max(T_ceph, max detectS + max fsyncS + max selfFenceS + max flushS) + margin
+    T_ceph  = max sessionAutocloseS
+
+At the defaults that is max(300, 40 + 30 + 60 + 60) + 30 = 330 s. `fsyncS` is in the workers' side
+because a worker's self-fence timer starts only once its in-flight Execs' fsync has ended.
+
+Once `orphanAt` plus `T_fence` has passed, the build moves to a host other than the owner that has
+reported in the last 60 s, reports `limits.shared` with a `fence` block, holds the build, and built
+it or was assigned its copy (never one that found it `incompatible`): fewest running workers first,
+then the host id. The move lands only if the record still has the same epoch and the same
+`orphanAt`, and no fresh live marker: a worker that came back meanwhile cancels it.
+
+A build that cannot move stays orphaned, with a reason:
+
+| Reason                    | Means                                                                                                                                                             |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `no_report`               | no host has a stored report with `limits.shared`                                                                                                                  |
+| `incomplete`              | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed |
+| `blocklist_off`           | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                  |
+| `fsync_not_below_timeout` | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                              |
+| `no_failover_target`      | no other fresh shared host holds a verified copy                                                                                                                  |
+
+A host with no stored report at all, or a malformed one, is unknown: its builds get no decision,
+and it is never read as silent.
+
+### What a user sees
+
+While a build waits, a token mint, a sandbox or session create and a template activation answer
+`503 host_unavailable` with Retry-After, ahead of every other answer about the worker, and take no
+lease. The body carries `until` (epoch seconds, when another host is due to take the build over)
+or `stuck` (one of the reasons above). `mocactl sbx exec` waits on it within its usual 10 minutes,
+printing `the sandbox's host is unavailable; another host is due to take it over at <time>`, or
+`..., and no other host can take it over yet: <why>`. The build's readiness reads `unavailable`
+with `readinessReason: host_unavailable` and `takeoverAt` or `takeoverStuck`; for up to a minute
+after a control-plane start it may not show yet, while a mint or create on a build with no
+attached worker already answers it.
+
+A lease open on the lost host ends `host_moved` when the new host's worker starts, and the session
+is told: `[sandbox] the sandbox's host went away (host_moved, HH:MM); it now runs on another host.
+Files are kept as of the session's last end.` The guest's state is gone. Per-Exec writes are kept up
+to the last Exec reported done; a lease's writes since its last end may be lost. A lease whose state
+file names no host (opened by an older worker) ends `worker_restart` instead.
+
+### Reading the logs
+
+The control plane (`kubectl logs deployment/moca-control-plane -c control-plane -n "$NS"`) logs each change once per process:
+
+- `failover: build <id> orphaned: owner <host> silent, no live worker`: the mark; the wait starts.
+- `failover: build <id> cannot fail over: <reason>`: stuck, with a reason from the table.
+- `failover: build <id> moved from <host> to <host> at epoch <n> after <s> s`: the move, counted
+  from the mark; an audit entry `decision: build_moved` (with `buildId`, `host`, `fromHost`,
+  `ownerEpoch`) goes to the log and the `sh:cp:audit` stream.
+- `failover: build <id> no longer orphaned (owner <host>)`: the owner reported again, or a worker
+  re-attached.
+- `failover: build <id> not moved: its orphan mark was cleared since it was read; the wait starts
+again`, and `... move to <host> answered <live|stale|missing>; retrying next tick`: a race with a
+  re-attach or another replica, settled on the record.
+- `failover: host <host> has no readable report; no decision for its builds`,
+  `failover: build owner record <id> is malformed; no failover for it`, and
+  `host fence record malformed: <hosts>; no failover until rewritten`: unknowns, all failing closed.
+
+The relay (`deployment/sandbox-relay`) logs `attach for <id> closed: its ownership live marker could not be refreshed for 60 s`
+when a checked session's live writes stop landing for 60 s: it closes the stream so the worker
+self-fences before its marker lapses. The host agent (`journalctl -u sbx-host-agent`) logs a
+`fence terms: ...` error line, naming the env file, when it cannot read a worker's terms (no
+binary, an older one without `-fence-times`, a value the worker would refuse, an unreadable file);
+the inventory then carries no worker terms, and failover stays off with `incomplete`.
+
+To see the stored state:
+
+```bash
+kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGETALL sbx:host-fence
+kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGET sbx:build-owner <build id>
+```
+
+### Things to know
+
+- **Remove `SBX_SHARED` from an agent only after its shared workers are gone.** The host's next
+  inventory is not shared, so its workers' terms stop counting in `T_fence` and its builds are no
+  longer orphaned, while workers still running on the shared root keep writing there.
+- **A retired host's malformed `sbx:host-fence` record keeps failover off** (`incomplete`) until you
+  delete it: `redis-cli HDEL sbx:host-fence <host>`. A live host rewrites its own at its next
+  inventory.
+- **One bad worker env file drops failover for its whole host**: the agent reports none of the
+  worker terms, not the terms of the other workers.
+- **The agent reads only `SH_WORKER_SELF_FENCE_SECONDS=` and `SH_EXEC_FSYNC_SECONDS=` lines that
+  start at the line's first character.** A line with leading spaces is skipped, so the run uses
+  the default: write the two without indentation.
+- **Control-plane replica clocks must agree** (above).
+
+### What comes later
+
+A later change (host failover plan 4b) adds the maintenance drain (a host releases its builds
+explicitly, so they move with no wait), a relay-to-worker liveness frame (a worker notices a lost
+relay sooner, which shortens `detectS`), and the agent's mount recovery (it remounts a stale shared
+root, reports it, and closes the open risk above).
+
 ## Installing a registered build's worker by hand
 
 This applies with template auto-install off (the default). With it on, the agent installs the
