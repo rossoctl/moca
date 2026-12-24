@@ -908,8 +908,9 @@ components:
         build waits for another host to take it over (the deployment runs with SH_FAILOVER=1).
         It reads so whatever placement and presence still say, with the build's `takeoverAt`, or
         `takeoverStuck` when no other host can take it over. From the control plane's failover
-        sweep, so for up to a minute after a control-plane start a build marked before it may not
-        show it yet; a token mint or a create still answers `503 host_unavailable`
+        sweep, so until its first tick after a control-plane start (up to 15 s) a build marked
+        before it may not show it yet; a token mint or a create answers `503 host_unavailable`
+        from the first request
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)

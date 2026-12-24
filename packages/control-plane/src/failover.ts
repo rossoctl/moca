@@ -79,6 +79,12 @@ export class FailoverMemory {
    * reads as silent until HOST_SILENT_S after it, since this process could not hear the hosts before.
    */
   startedMs?: number;
+  /**
+   * True once a tick past that grace has completed (sweepFailover): from then on every build marked
+   * in Redis has its state here, within a tick. Until then orphanRefusal reads the ownership record
+   * even for a build presence lists (#1453).
+   */
+  settled = false;
 
   state(buildId: string): FailoverState | undefined {
     const s = this.states.get(buildId);
@@ -171,9 +177,12 @@ function targetOf(
  * failed Redis write must not make a reporting host silent).
  * - Owner unknown (no record, or a malformed one): no decision.
  * - Owner silent by its reports, but this process's sweep started (startedMs) at most silentS ago:
- *   no decision. After a control-plane outage every persisted `at` is old because nobody listened,
- *   not because the hosts were silent; their next inventory comes within the grace. A mark already
- *   set is kept, neither cleared (the wait would restart) nor acted on.
+ *   no mark and no move. After a control-plane outage every persisted `at` is old because nobody
+ *   listened, not because the hosts were silent; their next inventory comes within the grace. A
+ *   mark already set is kept, neither cleared (the wait would restart) nor acted on, but its wait
+ *   or stuck is decided as below, so the mint and the create answer it from the start (#1453);
+ *   without the target check, since no host has reported to this process yet: a wait, never
+ *   `no_failover_target`.
  * - Not orphaned: `clear`, only when orphanAt is set (clearOrphan writes even when it is absent).
  * - Orphaned, no orphanAt: `mark`, then this tick's wait or stuck as though orphanAt were nowMs (the
  *   state readiness reads at once; the sweep keeps it only when the mark lands). Never a move.
@@ -208,7 +217,7 @@ export function orphanDecisions(i: {
       if (o.orphanAt !== undefined) out.push({ kind: 'clear', buildId, epoch: o.epoch });
       continue;
     }
-    if (graced) continue;
+    if (graced && o.orphanAt === undefined) continue;
     if (o.orphanAt === undefined) out.push({ kind: 'mark', buildId, epoch: o.epoch });
     const orphanAt = o.orphanAt ?? i.nowMs;
     if (!fence.ok) {
@@ -220,12 +229,16 @@ export function orphanDecisions(i: {
       out.push({ kind: 'stuck', buildId, reason: 'relay_too_old' });
       continue;
     }
+    const until = orphanAt + fence.fenceS * 1000;
+    if (graced) {
+      out.push({ kind: 'wait', buildId, until });
+      continue;
+    }
     const to = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);
     if (to === undefined) {
       out.push({ kind: 'stuck', buildId, reason: 'no_failover_target' });
       continue;
     }
-    const until = orphanAt + fence.fenceS * 1000;
     if (o.orphanAt === undefined || i.nowMs < until) out.push({ kind: 'wait', buildId, until });
     else out.push({ kind: 'move', buildId, epoch: o.epoch, to, orphanAt: o.orphanAt });
   }
@@ -293,6 +306,8 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
       if (d.kind === 'mark') unmarked.add(d.buildId);
     }
   }
+  // orphanDecisions' grace, inverted: this tick saw every marked build with the hosts heard.
+  if (nowMs - mem.startedMs > HOST_SILENT_S * 1000) mem.settled = true;
 }
 
 async function apply(

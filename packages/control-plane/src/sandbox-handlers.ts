@@ -2814,8 +2814,10 @@ async function unattachedBuild(
  *
  * The sweep's state for the build (deps.failover, in memory; every replica's sweep fills it) is
  * read first. With a state, or for a build not attached (`unattached`) without one (another
- * replica's sweep marked it, or this process started under HOST_SILENT_S ago), the record is read
- * to confirm `orphanAt`; so an attached build with no state, the hot path, reads no record. With
+ * replica's sweep marked it within the last tick), the record is read to confirm `orphanAt`. An
+ * attached build with no state, the hot path, reads no record once this process's sweep has
+ * settled (FailoverMemory.settled); before that, in the first ~75 s after a start, it is read too:
+ * a relay that died with the host leaves its worker listed by presence (#1453). With
  * no state, the takeover time is orphanAt plus T_fence over the persisted fence reports, or the
  * fence's refusal is the stuck reason. That fallback checks the fence only: a build with no move
  * target reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
@@ -2829,7 +2831,7 @@ async function orphanRefusal(
 ): Promise<CpError | null> {
   if (deps.config.failover !== true || !deps.buildOwners) return null;
   let state = deps.failover?.state(buildId);
-  if (!state && !unattached) return null;
+  if (!state && !unattached && deps.failover?.settled === true) return null;
   let orphanAt: number | undefined;
   try {
     orphanAt = (await deps.buildOwners.get(buildId))?.orphanAt;

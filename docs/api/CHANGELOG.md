@@ -57,9 +57,9 @@ What clients should know:
   it waits on `409 template_not_active`, within the same 10 minutes, and prints the takeover time
   or why there is none. A client that treats every 503 as Redis down should branch on the code.
 - `takeoverAt` and `until` are an expectation: the move lands at the failover sweep's next tick
-  (every 15 s) after it. For up to a minute after a control-plane start, readiness may not yet show
-  `host_unavailable` for a build marked before the start; an activity mint or a create on a build
-  with no attached worker still answers it, and an activation always does.
+  (every 15 s) after it. Until the sweep's first tick after a control-plane start (up to 15 s),
+  readiness may not yet show `host_unavailable` for a build marked before the start; an activity
+  mint, a create and an activation answer it from the first request, whatever presence says.
 - A lease end reason a client does not know should be shown as it is: `host_moved` reaches only
   sessions of builds that moved.
 

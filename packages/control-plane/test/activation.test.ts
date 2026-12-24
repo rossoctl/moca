@@ -3024,8 +3024,10 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
     });
 
-    it('an attached worker mints as today, without reading the ownership record', async () => {
+    it('an attached worker mints as today, without reading the ownership record, once the sweep has settled', async () => {
       const { d, id } = await orphaned();
+      // This replica's first tick past the start-up grace has completed (FailoverMemory.settled).
+      d.failover!.settled = true;
       const get = vi.spyOn(d.buildOwners!, 'get');
       attachedNow = ['sbx_t1'];
       expect((await mint(d, id)).status).toBe(200);
@@ -3067,6 +3069,17 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       // The sweep's state outlives a re-attach by up to a tick: the record says it is back.
       await d.buildOwners!.live(hash('1'), 'host-1', 0, now);
       expect((await mint(d, id)).status).toBe(200);
+    });
+
+    it('answers 503 from the first request for a build marked before a restart whose worker presence still lists (#1453)', async () => {
+      // A new process: no sweep state, its first tick past the grace not run. The relay that died
+      // with the host left the worker listed, so presence alone would mint and create.
+      const { d, id, orphanAt } = await orphaned();
+      attachedNow = ['sbx_t1'];
+      const until = Math.ceil((orphanAt + FENCE_MS) / 1000);
+      expect((await body503(d, id)).json).toMatchObject({ error: 'host_unavailable', until });
+      expect((await refusal(() => create(d))).code).toBe('host_unavailable');
+      expect(await activate(d, 't1').catch((x) => x)).toMatchObject({ code: 'host_unavailable' });
     });
 
     it('refuses the activate route with 503 and takes no lease', async () => {

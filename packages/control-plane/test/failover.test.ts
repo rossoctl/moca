@@ -193,13 +193,31 @@ describe('orphanDecisions (host failover §6.4)', () => {
     ).toEqual([{ kind: 'clear', buildId: BUILD, epoch: 0 }]);
   });
 
-  it('within silentS of the sweep start a silent owner gets no decision, a mark kept as it is', () => {
-    expect(orphanDecisions(input({ startedMs: NOW_MS - HOST_SILENT_S * 1000 }))).toEqual([]);
+  it('within silentS of the sweep start a silent owner is not marked, and a mark is kept: its wait or stuck, never a move', () => {
+    const startedMs = NOW_MS - HOST_SILENT_S * 1000;
+    expect(orphanDecisions(input({ startedMs }))).toEqual([]);
+    // Marked before the start (#1453): the state the mint and the create answer, past until too.
+    const orphanAt = NOW_MS - FENCE_MS;
+    expect(orphanDecisions(input({ startedMs, owner: { orphanAt } }))).toEqual([
+      { kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS },
+    ]);
+    // The fence's and the relay's refusals read from Redis: stuck as past the grace.
     expect(
       orphanDecisions(
-        input({ startedMs: NOW_MS - HOST_SILENT_S * 1000, owner: { orphanAt: NOW_MS - FENCE_MS } }),
+        input({
+          startedMs,
+          owner: { orphanAt },
+          records: { 'host-a': shared(NOW_S - 61, { ...FENCE, blocklistOnTimeout: false }) },
+        }),
       ),
-    ).toEqual([]);
+    ).toEqual([{ kind: 'stuck', buildId: BUILD, reason: 'blocklist_off' }]);
+    expect(orphanDecisions(input({ startedMs, owner: { orphanAt, liveV: undefined } }))).toEqual([
+      { kind: 'stuck', buildId: BUILD, reason: 'relay_too_old' },
+    ]);
+    // The target is not: no host has reported to this process yet, so the grace reads a wait.
+    expect(orphanDecisions(input({ startedMs, owner: { orphanAt }, live: {} }))).toEqual([
+      { kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS },
+    ]);
     expect(
       orphanDecisions(input({ startedMs: NOW_MS - HOST_SILENT_S * 1000 - 1 })).map((d) => d.kind),
     ).toEqual(['mark', 'wait']);
@@ -642,12 +660,13 @@ describe('the failover sweep', () => {
     await first.inventoryB();
     await sweepFailover(first.d);
     // A new control plane at +200 s: empty registry and memory, same Redis. In its start-up grace
-    // the silent owner gets no decision: the mark is kept, neither cleared nor acted on.
+    // the mark is kept, neither cleared nor acted on, and its wait is recorded (#1453).
     const second = plane(s, NOW_MS + 200_000, true);
     second.clock.ms = NOW_MS + 260_000;
     await sweepFailover(second.d);
     expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS);
-    expect(second.d.failover!.state(BUILD)).toBeUndefined();
+    expect(second.d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + FENCE_MS });
+    expect(second.d.failover!.settled).toBe(false);
     // Past the grace, before host-b reports: no target.
     second.clock.ms = NOW_MS + 260_001;
     await sweepFailover(second.d);
@@ -655,6 +674,7 @@ describe('the failover sweep', () => {
       kind: 'stuck',
       reason: 'no_failover_target',
     });
+    expect(second.d.failover!.settled).toBe(true);
     await second.inventoryB();
     await sweepFailover(second.d);
     expect(second.d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + FENCE_MS });
@@ -692,6 +712,21 @@ describe('the failover sweep', () => {
       epoch: 0,
       orphanAt: NOW_MS + 60_001,
     });
+  });
+
+  it('settles only when a tick past the grace completes, not on a graced one or one that fails', async () => {
+    const s = stores();
+    await crashed(s);
+    const { d, clock } = plane(s, NOW_MS, true);
+    await sweepFailover(d);
+    expect(d.failover!.settled).toBe(false);
+    clock.ms = NOW_MS + HOST_SILENT_S * 1000 + 1;
+    const all = vi.spyOn(s.owners, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
+    await expect(sweepFailover(d)).rejects.toThrow('ECONNRESET');
+    expect(d.failover!.settled).toBe(false);
+    all.mockRestore();
+    await sweepFailover(d);
+    expect(d.failover!.settled).toBe(true);
   });
 
   it('startFailoverSweep starts the grace when it is called, not at its first tick', async () => {
