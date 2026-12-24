@@ -1630,8 +1630,9 @@ dist_rename() {
 # kept none (the activation lock was held). Under the lock no other run of this host's is copying, so
 # this host's leftover temp copies (a run that died part way) are cleared first, any snapshot's, and
 # so are its dead copies' .copy- dirs and copying markers (taking the lock for them alone when the
-# answer has no list); another host's .tmp/<host id>/ is never touched. Publish, unpublish, then
-# copy_builds, under the one lock.
+# answer has no list); another host's .tmp/<host id>/ is never touched. A leftover that cannot be
+# removed (an NFS silly-rename file, EIO) is an error line, never the end of the run. Publish,
+# unpublish, then copy_builds, under the one lock.
 distribution() {
   local wanted='' t s
   [[ ! -s "$WORK/wanted.json" ]] || wanted="$(<"$WORK/wanted.json")"
@@ -1650,7 +1651,7 @@ distribution() {
     return 0
   fi
   if [[ -n "${SBX_SHARED:-}" && -d "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID" ]]; then
-    for t in "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID"/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
+    for t in "$SBX_SHARED/dist/.tmp/$SBX_HOST_ID"/*; do [[ ! -e "$t" ]] || rm -rf -- "$t" || error "cannot clear leftover $t"; done
   fi
   # So are this host's copies (copy_builds): a .copy- dir or a copying marker is a run's that died.
   # A marker's snapshot directory goes too when no record holds it (a run that died after the rename
@@ -1658,9 +1659,11 @@ distribution() {
   for t in "$SBX_SRV"/copying/*; do
     [[ -f "$t" ]] || continue
     s="$(head -n 1 "$t" 2>/dev/null)" || s=''
-    if [[ "$s" =~ $COPY_RE && -e "$SBX_SRV/snapshots/$s" ]] && ! snapshot_held "$s"; then rm -rf -- "${SBX_SRV:?}/snapshots/$s"; fi
+    if [[ "$s" =~ $COPY_RE && -e "$SBX_SRV/snapshots/$s" ]] && ! snapshot_held "$s"; then
+      rm -rf -- "${SBX_SRV:?}/snapshots/$s" || error "cannot clear leftover $SBX_SRV/snapshots/$s"
+    fi
   done
-  for t in "$SBX_SRV"/snapshots/.copy-* "$SBX_SRV"/copying/*; do [[ ! -e "$t" ]] || rm -rf -- "$t"; done
+  for t in "$SBX_SRV"/snapshots/.copy-* "$SBX_SRV"/copying/*; do [[ ! -e "$t" ]] || rm -rf -- "$t" || error "cannot clear leftover $t"; done
   [[ "$(jq -r '.publish | type' <<<"$wanted")" != array ]] || publish "$wanted"
   [[ "$(jq -r '.unpublish | type' <<<"$wanted")" != array ]] || unpublish "$wanted"
   [[ "$(jq -r '.copy | type' <<<"$wanted")" != array ]] || copy_builds "$wanted"
@@ -1691,7 +1694,7 @@ publish() {
       if ! { cp -a -- "$SBX_SRV/snapshots/$snap" "$tmp" && cp -a -- "$rec" "$tmp/template-record.json" &&
         printf '%s\n' "${rec##*/}" >"$tmp/template-record.name" &&
         { sync -f "$tmp" 2>/dev/null || sync; } && dist_rename "$tmp" "$dest"; } >"$WORK/publish.log" 2>&1; then
-        rm -rf -- "$tmp"
+        rm -rf -- "$tmp" || error "publish of $snap: cannot clear $tmp"
         error "publish of $snap failed: $(tail -n 3 "$WORK/publish.log" | tr '\n' ' ')"
         continue
       fi
@@ -1998,7 +2001,7 @@ copy_builds() {
     rc=0
     env "${PROBE_ENV[@]}" "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$bin" -verify-snapshot "$dest" </dev/null >/dev/null 2>"$WORK/probe.log" 7>&- || rc=$?
     if ((rc != 0)); then
-      rm -rf -- "$dest"
+      rm -rf -- "$dest" || error "copy of $snap: cannot remove $dest after its failed verify"
       copy_fail "$b" "$snap" hash_mismatch "-verify-snapshot under its final name exited $rc: $(tail -n 1 "$WORK/probe.log")" || :
       continue
     fi

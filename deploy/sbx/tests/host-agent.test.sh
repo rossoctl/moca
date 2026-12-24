@@ -1911,6 +1911,26 @@ jq -e --arg h "$HC1" '.event == "copy_failed" and .buildId == $h and .code == "c
 [[ ! -e "$S1" && ! -e "$R1" ]] && no_leftovers && [[ -z "$(ls "$TMP/srv/templates")" ]] || fail 'a failed record write left the snapshot, the record or a leftover'
 pass 'a copy on a host with no snapshots/ or templates/ makes them and is held; a record that cannot be written takes the snapshot and is reported copy_failed'
 
+# A leftover that cannot be removed (an NFS .nfsXXXX silly-rename file, EIO) is an error line, never
+# the end of the run (errexit): this host's temp copy in the dist, a stale .copy- dir, a stale
+# marker's snapshot. The copy still runs and the run reaches its summary.
+mkdir -p "$TMP/rmfail"
+printf '#!/usr/bin/env bash\nfor a; do [[ "$a" != *stuck* ]] || { echo "rm: cannot remove $a: Device or resource busy" >&2; exit 1; }; done\nexec %s "$@"\n' \
+  "$(command -v rm)" >"$TMP/rmfail/rm"
+chmod +x "$TMP/rmfail/rm"
+rm -rf "$S1" "$R1"
+mkdir -p "$SH/dist/.tmp/host-1/stuck-1.9" "$TMP/srv/snapshots/.copy-stuck-1" "$TMP/srv/snapshots/stuck-2" "$TMP/srv/copying"
+echo stuck-2 >"$TMP/srv/copying/${HC2#sha256:}"
+copy_wanted "$(copy_entry cpy-1 "$HC1")"
+PATH="$TMP/rmfail:$PATH" cpo || fail "a leftover that cannot be removed ended the run: $(tail -n 3 "$TMP/out")"
+grep -q '"agent":"summary"' "$TMP/out" || fail 'the run with a leftover that cannot be removed did not reach its summary'
+for t in "$SH/dist/.tmp/host-1/stuck-1.9" "$TMP/srv/snapshots/.copy-stuck-1" "$TMP/srv/snapshots/stuck-2"; do
+  grep -q "\"agent\":\"error\",\"why\":\"cannot clear leftover $t\"" "$TMP/out" || fail "a leftover $t that cannot be removed is not an error line"
+done
+[[ -f "$R1" ]] || fail 'the copy did not run after a leftover that cannot be removed'
+rm -rf "$SH/dist/.tmp/host-1" "$TMP/srv/snapshots/.copy-stuck-1" "$TMP/srv/snapshots/stuck-2" "$TMP/srv/copying"
+pass 'a leftover the distribution step cannot remove is an error line: the copy runs and the run reaches its summary'
+
 # Without SBX_SHARED, an entry is an error line.
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
 : >"$MOCK_LOG"; SBX_WORKER_BIN="$TMP/bin/microvm-worker" bash "$A" --once >"$TMP/out" 2>&1 || fail 'the copy run without SBX_SHARED failed'
