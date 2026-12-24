@@ -4799,6 +4799,29 @@ describe("placement's owner pin (host failover §6.2)", () => {
     expect(p.placed.get(hash('a'))).toBe('h2');
   });
 
+  it('does not grace a pinned build on a holder that runs it but is not its pin', () => {
+    // a's lease ended at 50; at 100 h2, not its pin, holds a copy and still runs a's worker, with
+    // a grace of 300: the grace keeps a there no more than placement would place it there.
+    const ended = leased('a', hash('a'));
+    ended.builds[0]!.leases = [{ subject: 'github:1', until: 50, since: 1 }];
+    const h: HostView[] = [
+      { id: 'h1', holds: {}, activeLimit: 4 },
+      {
+        id: 'h2',
+        holds: { [hash('a')]: 'a' },
+        activeLimit: 4,
+        running: [hash('a')],
+        idleGraceSeconds: 300,
+      },
+    ];
+    const pinned = place([ended], h, 100, new Set(), new Map([[hash('a'), 'h1']]));
+    expect([...pinned.graced]).toEqual([]);
+    // Unpinned, or pinned to h2, it is graced there as before.
+    expect(place([ended], h, 100).graced.get(hash('a'))).toEqual({ host: 'h2', until: 350 });
+    const onPin = place([ended], h, 100, new Set(), new Map([[hash('a'), 'h2']]));
+    expect(onPin.graced.get(hash('a'))).toEqual({ host: 'h2', until: 350 });
+  });
+
   it("with no pin (or an empty map), today's choice", () => {
     expect(place(docs(), hosts(), 0, new Set(), new Map()).placed.get(hash('a'))).toBe('h1');
     const p = place(docs(), hosts(), 0, new Set(), new Map([[hash('x'), 'h2']]));

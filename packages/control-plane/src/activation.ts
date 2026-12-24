@@ -512,6 +512,10 @@ export function place(
     for (const d of docs) {
       for (const b of d.builds) {
         if (taken.has(b.buildId) || h.holds[b.buildId] === undefined) continue;
+        // A pinned build is graced only on its pin, as it is placed only there (below): a host
+        // running it from a copy keeps it no longer than its lease.
+        const pin = pins?.get(b.buildId);
+        if (pin !== undefined && h.id !== pin) continue;
         if (b.worker === '' || !runningBuilds.get(h.id)!.has(b.buildId) || busy.has(b.worker))
           continue;
         const until = graceUntil(b, g, nowS);
