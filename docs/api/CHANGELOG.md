@@ -33,9 +33,10 @@ that holds a verified copy. Additive:
   worker, and no lease is taken. The body has `readiness: unavailable`,
   `reason: host_unavailable`, and either `until` (epoch seconds: when another host is due to take
   the build over) or `stuck` (why none can: `no_report`, `incomplete`, `blocklist_off`,
-  `fsync_not_below_timeout` or `no_failover_target`). Retry-After is the seconds to `until` (at
+  `fsync_not_below_timeout`, `relay_too_old` or `no_failover_target`; `relay_too_old`: the build's
+  record shows no live write from a relay at this release). Retry-After is the seconds to `until` (at
   least 1) plus 30, or 30 with `stuck`. A failed read of the build's ownership record there is
-  `503 redis_unavailable`.
+  `503 redis_unavailable`, as is a failed read of the hosts' fence reports.
 - New `readinessReason` `host_unavailable`: an orphaned build reads `unavailable` whatever
   placement and presence say, with the build's new `takeoverAt` (the body's `until`) or
   `takeoverStuck` (its `stuck`).
@@ -52,8 +53,19 @@ that holds a verified copy. Additive:
 
 What clients should know:
 
-- Nothing changes with `SH_FAILOVER` off (the default): no build is marked, no `host_unavailable`
-  is answered, and the fence reports are only stored.
+- With the control plane's `SH_FAILOVER` off (the default), no build is marked and no
+  `host_unavailable` is answered. Some things still change: each inventory makes one more Redis
+  write (the host's fence report), a lease records its host (so a worker that finds a lease open
+  from another host ends it `host_moved`), and the relay's live-lost drop is armed whenever the
+  relay's own `SH_FAILOVER` is on. With it on (as `SBX_SHARED` needs), a Redis stall over 60 s
+  ends every checked attach and its in-flight Execs, and one that lasts about 60 s more fences the
+  shared workers. That is the safe direction: a Redis outage already breaks presence and attaches.
+- Upgrade every relay to this release before turning on the control plane's `SH_FAILOVER`: a build
+  last attached through an older relay stays `stuck: relay_too_old` and does not move.
+- Open risks, until a later release: a host that keeps CephFS but loses both the relay and the
+  control plane can write to a workspace another host has taken over, through the kernel's
+  writeback after a timed-out `syncfs`, or after it froze and thawed into that partition before
+  its Ceph session was auto-closed. Do not rely on `SH_FAILOVER` where that partition is possible.
 - `host_unavailable` is a wait, not a failure: retry after Retry-After. `mocactl` waits on it as
   it waits on `409 template_not_active`, within the same 10 minutes, and prints the takeover time
   or why there is none. A client that treats every 503 as Redis down should branch on the code.

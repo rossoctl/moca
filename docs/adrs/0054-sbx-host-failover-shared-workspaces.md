@@ -89,6 +89,17 @@ Facts that shape the choice:
   failover is on.
 - `T_fence` depends on the cluster's Ceph settings. Failover is off on a host that can't report them,
   or that reports blocklisting off.
+- Two open risks, until plan 4b, in one partition: a host that keeps CephFS but loses both the
+  relay and the control plane. Its kernel can keep writing back dirty pages after a `syncfs` that
+  timed out, and a host that froze and thaws into that partition before its Ceph session is
+  auto-closed self-fences only after the thaw, past the move. Either can write to a workspace
+  another host now serves, so a deployment where that partition is possible should not rely on
+  `SH_FAILOVER` (spec §6.4).
+- The relay must be upgraded before the control plane's failover is turned on: only a relay with
+  the 60 s live-lost drop makes a lapsed live marker mean the old worker stopped. Its live writes
+  mark the ownership record, and a build without the mark does not move (`relay_too_old`). That
+  drop is armed whenever the relay checks epochs, so a Redis stall over 60 s ends checked attaches
+  and their in-flight Execs even with the control plane's failover off (the safe direction).
 - Not decided here: live migration, shared golden snapshots, running one build on several hosts at
   once, and failover for the container tier.
 

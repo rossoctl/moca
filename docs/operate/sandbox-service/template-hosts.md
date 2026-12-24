@@ -736,12 +736,20 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
 
 4. **Upgraded workers, restarted.** The agent reports the worker's terms from
    `microvm-worker -fence-times` on the binary on disk, with each installed worker's settings. A
-   worker still running an older binary is not what the report describes: after upgrading
-   `microvm-worker`, restart the workers before relying on failover.
-5. **`SH_FAILOVER=1` on the relay, then on the control plane.** Both need `SH_WORKER_TOKENS=1`. The
-   relay's turns on the epoch check, and must be on before every store worker re-attaches with a
-   checked token (its [configuration entry](../../reference/configuration.md#sandbox-relay)); the
-   control plane's turns on the sweep. `setup.sh` does not write either yet: set them on the
+   worker still running an older binary, or settings older than its env file, is not what the
+   report describes: after upgrading `microvm-worker`, or editing a worker's env file
+   (`worker-defaults.env` or a worker's `<id>.env`), restart the workers before relying on
+   failover.
+5. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
+   Upgrade the relay to this release first: only it drops a checked session whose live writes stop
+   landing (the `attach for <id> closed: ...` line under [Reading the logs](#reading-the-logs)),
+   which is what makes a lapsed marker mean the old worker stopped. The control plane
+   checks it per build: a build whose record shows no live write from such a relay stays at
+   `relay_too_old` (it waits for its own host) until its worker attaches through one. Both
+   `SH_FAILOVER`s need `SH_WORKER_TOKENS=1`. The relay's turns on the epoch check, and must be on
+   before every store worker re-attaches with a checked token (its
+   [configuration entry](../../reference/configuration.md#sandbox-relay)); the control plane's
+   turns on the sweep. `setup.sh` does not write either yet: set them on the
    Deployments by hand. `SH_FAILOVER_MARGIN_SECONDS` (default 30) and `SH_OWNER_LIVE_SECONDS`
    (default 90, at least 90) stay at their defaults unless you have a reason.
 6. **Control-plane replica clocks agree.** A host's last inventory time is the clock of the replica
@@ -752,9 +760,19 @@ workers self-fence (they kill their VMs and bound the pool close and the shared 
 30 s each), but a `syncfs` that times out does not stop the kernel: it keeps writing the dirty pages
 back afterwards. That host's agent is silent, so the takeover goes ahead, and Ceph never evicts a
 client that still talks to it. Its late writeback can then land on a workspace another host now
-serves. The agent's mount recovery, in a later change, addresses this. Until then, do not rely on
+serves. A host that froze and thaws into the same partition before its Ceph session is
+auto-closed is a second way in: its workers notice the lost relay only after the thaw, so their
+self-fence can end after the move. Later changes (the agent's mount recovery, and a worker that
+fences at once when it finds it was frozen) address both. Until then, do not rely on
 `SH_FAILOVER` where that partition is possible: a host whose network to the control plane and the
 relay can fail while its storage network stays up.
+
+**With the relay's `SH_FAILOVER=1`, a Redis stall over 60 s ends checked attaches**, even with the
+control plane's failover off: the relay closes every checked session whose live writes stop
+landing, their in-flight Execs fail, and if Redis is still gone about 60 s later
+(`SH_WORKER_SELF_FENCE_SECONDS`) the shared workers fence and restart. That is the safe direction,
+since a Redis outage already breaks presence and attaches, but plan Redis failovers with it in
+mind.
 
 ### How the control plane decides
 
@@ -763,7 +781,8 @@ host its ownership record names) last reported `limits.shared`, that host's last
 60 s old, and no relay's live marker on the record is fresher than `SH_OWNER_LIVE_SECONDS`. The
 first sweep that sees it writes `orphanAt` on the record, and the wait runs from there. Until 60 s
 after a control-plane process starts, no host reads as silent: after an outage every stored time is
-old because nobody was listening. A report or a re-attach clears the mark.
+old because nobody was listening. A mark set before the start is kept through that grace, and its
+wait answered. A report or a re-attach clears the mark.
 
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
@@ -782,13 +801,14 @@ then the host id. The move lands only if the record still has the same epoch and
 
 A build that cannot move stays orphaned, with a reason:
 
-| Reason                    | Means                                                                                                                                                             |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `no_report`               | no host has a stored report with `limits.shared`                                                                                                                  |
-| `incomplete`              | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed |
-| `blocklist_off`           | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                  |
-| `fsync_not_below_timeout` | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                              |
-| `no_failover_target`      | no other fresh shared host holds a verified copy                                                                                                                  |
+| Reason                    | Means                                                                                                                                                                     |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `no_report`               | no host has a stored report with `limits.shared`                                                                                                                          |
+| `incomplete`              | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed         |
+| `blocklist_off`           | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                          |
+| `fsync_not_below_timeout` | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                                      |
+| `relay_too_old`           | the build's record shows no live write from a relay at this release (one with the live-lost drop): upgrade the relay; the build moves once its worker attaches through it |
+| `no_failover_target`      | no other fresh shared host holds a verified copy                                                                                                                          |
 
 A host with no stored report at all, or a malformed one, is unknown: its builds get no decision,
 and it is never read as silent.
@@ -798,7 +818,8 @@ host missing a term, reporting the blocklist off or an `fsyncS` not below its `s
 holds every orphaned build at that reason. The sweep's `cannot fail over: <reason>` line names the
 reason, not the host. A malformed record is named in `host fence record malformed: <hosts>`; for
 the other reasons, read the stored reports and find the host whose record lacks a term or breaks a
-rule, then its agent's `fence terms: ...` error lines (`journalctl -u sbx-host-agent`):
+rule, then its agent's `fence terms: ...` error lines (both units report them:
+`journalctl -u sbx-host-agent -u sbx-host-agent-wanted`):
 
 ```bash
 kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGETALL sbx:host-fence |
@@ -820,9 +841,9 @@ printing `the sandbox's host is unavailable; another host is due to take it over
 that time has passed, `the sandbox's host is unavailable; its takeover by another host, due at
 <time>, is overdue` (the move lands at the next sweep); or
 `..., and no other host can take it over yet: <why>`. The build's readiness reads `unavailable`
-with `readinessReason: host_unavailable` and `takeoverAt` or `takeoverStuck`; for up to a minute
-after a control-plane start it may not show yet, while a mint or create on a build with no
-attached worker already answers it.
+with `readinessReason: host_unavailable` and `takeoverAt` or `takeoverStuck`; until the sweep's
+first tick after a control-plane start (up to 15 s) it may not show yet, while a mint, a create
+or an activation already answers it, whatever presence says.
 
 A lease open on the lost host ends `host_moved` when the new host's worker starts, and the session
 is told: `[sandbox] the sandbox's host went away (host_moved, HH:MM); it now runs on another host.
@@ -852,7 +873,8 @@ again`, and `... move to <host> answered <live|stale|missing>; retrying next tic
 
 The relay (`deployment/sandbox-relay`) logs `attach for <id> closed: its ownership live marker could not be refreshed for 60 s`
 when a checked session's live writes stop landing for 60 s: it closes the stream so the worker
-self-fences before its marker lapses. The host agent (`journalctl -u sbx-host-agent`) logs a
+self-fences before its marker lapses. The host agent
+(`journalctl -u sbx-host-agent -u sbx-host-agent-wanted`; both units send inventories) logs a
 `fence terms: ...` error line, naming the env file, when it cannot read a worker's terms (no
 binary, an older one without `-fence-times`, a value the worker would refuse, an unreadable file);
 the inventory then carries no worker terms, and failover stays off with `incomplete`.

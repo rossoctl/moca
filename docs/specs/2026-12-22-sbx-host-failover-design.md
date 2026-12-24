@@ -367,8 +367,9 @@ client (no Ceph admin credentials, by decision).
 
 One record per build, in the control plane's Redis: `owner = {host, epoch}`. All of them live in
 one hash, `sbx:build-owner`: the field is the build id, the value the record as JSON,
-`{host, epoch, liveAt?, liveEpoch?, orphanAt?}` (`packages/control-plane/src/build-owner.ts`;
-`orphanAt`, the orphan mark, is §6.4's). It is part of
+`{host, epoch, liveAt?, liveEpoch?, orphanAt?, liveV?, liveVAt?}`
+(`packages/control-plane/src/build-owner.ts`; `orphanAt`, the orphan mark, is §6.4's; `liveV` and
+`liveVAt`, the relay's version mark, are below). It is part of
 placement, not beside it: `place()` keeps a build on its owner while the owner is healthy (today's
 stickiness), and the epoch goes up only when the owning host **changes**, not on every stop and
 start. Idle-grace stops, displacement, preemption and drains are clean stops reported by the host
@@ -453,6 +454,12 @@ closes the stream at once, not after the teardown's Redis writes, since a hung R
 it. A hung write counts as a failed one. A refresh answered `stale` closes the stream the same way.
 The worker then sees its stream end and self-fences (§6.3). The 60 s stays below the control
 plane's 90 s window: `SH_OWNER_LIVE_SECONDS` is refused below 90 at boot, so the two stay ordered.
+A relay with the drop says so on the record: each live write it makes also sets `liveV: 2` and
+`liveVAt` to its `liveAt`. A clean detach's clear keeps both (they describe the relay, not the
+session), and a move writes a fresh record without them. An older relay's script keeps fields it
+does not know, so its live write leaves `liveV` but moves `liveAt` off `liveVAt`. §6.4's sweep
+moves a build only when `liveV` is at least 2 and `liveAt`, when set, equals `liveVAt`
+(`relay_too_old` otherwise).
 
 Within one relay process, a higher-epoch attach that finds a live session for the same id
 (possible only once that session's presence has lapsed) tears the old session down first and
@@ -598,7 +605,9 @@ closed:
 - an owner with no stored report, or a malformed one, gets no decision: it is never read as silent;
 - for 60 s after a control-plane process's sweep starts, no host reads as silent, since after an
   outage every stored time is old because nobody listened; a mark already set is kept, neither
-  cleared nor acted on;
+  cleared nor acted on, but its wait or stuck is still recorded (the fence's and the relay's
+  refusals below; no target check, since no host has reported to this process yet), so the mint
+  and the create answer it from the start;
 - a malformed ownership record costs only its own build, which is never marked.
 
 The mark is cleared (`clearOrphan`) when the condition stops holding, and a relay's live write
@@ -615,7 +624,13 @@ then the host id. A move is logged with its epoch and the seconds since `orphanA
 **A build that can't move** stays orphaned with a reason: the fence's refusal (`no_report`: no host
 counts; `incomplete`: a stored report is malformed, or a counted host's lacks its fence block or a
 term; `blocklist_off`; `fsync_not_below_timeout`: a host's `T_fsync` is not below its own
-`session_timeout`), or `no_failover_target`. A host counts when its stored report is `shared` or
+`session_timeout`), `relay_too_old`, or `no_failover_target`. `relay_too_old`: nothing on the
+build's record shows that the relay that last attached it has the live-lost drop (§6.2). A relay
+at this release writes `liveV: 2`, with `liveVAt` equal to its `liveAt`, at every live write; a
+record with no `liveV` (one never attached since the upgrade included), or whose `liveAt` an older
+relay rewrote past `liveVAt`, fails closed. A lapsed live marker shows the old worker was dropped
+only when its relay drops a session whose live writes fail; an older relay keeps it parked and
+serving while its Redis is gone. A host counts when its stored report is `shared` or
 carries a fence block; a shared host's report without its block reads as unknown terms, never as
 none, so a later inventory that lost the block can't erase a larger term reported before.
 
@@ -624,10 +639,12 @@ answer `503 host_unavailable` (`readiness: unavailable`, `reason: host_unavailab
 answer about the build's worker (a placement failure of the lost host, the presence shortcut, a
 first-use lease), and take no lease, which would point placement at the lost host. The body carries
 `until` (epoch s: `orphanAt + T_fence`) or `stuck` (the reason above). `Retry-After` is the seconds
-to `until` (at least 1) plus 30, or 30 when stuck. The state comes from the sweep's memory; a build
-with none (another replica marked it, or this process started under 60 s ago) that is not attached
-has its record read, and `orphanAt` with the fence over the stored reports gives the answer. A
-record that can't be read is `503 redis_unavailable`. Readiness reads `unavailable` with
+to `until` (at least 1) plus 30, or 30 when stuck. The state comes from the sweep's memory. A
+build with none that is not attached (another replica marked it within the last tick), and any
+build with none until this process's first sweep tick past its 60 s grace has completed (a relay
+that died with its host can leave the worker listed by presence), has its record read, and
+`orphanAt` with the fence over the stored reports gives the answer. A record or a fence report
+that can't be read is `503 redis_unavailable`. Readiness reads `unavailable` with
 `readinessReason: host_unavailable` and `takeoverAt` or `takeoverStuck`, from the sweep's memory
 only. `mocactl` waits on it as on `409 template_not_active`, within the same 10 minutes, and prints
 the takeover time, that it is overdue, or why there is none.
@@ -652,6 +669,29 @@ matters only in this partition: A's agent is silent, so the takeover proceeds, a
 evicts A, since A still talks to the MDS. A's late writeback can then land on a workspace B serves.
 The agent's mount recovery (§6.7, plan 4b) addresses it. Until then, do not rely on `SH_FAILOVER`
 where that partition is possible.
+
+**Open risk, same partition: a host that froze and thaws into it.** A freezes at `t`; the relay
+detaches by `t + 30`, the mark lands near `t + 75` and the move near `t + 405` at the defaults. If A
+thaws before its Ceph session is auto-closed (`t + 300` at worst) into a network where the relay and
+the control plane are unreachable, it resumes its MDS session, cannot re-attach, and its agent stays
+silent. Its worker notices the dead stream only after the thaw, so its self-fence runs to about
+notice + `T_fsync` + `T_self` and its flush beyond that: past the move, which the worker side of
+`T_fence` does not bound when the notice comes late. "One that thaws sooner re-attaches" above holds
+only with its network up. The mitigation is the same as the writeback's: avoid that partition, and
+plan 4b (a worker that fences at once when a ticker fires late by more than a bound, i.e. it was
+frozen).
+
+**The relay's live-lost drop, with the control plane's failover off.** The drop is armed for every
+checked session, so with the relay's `SH_FAILOVER=1` (which `SBX_SHARED` requires) a Redis stall
+over 60 s ends every checked attach and its in-flight Execs, and a stall that lasts `T_self` more
+fences the shared workers, even where no build can move. That is the safe direction: Redis down
+already breaks presence and attaches.
+
+**Upgrade order.** Every relay must run this release (it logs `attach for <id> closed: its ownership
+live marker could not be refreshed for 60 s`) before the control plane's `SH_FAILOVER=1`: an older
+relay without the drop could keep a worker serving after its marker lapsed. The control plane
+enforces it per build with `relay_too_old`, so a build last attached through an older relay waits
+for its own host instead of moving.
 
 **Mid-exec crash**: the interrupted exec is failed. Its partial writes are whatever reached Ceph;
 ext4's journal replay on the next mount makes the filesystem consistent (acceptance 2).
