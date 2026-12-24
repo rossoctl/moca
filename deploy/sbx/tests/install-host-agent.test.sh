@@ -4,7 +4,8 @@
 # (#1143), with systemctl and curl mocked. What must hold: every prerequisite is checked before
 # anything is written, and all the missing ones are named at once; the bundle setup.sh wrote is
 # installed with its modes, merged into host-agent.env so an operator's own lines survive a re-run;
-# the agent's script and four units are installed and its two timers enabled; every file is in the
+# the agent's script and four units are installed and its two timers enabled, and the shared root's
+# recovery script and its path and service units (host failover §6.7), the path unit enabled; every file is in the
 # manifest, and the uninstall removes exactly those; and the check reports each item, exits 1 on any
 # failure, never prints the token, and calls only the read-only blob route. BUILD_VM_MEMORY_BOUND
 # (#1320) is a bundle key: installed, and replaced by a re-install's; the check reports it, and
@@ -186,7 +187,23 @@ grep -qxF 'systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccoun
 [[ "$(sort -u "$MOCK_STATE/calls")" == "GET /v1/hosts/host-1/blobs/sha256:$(printf '0%.0s' {1..64})" ]] ||
   fail "the check called more than the blob route: $(cat "$MOCK_STATE/calls")"
 ! grep -q "$TOKEN" "$TMP/out" "$MOCK_LOG" || fail 'the token appeared in the output or on a command line'
-pass 'the install writes the bundle with its modes, the script, four units and the manifest, enables both timers and checks'
+# The shared root's recovery (host failover §6.7, plan 4b Task 3): its script and two units, the path
+# unit enabled, the service in the host's mount namespace (no namespace option) and run from the
+# installed script, each in the manifest.
+cmp -s "$SRC/deploy/sbx/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" && [[ "$(mode "$SBX_LIBEXEC_DIR/sbx-shared-root.sh")" == 755 ]] ||
+  fail 'the shared-root script was not installed 0755'
+grep -qxF 'PathExistsGlob=/run/sbx/shared/recover-*' "$SBX_UNIT_DIR/sbx-shared-recover.path" &&
+  grep -qxF 'Unit=sbx-shared-recover.service' "$SBX_UNIT_DIR/sbx-shared-recover.path" || fail 'the path unit does not watch the requests'
+grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-shared-root.sh recover" "$SBX_UNIT_DIR/sbx-shared-recover.service" &&
+  grep -qxF "EnvironmentFile=$SBX_ENV_DIR/host-agent.env" "$SBX_UNIT_DIR/sbx-shared-recover.service" &&
+  grep -qxF 'Type=oneshot' "$SBX_UNIT_DIR/sbx-shared-recover.service" || fail "the recovery service does not run the installed script from this host's env file"
+! grep -qE '^(PrivateTmp|ProtectHome|ProtectSystem|PrivateMounts|MountFlags|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|TemporaryFileSystem|BindPaths)=' \
+  "$SBX_UNIT_DIR/sbx-shared-recover.service" || fail 'the recovery service has a mount namespace option: its mounts would not reach the host'
+grep -qxF 'systemctl enable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 'the path unit was not enabled'
+for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
+  grep -qxF "host-agent $f" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list $f"
+done
+pass 'the install writes the bundle with its modes, the scripts, six units and the manifest, enables both timers and the recovery path unit, and checks'
 
 # --- a re-run --------------------------------------------------------------------------------------
 printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\nSBX_AGENT_REPORT_REGISTRY=0\n' >>"$E"
@@ -354,10 +371,12 @@ pass 'the check reports each item, fails on a refused token, an unreachable cont
 : >"$MOCK_LOG"
 bash "$INSTALL" --uninstall-host-agent >"$TMP/out" 2>&1 || fail "the uninstall failed: $(cat "$TMP/out")"
 grep -q 'systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer' "$MOCK_LOG" || fail 'the timers were not disabled'
+grep -qxF 'systemctl disable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 'the recovery path unit was not disabled'
 for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.service" \
-  "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"; do
+  "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" \
+  "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
   [[ ! -e "$f" ]] || fail "the uninstall left $f"
 done
 ! grep -q '^host-agent ' "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists host-agent files'
 [[ -d "$SBX_SRV/go" ]] || fail "the uninstall removed the agent's Go cache (state, kept like workspace data)"
-pass 'the uninstall disables the timers and removes exactly the files the manifest lists'
+pass 'the uninstall disables the timers and the recovery path unit and removes exactly the files the manifest lists'

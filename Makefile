@@ -59,7 +59,7 @@ test-deploy:
 # Widening this to a glob would make the target fail for reasons that are not regressions. Add a
 # suite here once it is 3.2-clean.
 #
-# The k8s, setup-microvm and templates-check suites honour $$BASH rather than PATH's first bash,
+# The k8s, setup-microvm, templates-check and shared-root suites honour $$BASH rather than PATH's first bash,
 # so $$BASH32 below really is what runs both them and the scripts they test -- which is the other
 # half of #440. setup-vm.test.sh sources the script it tests, so the same holds there.
 # build-snapshot.test.sh runs its own checks under /bin/bash, but runs build-snapshot.sh (a
@@ -75,7 +75,7 @@ test-deploy-bash32:
 	*) echo "skip - $(BASH32) is not 3.x ($$v); this target checks a bash 3.2 interpreter"; exit 0 ;; \
 	esac; \
 	echo "== $(BASH32) is $$v"; \
-	failed=''; for t in deploy/k8s/tests/setup.test.sh deploy/k8s/tests/smoke.test.sh deploy/microvm/tests/setup-microvm.test.sh deploy/microvm/tests/build-snapshot.test.sh deploy/sbx/tests/templates-check.test.sh deploy/vm/tests/setup-vm.test.sh; do \
+	failed=''; for t in deploy/k8s/tests/setup.test.sh deploy/k8s/tests/smoke.test.sh deploy/microvm/tests/setup-microvm.test.sh deploy/microvm/tests/build-snapshot.test.sh deploy/sbx/tests/templates-check.test.sh deploy/sbx/tests/shared-root.test.sh deploy/vm/tests/setup-vm.test.sh; do \
 		echo "== $$t"; \
 		$(BASH32) "$$t" || failed="$$failed $$t"; \
 	done; \

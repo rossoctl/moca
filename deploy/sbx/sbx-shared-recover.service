@@ -1,0 +1,21 @@
+# deploy/sbx/sbx-shared-recover.service -- one recovery of the shared root (host failover §6.7, plan
+# 4b D9): cut it (umount -f), stop the shared workers and wait for them, detach the old mount,
+# mount it afresh, probe it and open the gate (/run/sbx/shared/ok), or report it stale or
+# unreachable. See deploy/sbx/shared-root.sh. Started by sbx-shared-recover.path.
+#
+# No PrivateTmp=, ProtectHome=, ProtectSystem= or any other namespace option, on purpose: each would
+# give this unit a private mount namespace, as the agent's units have, and an unmount or a mount made
+# there would never reach the host's namespace, where the workers run (D9).
+[Unit]
+Description=SBX0 shared root: cut, wait, remount and probe it after a fence
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/sbx/host-agent.env
+Environment=SBX_ENV_DIR=/etc/sbx
+Environment=SBX_SRV=/srv/sbx
+ExecStart=/usr/local/libexec/sbx-shared-root.sh recover
+# The script bounds each step: the cut (30 s), the wait (SBX_SHARED_STALE_S: 60 s by default, at
+# most 600), the mount (120 s) and the probe (SBX_SHARED_PROBE_S, 10 s by default). This is above
+# their sum at the wait's maximum, and bounds a run that hangs anyway.
+TimeoutStartSec=15min

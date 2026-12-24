@@ -158,12 +158,15 @@
 # GOFLAGS, ...) survive a re-run; host-agent.token (0600); worker-defaults.env and relay-ca.crt into
 # $SBX_ENV_DIR/host-agent (0700; each removed when the bundle has none); host-agent.sh as
 # $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
-# sbx-host-agent-wanted.service and .timer) with this host's paths; and $SBX_SRV/go and $SBX_SRV/home
-# (0700) for the unit's Go caches. It enables both timers, then runs the agent's check
+# sbx-host-agent-wanted.service and .timer) with this host's paths; the shared root's recovery
+# (host failover §6.7): shared-root.sh as $SBX_LIBEXEC_DIR/sbx-shared-root.sh and its two units,
+# sbx-shared-recover.path and .service; and $SBX_SRV/go and $SBX_SRV/home
+# (0700) for the unit's Go caches. It enables both timers and the recovery's path unit (which fires
+# only when a worker files a recovery request), then runs the agent's check
 # (host-agent.sh --check: it writes nothing but a trial scope) and exits 1 when that finds the
 # host not ready yet (the install itself is done;
 # fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
-# --uninstall-host-agent disables the timers and removes exactly them. The agent's state under $SBX_SRV
+# --uninstall-host-agent disables the timers and the path unit and removes exactly them. The agent's state under $SBX_SRV
 # (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
 #
 # Snapshot read-ahead: a worker install also sets the kernel read-ahead of the block device holding
@@ -1611,7 +1614,7 @@ uninstall_janitor() {
 # operator's, and is kept.
 HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL BUILD_VM_MEMORY_BOUND'
 HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
-HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer'
+HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer sbx-shared-recover.path sbx-shared-recover.service'
 
 # check_host_agent_prereqs BUNDLE SRC KERNEL AGENT_INSTALL: every prerequisite of a build host, all the
 # missing ones named in one refusal (see the header), before anything is written.
@@ -1708,6 +1711,8 @@ install_host_agent() {
   done
   install -m 0755 "$SCRIPT_DIR/host-agent.sh" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh"
   record "host-agent $SBX_LIBEXEC_DIR/sbx-host-agent.sh"
+  install -m 0755 "$SCRIPT_DIR/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+  record "host-agent $SBX_LIBEXEC_DIR/sbx-shared-root.sh"
   # The installed units drop the source's comments (they name the default paths) and take this
   # host's, as the janitor's do: the validated paths hold no sed metacharacter.
   for f in $HOST_AGENT_UNITS; do
@@ -1722,6 +1727,9 @@ install_host_agent() {
   # shellcheck disable=SC2086 # two unit names
   systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer
   log "sbx-host-agent.timer (every 2 min) and sbx-host-agent-wanted.timer (every 15 s) enabled; their runs: journalctl -u sbx-host-agent -u sbx-host-agent-wanted -o cat"
+  # The shared root's recovery: inert until a worker files a request (/run/sbx/shared/recover-<id>).
+  systemctl enable --now sbx-shared-recover.path
+  log "sbx-shared-recover.path enabled: a worker's recovery request runs sbx-shared-recover.service (journalctl -u sbx-shared-recover -o cat)"
   log "checking the host (host-agent.sh --check):"
   if ! SBX_ENV_DIR="$SBX_ENV_DIR" SBX_SRV="$SBX_SRV" SBX_UNIT_DIR="$SBX_UNIT_DIR" PATH="$SBX_UNIT_PATH" \
     "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" --check; then
@@ -1735,7 +1743,8 @@ install_host_agent() {
 uninstall_host_agent() {
   local kind path
   systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer || true
-  systemctl stop sbx-host-agent.service sbx-host-agent-wanted.service || true
+  systemctl disable --now sbx-shared-recover.path || true
+  systemctl stop sbx-host-agent.service sbx-host-agent-wanted.service sbx-shared-recover.service || true
   if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
     while read -r kind path; do
       [[ "$kind" == host-agent && -n "$path" ]] || continue

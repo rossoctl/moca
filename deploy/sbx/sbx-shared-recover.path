@@ -1,0 +1,14 @@
+# deploy/sbx/sbx-shared-recover.path -- recover the shared root when a worker asks (host failover
+# §6.7, plan 4b D9): a worker whose fence found storage in doubt files /run/sbx/shared/recover-<id>
+# and exits 76; the agent's check files recover-agent-check for a root that is gone or does not
+# write. Each starts sbx-shared-recover.service, which removes every request it handled, so a request
+# fires one recovery. Nothing files one until the worker's fence does (plan 4b Task 5).
+[Unit]
+Description=SBX0 shared root: recover it when a worker asks
+
+[Path]
+PathExistsGlob=/run/sbx/shared/recover-*
+Unit=sbx-shared-recover.service
+
+[Install]
+WantedBy=paths.target
