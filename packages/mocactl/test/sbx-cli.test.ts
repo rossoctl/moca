@@ -473,6 +473,89 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       ]);
     });
 
+    /** A mint refused 503 host_unavailable (host failover §6.4): a takeover at `until`, or stuck. */
+    const lost =
+      (extra: { until?: number; stuck?: string }, retryAfter: string, error = 'host_unavailable') =>
+      () => ({
+        status: 503,
+        body: {
+          error,
+          message: "template 't1' build b1's host is unavailable",
+          readiness: 'unavailable',
+          reason: 'host_unavailable',
+          ...extra,
+        },
+        headers: { 'retry-after': retryAfter },
+      });
+
+    it('waits out a 503 host_unavailable, saying when the takeover is due or why none comes, then runs', async () => {
+      const { home, env, io } = setup();
+      const m = minting([
+        lost({ until: 300 }, '330'),
+        lost({ stuck: 'no_failover_target' }, '30'),
+        minted,
+      ]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(k.slept).toEqual([330_000, 30_000]);
+      expect(x.sent()).toBe(1);
+      expect(io.errs).toContain(
+        "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:05:00Z; waiting 330 s for the template's worker",
+      );
+      expect(io.errs).toContain(
+        "sbx: the sandbox's host is unavailable, and no other host can take it over yet (no_failover_target); waiting 30 s for the template's worker",
+      );
+    });
+
+    it('gives up on host_unavailable at the same 10-minute bound', async () => {
+      const { home, env, io } = setup();
+      const m = minting([lost({ until: 1000 }, '360')]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      expect(k.slept).toEqual([360_000, 240_000]);
+      expect(m.mints()).toBe(3);
+      expect(io.errs.at(-1)).toContain('host is unavailable');
+      expect(io.errs.at(-1)).not.toContain('waiting');
+      expect(x.sent()).toBe(0);
+    });
+
+    it('throws any other 503 at once', async () => {
+      const { home, env, io } = setup();
+      const m = minting([lost({ until: 300 }, '30', 'maintenance'), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(1);
+      expect(k.slept).toEqual([]);
+      expect(m.mints()).toBe(1);
+      expect(x.sent()).toBe(0);
+    });
+
     it('gives up after 10 minutes with the last refusal', async () => {
       const { home, env, io } = setup();
       const m = minting([refused('template_not_active', ACTIVATING, '90')]);

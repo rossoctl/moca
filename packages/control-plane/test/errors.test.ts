@@ -44,6 +44,7 @@ const EXPECTED: Record<CpErrorCode, number> = {
   no_active_slot: 409,
   template_unavailable: 409,
   template_not_active: 409,
+  host_unavailable: 503,
   template_retired: 410,
   build_in_use: 409,
   worker_tokens_off: 403,

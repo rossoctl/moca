@@ -154,6 +154,29 @@ const MINT_RETRY_DEFAULT_S = 30;
  */
 const MINT_WAITS: ReadonlySet<string> = new Set(['template_not_active', 'no_active_slot']);
 
+/**
+ * A mint refusal the wait takes (§7.4): MINT_WAITS' 409s, and `503 host_unavailable`, a build whose
+ * host is lost waiting for another host to take it over (host failover §6.4). Any other 503 is not.
+ */
+const mintWaits = (err: unknown): err is ApiError =>
+  err instanceof ApiError &&
+  ((err.status === 409 && MINT_WAITS.has(err.code)) ||
+    (err.status === 503 && err.code === 'host_unavailable'));
+
+/**
+ * The wait's line for `503 host_unavailable`: the expected takeover time (`until`, epoch s), or why
+ * no other host can take the build over (`stuck`). The wait itself follows it (onWait).
+ */
+function hostUnavailableText(err: ApiError): string {
+  if (err.until !== undefined) {
+    const at = new Date(err.until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    return `the sandbox's host is unavailable; another host is due to take it over at ${at}`;
+  }
+  return err.stuck !== undefined
+    ? `the sandbox's host is unavailable, and no other host can take it over yet (${err.stuck})`
+    : "the sandbox's host is unavailable";
+}
+
 /** How a token mint waits out a worker that is not attached (§7.4). */
 export interface MintWait {
   /** Called before each wait, with the refusal's message and the wait. */
@@ -196,7 +219,8 @@ export function mintWaitOf(c: Pick<SbxCtx, 'io' | 'rt' | 'sleep' | 'signal'>): M
  * never shares a no-activity mint: it waits that one out and mints its own.
  *
  * A mint refused `409 template_not_active` or `409 no_active_slot` (the sandbox's worker is not
- * attached: starting, or waiting for room; §7.4) is asked again after its Retry-After (default
+ * attached: starting, or waiting for room; §7.4), or `503 host_unavailable` (its host is lost and
+ * the build waits for a takeover; host failover §6.4) is asked again after its Retry-After (default
  * 30 s), `wait.onWait` told each time, until `wait.waitBudgetMs` is spent: then that refusal is
  * thrown. Any other refusal is thrown at once.
  */
@@ -264,13 +288,16 @@ export function sandboxTokenFn(
           ...(activity ? {} : { activity: false }),
         });
       } catch (err) {
-        if (!(err instanceof ApiError && err.status === 409 && MINT_WAITS.has(err.code))) throw err;
+        if (!mintWaits(err)) throw err;
         const left = budget - Math.max(slept, now() - start);
         if (left <= 0) throw err;
         const waitMs = Math.min(Math.max(1, err.retryAfterS ?? MINT_RETRY_DEFAULT_S) * 1000, left);
-        // The why beside the message: memory short, stopped for a system-wide template (§7.4).
-        const why = whyUnavailable(err.reason);
-        wait.onWait?.(why ? `${err.message} (${why})` : err.message, waitMs);
+        if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err), waitMs);
+        else {
+          // The why beside the message: memory short, stopped for a system-wide template (§7.4).
+          const why = whyUnavailable(err.reason);
+          wait.onWait?.(why ? `${err.message} (${why})` : err.message, waitMs);
+        }
         await sleep(waitMs, signal);
         slept += waitMs;
         if (signal?.aborted) throw signal.reason;

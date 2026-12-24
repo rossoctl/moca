@@ -62,6 +62,8 @@ import {
   pinsOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
+import { DEFAULT_FAILOVER_MARGIN_S } from './failover.js';
+import { fenceOf } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
 import { runtimeRead } from './runtime-read.js';
 import { effectiveSettings, SETTINGS_SCHEMA } from './settings.js';
@@ -2772,6 +2774,58 @@ async function unattachedBuild(
 }
 
 /**
+ * `503 host_unavailable` for a build orphaned while it waits for a takeover (host failover §6.4),
+ * or null: failover is on (SH_FAILOVER=1) and the build's ownership record has `orphanAt`. The
+ * takeover time (`until`, epoch s) or why none comes (`stuck`) is the sweep's state for the build
+ * when this process holds one; else (another replica's sweep marked it, or this process restarted)
+ * orphanAt plus T_fence over the persisted fence reports, or the fence's refusal. Retry-After is
+ * the time left to the takeover (at least 1 s) plus FIRST_USE_RETRY_S for the new owner's start;
+ * FIRST_USE_RETRY_S alone when stuck. Callers read it only for a build not attached, so an
+ * attached worker's mint reads no record. An ownership record that cannot be read is no refusal:
+ * the caller goes on as today. A fence read that fails, on an orphaned build, fails the request.
+ */
+async function hostUnavailable(deps: CpDeps, t: { doc: TemplateDoc; build: TemplateBuild }) {
+  if (deps.config.failover !== true || !deps.buildOwners) return null;
+  const buildId = t.build.buildId;
+  let orphanAt: number | undefined;
+  try {
+    orphanAt = (await deps.buildOwners.get(buildId))?.orphanAt;
+  } catch {
+    return null;
+  }
+  if (orphanAt === undefined) return null;
+  let state = deps.failover?.state(buildId);
+  if (!state) {
+    const fence = deps.hostFence
+      ? fenceOf(
+          await deps.hostFence.all(),
+          deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
+        )
+      : ({ ok: false, reason: 'no_report' } as const);
+    state = fence.ok
+      ? { kind: 'wait', until: orphanAt + fence.fenceS * 1000 }
+      : { kind: 'stuck', reason: fence.reason };
+  }
+  const head = `template '${t.doc.id}' build ${buildId}'s host is unavailable`;
+  if (state.kind === 'stuck')
+    return new CpError(
+      'host_unavailable',
+      `${head}, and it cannot move to another host (${state.reason}): retry after the wait`,
+      undefined,
+      { readiness: 'unavailable', reason: 'host_unavailable', stuck: state.reason },
+      FIRST_USE_RETRY_S,
+    );
+  const until = Math.ceil(state.until / 1000);
+  return new CpError(
+    'host_unavailable',
+    `${head}; another host takes it over at ${new Date(until * 1000).toISOString()}: retry after the wait`,
+    undefined,
+    { readiness: 'unavailable', reason: 'host_unavailable', until },
+    Math.max(1, Math.ceil((state.until - deps.now()) / 1000)) + FIRST_USE_RETRY_S,
+  );
+}
+
+/**
  * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
  * build is host-managed and whose worker is not attached, or is asked to make room for a
  * system-wide build (unattachedBuild), and which
@@ -2792,6 +2846,10 @@ async function waitForWorker(
 ): Promise<void> {
   const t = await unattachedBuild(deps, rec);
   if (!t) return;
+  // Before the wait and its first-use lease: a lease on an orphaned build would point placement
+  // at its pin, the lost host, which cannot run it (host failover §6.4).
+  const lost = await hostUnavailable(deps, t);
+  if (lost) throw lost;
   let facts = await readinessFacts(deps);
   let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
   // A worker asked to make room still reads active (it is attached and in `run`) until it
@@ -2880,6 +2938,10 @@ export async function requireActive(
   // wrong memory file for) is refused at once, not waited for: no lease, no sandbox stored.
   const gone = goneOf(t.build, readiness, facts.placement, facts.nowS);
   if (gone) throw workerGone(t.doc.id, t.build.buildId, gone, facts.nowS);
+  // A build orphaned while it waits for a takeover: 503, before the first-use lease, which would
+  // point placement at its pin, the lost host, which cannot run it (host failover §6.4).
+  const lost = await hostUnavailable(deps, t);
+  if (lost) throw lost;
   let now = readiness;
   let started = false;
   // A caller that already holds a live lease on the build (a retry of its own first use, say) is

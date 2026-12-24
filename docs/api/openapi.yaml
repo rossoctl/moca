@@ -136,6 +136,7 @@ components:
             - no_active_slot
             - template_unavailable
             - template_not_active
+            - host_unavailable
             - template_retired
             - build_in_use
             - worker_tokens_off
@@ -195,7 +196,8 @@ components:
             snapshot's memory file is missing or not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
-            `unavailable`: the build's readinessReason
+            `unavailable`: the build's readinessReason. (1.65.0) host_unavailable:
+            `host_unavailable`
         rule:
           type: string
           description: |
@@ -245,7 +247,20 @@ components:
           type: string
           description: |
             template_unavailable, no_active_slot and template_not_active: the build's readiness
-            (template lifecycle spec §3.3)
+            (template lifecycle spec §3.3); (1.65.0) host_unavailable: `unavailable`
+        until:
+          type: integer
+          minimum: 0
+          description: |
+            1.65.0, host_unavailable: when another host is expected to take the build over, epoch
+            seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`
+        stuck:
+          type: string
+          enum: [no_report, incomplete, blocklist_off, fsync_not_below_timeout, no_failover_target]
+          description: |
+            1.65.0, host_unavailable: why no other host can take the build over (a host's fence
+            report missing, incomplete or unsafe, or no fresh host holding a copy); the build waits
+            for its own host's return. Absent with `until`
     TurnGrants:
       type: object
       description: |
@@ -2277,7 +2292,9 @@ paths:
           description: |
             `maintenance` (1.40.0), with Retry-After: the session's template is not active and the
             policy's `maintenance` is set, so no activation is taken until an admin clears it. A
-            session on an active template is created as ever
+            session on an active template is created as ever. `host_unavailable` (1.65.0) with
+            Retry-After, as the sandbox create: the template's build is orphaned on a lost host,
+            waiting for a takeover; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6488,7 +6505,9 @@ paths:
             `maintenance` is set, so no sandbox is created until an admin clears it (a replayed
             `Idempotency-Key` included: the key is read after this check), or
             `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
-            flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16)
+            flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16), or
+            `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is not
+            active and is orphaned on a lost host, waiting for a takeover; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6728,7 +6747,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: redis_unavailable
+          description: |
+            `redis_unavailable`, or `host_unavailable` (1.65.0, host failover spec §6.4) with
+            `readiness: unavailable`, `reason: host_unavailable`, and `until` or `stuck`, on an
+            activity mint: the sandbox's build is orphaned on a lost host (the deployment runs
+            with SH_FAILOVER=1) and waits for another host to take it over. No lease is taken.
+            Retry-After is the seconds to `until` (at least 1) plus 30, or 30 when `stuck`: a
+            wait (`mocactl` waits within the same 10 minutes)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

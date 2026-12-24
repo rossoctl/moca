@@ -13,7 +13,7 @@ import {
   type HostView,
 } from '../src/activation.js';
 import { EGRESS_GRACE_S } from '../src/egress-log.js';
-import { writeError } from '../src/errors.js';
+import { CpError, writeError } from '../src/errors.js';
 import { exchangeCredential } from '../src/exchange.js';
 import { HANDLERS } from '../src/handlers.js';
 import { MembersStore } from '../src/members.js';
@@ -49,6 +49,8 @@ import {
 } from './helpers/deps.js';
 import { activationLock } from '../src/activation-lock.js';
 import { MemoryBuildOwners } from '../src/build-owner.js';
+import { FailoverMemory } from '../src/failover.js';
+import { MemoryHostFenceStore } from '../src/host-fence.js';
 import { WantedWake } from '../src/wanted-wake.js';
 import { lockOn, queuedOn } from './helpers/locks.js';
 import { until } from '@moca/test-utils';
@@ -2215,6 +2217,36 @@ describe('activation on first use (§6.4)', () => {
     d.config.templateHosts = undefined;
     expect((await createSandbox(d, { template: 't1' })).status).toBe(201);
   });
+
+  it('refuses a create on an orphaned build with 503 host_unavailable and takes no lease (host failover §6.4)', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    d.config.failover = true;
+    d.buildOwners = new MemoryBuildOwners();
+    d.hostFence = new MemoryHostFenceStore();
+    d.failover = new FailoverMemory();
+    await d.buildOwners.ensure(hash('1'), 'host-1');
+    await d.buildOwners.markOrphan(hash('1'), 0, now, 90_000);
+    d.failover.set(hash('1'), { kind: 'wait', until: now + 60_000 });
+    const e = (await createSandbox(d, { template: 't1' }).catch((x) => x)) as CpError;
+    expect(e).toMatchObject({
+      code: 'host_unavailable',
+      retryAfterS: 60 + 30,
+      extra: {
+        readiness: 'unavailable',
+        reason: 'host_unavailable',
+        until: Math.ceil((now + 60_000) / 1000),
+      },
+    });
+    expect(await leases(d, 't1')).toHaveLength(0);
+    // Off: today's first use.
+    d.config.failover = false;
+    expect((await refusal(() => createSandbox(d, { template: 't1' }))).code).toBe(
+      'template_not_active',
+    );
+  });
 });
 
 describe('the token mint on a worker that is not attached (§7.4)', () => {
@@ -2889,6 +2921,121 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
     // While the old worker still runs (attached), it serves: the mint goes on as today.
     attachedNow = ['sbx_t1'];
     expect((await mint(d, id)).status).toBe(200);
+  });
+
+  describe('503 host_unavailable while the build waits for takeover (host failover §6.4)', () => {
+    /** T_fence at the fence block below and the default margin: max(300, 190) + 30 = 330 s. */
+    const FENCE_MS = 330_000;
+    const FENCE = {
+      sessionTimeoutS: 60,
+      sessionAutocloseS: 300,
+      blocklistOnTimeout: true,
+      selfFenceS: 60,
+      fsyncS: 30,
+      detectS: 40,
+      flushS: 60,
+    };
+    /**
+     * stopped(), with failover on (unless `failover` is false) and t1's build orphaned on host-1 at
+     * `orphanAt` (epoch ms), host-1 reporting a full fence block.
+     */
+    const orphaned = async (failover = true) => {
+      const { d, id } = await stopped();
+      d.config.failover = failover;
+      d.buildOwners = new MemoryBuildOwners();
+      d.hostFence = new MemoryHostFenceStore();
+      d.failover = new FailoverMemory();
+      await d.buildOwners.ensure(hash('1'), 'host-1');
+      const orphanAt = now;
+      expect(await d.buildOwners.markOrphan(hash('1'), 0, orphanAt, 90_000)).toBe('marked');
+      await d.hostFence.put('host-1', { at: nowS(), shared: true, fence: FENCE });
+      return { d, id, orphanAt };
+    };
+    const body503 = async (d: TestDeps, id: string) => {
+      const w = writeOf(await mint(d, id).catch((x) => x));
+      expect(w.status).toBe(503);
+      return { retryAfter: w.headers['Retry-After'], json: w.json };
+    };
+
+    it("answers the sweep's wait with Retry-After = remaining + 30, the takeover time, and no lease", async () => {
+      const { d, id, orphanAt } = await orphaned();
+      const until = orphanAt + FENCE_MS;
+      d.failover!.set(hash('1'), { kind: 'wait', until });
+      const leases = await leasesOf(d);
+      const chain = (await d.provenance!.chain('template/t1')).length;
+      now += 100_000;
+      expect(await body503(d, id)).toEqual({
+        retryAfter: String(230 + 30),
+        json: expect.objectContaining({
+          error: 'host_unavailable',
+          readiness: 'unavailable',
+          reason: 'host_unavailable',
+          until: Math.ceil(until / 1000),
+        }),
+      });
+      expect((await body503(d, id)).json.stuck).toBeUndefined();
+      // No first-use lease, no record: a lease would point placement at a pin that cannot run.
+      expect(await leasesOf(d)).toEqual(leases);
+      expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+      // Past the takeover time, before the sweep has moved it: at least 1 s, plus 30.
+      now = until + 5_000;
+      expect((await body503(d, id)).retryAfter).toBe('31');
+    });
+
+    it('computes the takeover time from orphanAt and the fence when this process has no state', async () => {
+      const { d, id, orphanAt } = await orphaned();
+      now += 30_000;
+      expect(await body503(d, id)).toEqual({
+        retryAfter: String(300 + 30),
+        json: expect.objectContaining({
+          error: 'host_unavailable',
+          until: Math.ceil((orphanAt + FENCE_MS) / 1000),
+        }),
+      });
+    });
+
+    it('answers a stuck build Retry-After 30 and its reason, from the sweep or the fence', async () => {
+      const { d, id } = await orphaned();
+      d.failover!.set(hash('1'), { kind: 'stuck', reason: 'no_failover_target' });
+      const { retryAfter, json } = await body503(d, id);
+      expect(retryAfter).toBe('30');
+      expect(json).toMatchObject({
+        error: 'host_unavailable',
+        readiness: 'unavailable',
+        reason: 'host_unavailable',
+        stuck: 'no_failover_target',
+      });
+      expect(json.until).toBeUndefined();
+      // No state: the fence's own refusal.
+      d.failover!.delete(hash('1'));
+      await d.hostFence!.put('host-1', {
+        at: nowS(),
+        shared: true,
+        fence: { ...FENCE, blocklistOnTimeout: false },
+      });
+      expect(await body503(d, id)).toEqual({
+        retryAfter: '30',
+        json: expect.objectContaining({ stuck: 'blocklist_off' }),
+      });
+    });
+
+    it('with SH_FAILOVER off, an orphan mark changes nothing: 409 template_not_active as before', async () => {
+      const { d, id } = await orphaned(false);
+      expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    });
+
+    it('an attached worker mints as today, without reading the ownership record', async () => {
+      const { d, id } = await orphaned();
+      const get = vi.spyOn(d.buildOwners!, 'get');
+      attachedNow = ['sbx_t1'];
+      expect((await mint(d, id)).status).toBe(200);
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it('an activity: false mint is not refused', async () => {
+      const { d, id } = await orphaned();
+      expect((await mint(d, id, { activity: false })).status).toBe(200);
+    });
   });
 });
 
