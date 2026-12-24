@@ -5215,8 +5215,11 @@ describe("placement's owner pin (host failover §6.2)", () => {
         malformed: [hash('b'), hash('c')],
       });
       const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      // The records are read only with worker tokens on (#1452 review, 5041539640).
+      const d = makeDeps({ buildOwners: owners });
+      d.config.workerTokens = true;
       try {
-        const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
+        const pins = await pinsOf(d, catalog());
         expect([...pins].sort()).toEqual([
           [hash('a'), 'h2'],
           [hash('b'), 'h1'],
