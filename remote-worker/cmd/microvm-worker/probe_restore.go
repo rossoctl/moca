@@ -143,7 +143,8 @@ func overlay(get func(string) string, set map[string]string) func(string) string
 // sbx.slice/sbx-probe.slice and microvm.slice/microvm-vms.slice giving
 // microvm.slice/microvm-probe.slice. A sibling because SH_PARENT_CGROUP is slice-relative and
 // systemd spells a dashed slice under the slice its prefix names, and because the parent is
-// where the memory controller is already delegated to the workers' slices. A one-segment
+// where the memory controller is delegated to the workers' slices (startProbeRun delegates it
+// there itself when no worker slice has yet, as on a copy-only host). A one-segment
 // parent (sbx.slice) gets the probe slice as its child. Never the worker's own slice: there a
 // fresh cgroup pool mints pool-0, which a live worker can hold, and would rewrite its
 // memory.max and move a second guest into it.
@@ -380,8 +381,12 @@ func startProbeRun(base, cgRoot, slice string, logger *log.Logger, deferFn func(
 		removeProbeRun(runDir, filepath.Join(cgRoot, runCgroup), logger)
 		unlockRun()
 	})
-	// The VM cgroups below the run need the memory controller for their memory.max: enabled
-	// on the probe slice (the workers' parent already delegates it) and on the run.
+	// The VM cgroups below the run need the memory controller for their memory.max: delegated
+	// down to the probe slice's parent (on a copy-only host no worker slice has asked for it
+	// yet), then enabled on the probe slice and on the run.
+	if err := delegateMemoryTo(cgRoot, filepath.Dir(slice)); err != nil {
+		return "", "", fmt.Errorf("probe cgroup: %w", err)
+	}
 	for _, d := range []string{filepath.Join(cgRoot, slice), filepath.Join(cgRoot, runCgroup)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return "", "", fmt.Errorf("probe cgroup: %w", err)
@@ -391,6 +396,60 @@ func startProbeRun(base, cgRoot, slice string, logger *log.Logger, deferFn func(
 		}
 	}
 	return runDir, runCgroup, nil
+}
+
+// delegateMemoryTo makes the memory controller available in the children of rel, a
+// cgroup-root-relative path: it creates rel, walks from rel up to the first level whose
+// cgroup.controllers lists memory, and writes +memory into the cgroup.subtree_control of each
+// level from that one back down to rel. The cgroup root's own subtree_control is never written:
+// when no level below the root has memory, the host has not delegated it, and that is an error.
+func delegateMemoryTo(cgRoot, rel string) error {
+	if rel == "." || rel == "" {
+		return fmt.Errorf("the probe slice is a child of the cgroup root, whose subtree_control the probe never writes")
+	}
+	if err := os.MkdirAll(filepath.Join(cgRoot, rel), 0o755); err != nil {
+		return err
+	}
+	var chain []string // rel first, up to the first level that has memory
+	for lvl := rel; ; lvl = filepath.Dir(lvl) {
+		if lvl == "." {
+			return fmt.Errorf("no cgroup from %s up to the root's child has the memory controller "+
+				"(the cgroup root does not delegate it, and the probe never writes the root's subtree_control)", rel)
+		}
+		chain = append(chain, lvl)
+		has, err := listsController(filepath.Join(cgRoot, lvl), "memory")
+		if err != nil {
+			return err
+		}
+		if has {
+			break
+		}
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		d := filepath.Join(cgRoot, chain[i])
+		if err := os.WriteFile(filepath.Join(d, "cgroup.subtree_control"), []byte("+memory"), 0o644); err != nil {
+			return fmt.Errorf("enable memory in %s: %w", d, err)
+		}
+	}
+	return nil
+}
+
+// listsController reports whether dir's cgroup.controllers names ctl. A level the walk created
+// itself lists nothing yet, and a missing file is read as listing nothing.
+func listsController(dir, ctl string) (bool, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s/cgroup.controllers: %w", dir, err)
+	}
+	for _, f := range strings.Fields(string(b)) {
+		if f == ctl {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // sweepDeadProbeRuns removes the run of every probe that died without removing its own: one

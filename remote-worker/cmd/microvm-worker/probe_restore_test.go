@@ -146,6 +146,7 @@ func runProbeCase(t *testing.T, c probeCase) probeRun {
 		c.lc = newProbeLauncher()
 	}
 	r := probeRun{snap: writeProbeSnapshot(t, c.man), base: t.TempDir(), cgRoot: t.TempDir(), lc: c.lc}
+	seedCgroupTree(t, r.cgRoot, map[string]string{"sbx.slice": allControllers})
 	if c.tamper != nil {
 		c.tamper(r.snap)
 	}
@@ -197,6 +198,32 @@ func runProbeCase(t *testing.T, c probeCase) probeRun {
 	r.code = probeRestore(r.snap, envOf(kv), h)
 	r.stderr = stderr.String()
 	return r
+}
+
+// allControllers is what a cgroup2 root lists in cgroup.controllers.
+const allControllers = "cpuset cpu io memory hugetlb pids"
+
+// seedCgroupTree lays out a scratch cgroup2 tree under root: the root lists and delegates every
+// controller, and each rel in levels lists the controllers given and delegates none (an empty
+// cgroup.subtree_control), as a slice systemd made before any of its children asked for one.
+func seedCgroupTree(t *testing.T, root string, levels map[string]string) {
+	t.Helper()
+	files := map[string]string{
+		filepath.Join(root, "cgroup.controllers"):     allControllers + "\n",
+		filepath.Join(root, "cgroup.subtree_control"): allControllers + "\n",
+	}
+	for rel, ctl := range levels {
+		files[filepath.Join(root, rel, "cgroup.controllers")] = ctl + "\n"
+		files[filepath.Join(root, rel, "cgroup.subtree_control")] = ""
+	}
+	for p, b := range files {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // lastLine is the last non-empty stderr line: the one the host agent reports.
@@ -275,6 +302,90 @@ func TestProbeRestoreUsesACgroupOfItsOwn(t *testing.T) {
 	}
 	if left := runsLeft(t, filepath.Join(r.cgRoot, "sbx.slice/sbx-probe.slice")); len(left) != 0 {
 		t.Errorf("run cgroup(s) %v left after the probe", left)
+	}
+}
+
+// readCtl is rel's cgroup.subtree_control in the scratch tree root ("" for the root's own).
+func readCtl(t *testing.T, root, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, rel, "cgroup.subtree_control"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Review 5041694980: on a host where the probe slice's parent does not yet delegate memory (a
+// copy-only host, whose first copy runs before any worker slice exists), the probe walks up to
+// the first ancestor that has the memory controller and enables it on each level down to the
+// probe slice's parent. It stops at that ancestor and never writes the cgroup root's.
+func TestProbeRestoreDelegatesMemoryDownTheParentChain(t *testing.T) {
+	const tpl = "microvm.slice/microvm-tpl.slice"
+	for _, tc := range []struct {
+		name   string
+		parent string            // SH_PARENT_CGROUP
+		levels map[string]string // over the default tree's sbx.slice
+		want   map[string]string // rel -> its cgroup.subtree_control after the probe
+	}{
+		{
+			name:   "sbx.slice not pre-delegated",
+			parent: "sbx.slice/sbx-w1.slice",
+			want:   map[string]string{"sbx.slice": "+memory"},
+		},
+		{
+			name:   "one-segment parent",
+			parent: "sbx.slice",
+			want:   map[string]string{"sbx.slice": "+memory"},
+		},
+		{
+			name:   "two levels without memory",
+			parent: tpl + "/microvm-tpl-3.slice",
+			levels: map[string]string{"microvm.slice": allControllers, tpl: "cpu pids"},
+			want:   map[string]string{"microvm.slice": "+memory", tpl: "+memory"},
+		},
+		{
+			name:   "stops at the first ancestor with memory",
+			parent: tpl + "/microvm-tpl-3.slice",
+			levels: map[string]string{"microvm.slice": allControllers, tpl: allControllers},
+			want:   map[string]string{"microvm.slice": "", tpl: "+memory"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runProbeCase(t, probeCase{
+				env:    map[string]string{"SH_PARENT_CGROUP": tc.parent},
+				before: func(r *probeRun) { seedCgroupTree(t, r.cgRoot, tc.levels) },
+			})
+			wantCode(t, r, probeOK, "restored")
+			for rel, want := range tc.want {
+				if got := readCtl(t, r.cgRoot, rel); got != want {
+					t.Errorf("%s/cgroup.subtree_control = %q, want %q", rel, got, want)
+				}
+			}
+			if got := readCtl(t, r.cgRoot, ""); got != allControllers+"\n" {
+				t.Errorf("the cgroup root's subtree_control was written: %q", got)
+			}
+			if r.sliceCtl != "+memory" || r.runCtl != "+memory" {
+				t.Errorf("subtree_control: slice %q, run %q; want +memory on both", r.sliceCtl, r.runCtl)
+			}
+		})
+	}
+}
+
+// When no ancestor below the root has the memory controller, the probe would have to write the
+// root's subtree_control: it refuses, as a host failure, and leaves the root alone.
+func TestProbeRestoreNeverDelegatesFromTheCgroupRoot(t *testing.T) {
+	r := runProbeCase(t, probeCase{before: func(r *probeRun) {
+		seedCgroupTree(t, r.cgRoot, map[string]string{"sbx.slice": "cpu pids"})
+	}})
+	wantCode(t, r, probeHostFailed, "memory")
+	if got := readCtl(t, r.cgRoot, ""); got != allControllers+"\n" {
+		t.Errorf("the cgroup root's subtree_control was written: %q", got)
+	}
+	if got := readCtl(t, r.cgRoot, "sbx.slice"); got != "" {
+		t.Errorf("sbx.slice/cgroup.subtree_control = %q, want it untouched", got)
+	}
+	if r.lc.restores != 0 {
+		t.Errorf("restores=%d, want none", r.lc.restores)
 	}
 }
 
