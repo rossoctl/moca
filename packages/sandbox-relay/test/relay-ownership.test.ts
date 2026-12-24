@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTurn, until } from '@moca/test-utils';
 import {
   MemoryBuildOwners,
+  relayCurrent,
   type BuildOwner,
   type LiveResult,
   type WorkerTokenClaims,
@@ -827,6 +828,26 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(remove).toBeLessThan(clear);
   });
 
+  it("an attach marks the record with the relay's version, which a clean detach keeps: the sweep reads its relay as current", async () => {
+    // host failover §6.4: a control plane moves a build only when its record shows the relay that
+    // last attached it has the live-lost drop (relayCurrent, liveV 2 beside its liveAt).
+    const store = new MemoryBuildOwners();
+    await store.ensure(BLD, 'h1');
+    const t = setup([claims({ host: 'h1', epoch: 0 })], { owners: store });
+    const s = fakeAttach('wt-0');
+    t.relay.onAttach(s as never);
+    s.emitData(hello(ID, ['python3', WELCOME]));
+    await until(() => s.written.length > 0);
+    const attached = (await store.get(BLD))!;
+    expect(attached).toMatchObject({ liveAt: WALL, liveV: 2, liveVAt: WALL });
+    expect(relayCurrent(attached)).toBe(true);
+    s.emit('end');
+    await until(async () => (await store.get(BLD))!.liveAt === undefined);
+    const detached = (await store.get(BLD))!;
+    expect(detached).toEqual({ host: 'h1', epoch: 0, liveV: 2, liveVAt: WALL });
+    expect(relayCurrent(detached)).toBe(true);
+  });
+
   it("a displaced session's clear carries its old epoch and leaves the new marker alone", async () => {
     // On the real model: A attaches on h1 at epoch 0, the build moves to h2 (epoch 1), B attaches
     // there and displaces A, whose teardown then clears with (h1, 0) after B's live write.
@@ -855,7 +876,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 0);
     await nextTurn();
     // B's marker stands.
-    expect(await store.get(BLD)).toEqual({ host: 'h2', epoch: 1, liveAt: WALL, liveEpoch: 1 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h2',
+      epoch: 1,
+      liveAt: WALL,
+      liveEpoch: 1,
+      liveV: 2,
+      liveVAt: WALL,
+    });
   });
 
   it("a same-host displacement after a heal leaves the displacing session's marker", async () => {
@@ -873,7 +901,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     t.relay.onAttach(a as never);
     a.emitData(hello(ID, ['python3', WELCOME]));
     await until(() => a.written.length > 0);
-    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL, liveEpoch: 1 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: WALL,
+      liveEpoch: 1,
+      liveV: 2,
+      liveVAt: WALL,
+    });
 
     wall = WALL + 1;
     const b = fakeAttach('wt-1');
@@ -884,7 +919,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     await until(() => clearLive.mock.calls.length > 0);
     expect(clearLive).toHaveBeenCalledWith(BLD, 'h1', 1);
     await nextTurn();
-    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL + 1, liveEpoch: 2 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: WALL + 1,
+      liveEpoch: 2,
+      liveV: 2,
+      liveVAt: WALL + 1,
+    });
   });
 
   it("a displaced session's late refresh and clear leave the displacing session's marker", async () => {
@@ -943,7 +985,14 @@ describe('the live marker refresh and clear (host failover §6.2)', () => {
     // B's first presence put landed: its refresh is armed.
     await mt.armed(2);
     expect(t.relay.parked()).toEqual([ID]);
-    expect(await store.get(BLD)).toEqual({ host: 'h1', epoch: 0, liveAt: WALL, liveEpoch: 2 });
+    expect(await store.get(BLD)).toEqual({
+      host: 'h1',
+      epoch: 0,
+      liveAt: WALL,
+      liveEpoch: 2,
+      liveV: 2,
+      liveVAt: WALL,
+    });
   });
 
   it('an unchecked session never touches the store', async () => {

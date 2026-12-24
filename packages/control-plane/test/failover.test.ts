@@ -33,6 +33,8 @@ const FENCE: Required<FenceReport> = {
 };
 const FENCE_MS = 330_000;
 const LIVE_S = 90;
+/** The relay version mark a record keeps after crashed()'s attach and detach (relayCurrent). */
+const CURRENT = { liveV: 2, liveVAt: NOW_MS - 3_600_000 };
 
 const shared = (at: number, fence: FenceReport = FENCE): HostRecord => ({
   at,
@@ -87,8 +89,12 @@ function input(
     startedMs?: number;
   } = {},
 ) {
+  // The owner's relay has the live-lost drop (relayCurrent): liveV 2, its liveVAt the record's liveAt.
+  const owner: BuildOwner = { host: 'host-a', epoch: 0, liveV: 2, ...over.owner };
+  if (owner.liveAt !== undefined && !Object.hasOwn(over.owner ?? {}, 'liveVAt'))
+    owner.liveVAt = owner.liveAt;
   return {
-    owners: new Map([[BUILD, { host: 'host-a', epoch: 0, ...over.owner }]]),
+    owners: new Map([[BUILD, owner]]),
     hosts: {
       records: new Map(
         Object.entries(over.records ?? { 'host-a': shared(NOW_S - 61), 'host-b': shared(NOW_S) }),
@@ -275,6 +281,29 @@ describe('orphanDecisions (host failover §6.4)', () => {
     ]);
   });
 
+  it("stuck relay_too_old, never a move, unless the record shows the owner's relay drops a session whose live writes fail", () => {
+    const stuck = { kind: 'stuck', buildId: BUILD, reason: 'relay_too_old' };
+    for (const owner of [
+      // No live write from this release since the record was made: fails closed.
+      { liveV: undefined },
+      { liveV: 1 },
+      // An older relay's live write came last: it kept liveV, but liveAt is not liveVAt.
+      { liveAt: NOW_MS - 100_000, liveVAt: NOW_MS - 200_000 },
+    ]) {
+      expect(orphanDecisions(input({ owner }))).toEqual([
+        { kind: 'mark', buildId: BUILD, epoch: 0 },
+        stuck,
+      ]);
+      const late = { ...owner, orphanAt: NOW_MS - 10 * FENCE_MS };
+      expect(orphanDecisions(input({ owner: late }))).toEqual([stuck]);
+    }
+    // The marker cleared by a clean detach, the mark kept: the relay that wrote it last is current.
+    const orphanAt = NOW_MS - FENCE_MS;
+    expect(
+      orphanDecisions(input({ owner: { liveV: 2, liveVAt: NOW_MS - 3_600_000, orphanAt } })),
+    ).toEqual([{ kind: 'move', buildId: BUILD, epoch: 0, to: 'host-b', orphanAt }]);
+  });
+
   describe('the target', () => {
     const after = { owner: { orphanAt: NOW_MS - FENCE_MS } };
     const target = (over: Parameters<typeof input>[0]) => {
@@ -450,6 +479,9 @@ describe('the failover sweep', () => {
   /** host-a built and owns BUILD, last reported at `aAtS`; host-b holds a copy. */
   async function crashed(s: Stores, aAtS = NOW_S - 61) {
     await s.owners.ensure(BUILD, 'host-a');
+    // Its worker attached through a relay at this release an hour ago, then detached (CURRENT).
+    await s.owners.live(BUILD, 'host-a', 0, NOW_MS - 3_600_000);
+    await s.owners.clearLive(BUILD, 'host-a', 0);
     await s.fence.put('host-a', shared(aAtS));
   }
 
@@ -467,7 +499,12 @@ describe('the failover sweep', () => {
     clock.ms = NOW_MS + FENCE_MS - 1;
     await inventoryB();
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(await s.owners.get(BUILD)).toEqual({
+      host: 'host-a',
+      epoch: 0,
+      ...CURRENT,
+      orphanAt: NOW_MS,
+    });
     expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + FENCE_MS });
 
     clock.ms = NOW_MS + FENCE_MS;
@@ -500,7 +537,7 @@ describe('the failover sweep', () => {
     d.config = { ...d.config, failover: false };
     await inventoryB();
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, ...CURRENT });
   });
 
   it('the owner coming back mid-wait: its live write clears the mark and nothing moves', async () => {
@@ -520,6 +557,8 @@ describe('the failover sweep', () => {
       epoch: 0,
       liveAt: NOW_MS + 100_000,
       liveEpoch: 0,
+      liveV: 2,
+      liveVAt: NOW_MS + 100_000,
     });
     expect(d.failover!.state(BUILD)).toBeUndefined();
     // Its relay keeps the marker fresh; past the first sighting's T_fence nothing moves.
@@ -541,7 +580,7 @@ describe('the failover sweep', () => {
     clock.ms = NOW_MS + 30_000;
     await s.fence.put('host-a', shared(Math.floor(clock.ms / 1000)));
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, ...CURRENT });
     expect(d.failover!.state(BUILD)).toBeUndefined();
   });
 
@@ -635,7 +674,7 @@ describe('the failover sweep', () => {
     const { d, clock, hosts, inventoryB } = plane(s, NOW_MS, true);
     clock.ms = NOW_MS + 15_000;
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, ...CURRENT });
     expect(await s.owners.get(OTHER)).toEqual({ host: 'host-c', epoch: 0 });
     // host-a's agent reports again; host-c stays silent.
     clock.ms = NOW_MS + 20_000;
@@ -647,7 +686,7 @@ describe('the failover sweep', () => {
     expect(await s.owners.get(OTHER)).toEqual({ host: 'host-c', epoch: 0 });
     clock.ms = NOW_MS + 60_001;
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, ...CURRENT });
     expect(await s.owners.get(OTHER)).toEqual({
       host: 'host-c',
       epoch: 0,
@@ -678,7 +717,12 @@ describe('the failover sweep', () => {
       return move(...a);
     };
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0 });
+    expect(await s.owners.get(BUILD)).toEqual({
+      ...CURRENT,
+      host: 'host-a',
+      epoch: 0,
+      liveVAt: clock.ms,
+    });
     expect(audits(d)).toEqual([]);
     expect(d.failover!.state(BUILD)).toBeUndefined();
     expect(
@@ -724,7 +768,12 @@ describe('the failover sweep', () => {
     clock.ms = NOW_MS + FENCE_MS;
     await report({ ...FENCE, sessionAutocloseS: 600 });
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(await s.owners.get(BUILD)).toEqual({
+      host: 'host-a',
+      epoch: 0,
+      ...CURRENT,
+      orphanAt: NOW_MS,
+    });
     expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 630_000 });
   });
 
@@ -756,7 +805,12 @@ describe('the failover sweep', () => {
     hosts.set('host-b', { ...hostState(clock.ms / 1000, {}), copying: [BUILD] });
     await s.fence.put('host-b', shared(clock.ms / 1000));
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(await s.owners.get(BUILD)).toEqual({
+      host: 'host-a',
+      epoch: 0,
+      ...CURRENT,
+      orphanAt: NOW_MS,
+    });
     expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'no_failover_target' });
     // Its copy failed: still none.
     s.docs = [
@@ -768,11 +822,32 @@ describe('the failover sweep', () => {
     ];
     hosts.set('host-b', hostState(clock.ms / 1000, {}));
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(await s.owners.get(BUILD)).toEqual({
+      host: 'host-a',
+      epoch: 0,
+      ...CURRENT,
+      orphanAt: NOW_MS,
+    });
     expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'no_failover_target' });
     expect(lines().filter((l) => l.includes('cannot fail over: no_failover_target'))).toHaveLength(
       1,
     );
+  });
+
+  it('a build with no live write from a relay at this release is marked and stuck relay_too_old; it never moves', async () => {
+    const s = stores();
+    await s.owners.ensure(BUILD, 'host-a');
+    await s.fence.put('host-a', shared(NOW_S - 61));
+    const { d, clock, inventoryB } = plane(s);
+    await inventoryB();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'relay_too_old' });
+    clock.ms = NOW_MS + 10 * FENCE_MS;
+    await inventoryB();
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'relay_too_old' });
+    expect(lines().filter((l) => l.includes('cannot fail over: relay_too_old'))).toHaveLength(1);
   });
 
   it('a fence refusal keeps the build marked with its reason, and nothing moves', async () => {
@@ -784,7 +859,12 @@ describe('the failover sweep', () => {
     await sweepFailover(d);
     clock.ms = NOW_MS + 10 * FENCE_MS;
     await sweepFailover(d);
-    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-a', epoch: 0, orphanAt: NOW_MS });
+    expect(await s.owners.get(BUILD)).toEqual({
+      host: 'host-a',
+      epoch: 0,
+      ...CURRENT,
+      orphanAt: NOW_MS,
+    });
     expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'blocklist_off' });
   });
 

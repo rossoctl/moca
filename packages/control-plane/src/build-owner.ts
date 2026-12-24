@@ -5,7 +5,8 @@
  * the attach marker a move must wait out. `liveEpoch`: the token epoch that write carried, set and
  * removed together with liveAt, so only the session that wrote the marker can clear it. `orphanAt`
  * (§6.4): epoch ms the build was first seen with its owner gone, at this epoch; a live write, a
- * move or clearOrphan removes it.
+ * move or clearOrphan removes it. `liveV` and `liveVAt`: the version mark of the relay that made
+ * the last live write through this store (LIVE_V), and that write's liveAt; see relayCurrent.
  */
 export interface BuildOwner {
   host: string;
@@ -13,6 +14,33 @@ export interface BuildOwner {
   liveAt?: number;
   liveEpoch?: number;
   orphanAt?: number;
+  liveV?: number;
+  liveVAt?: number;
+}
+
+/**
+ * The version live() writes as liveV: 2 is a relay that drops a checked session whose live writes
+ * have not landed for RELAY_LIVE_LOST_MS (sandbox-relay relay.ts). Every live write is a relay's
+ * (it calls this store's live()), so the mark says which relay release last attached the build.
+ */
+export const LIVE_V = 2;
+
+/**
+ * Whether the build's last attach went through a relay with the live-lost drop (host failover
+ * §6.4): liveV >= LIVE_V, and liveAt, when set, is the liveVAt written beside it. Only then does a
+ * lapsed live marker mean the old worker's stream was ended; a relay without the drop keeps a
+ * session parked while its Redis is gone, the marker lapses with the worker still serving, and a
+ * move would make two writers. Fails closed:
+ * - no mark: the build has had no live write from this release since its record was made or moved
+ *   (a build that never attached included), so nothing shows its relay has the drop;
+ * - liveAt not liveVAt: an older relay wrote liveAt last (its script keeps the fields it does not
+ *   know, liveV and liveVAt included, so only the two times disagreeing show it). With liveAt
+ *   cleared, the last session detached cleanly, whichever relay held it, and so holds nothing.
+ */
+export function relayCurrent(o: BuildOwner): boolean {
+  return (
+    o.liveV !== undefined && o.liveV >= LIVE_V && (o.liveAt === undefined || o.liveAt === o.liveVAt)
+  );
 }
 
 export type LiveResult = 'ok' | 'stale' | 'missing';
@@ -36,7 +64,8 @@ export interface BuildOwners {
   /** Writes {host, epoch: 0} if the build has no record; returns the stored record either way. */
   ensure(buildId: string, host: string): Promise<BuildOwner>;
   /**
-   * Sets liveAt = atMs and liveEpoch = `epoch` iff the record's host is `host` and its epoch is
+   * Sets liveAt = atMs and liveEpoch = `epoch`, with liveV = LIVE_V and liveVAt = atMs, iff the
+   * record's host is `host` and its epoch is
    * <= `epoch`, and deletes orphanAt: the owner is back. `<=`, not `===`: a record rewritten at 0 by
    * the heal after a Redis restore must keep admitting the worker that holds a higher-epoch token
    * for the same host. 'missing' with no record, 'stale' otherwise (orphanAt kept).
@@ -56,7 +85,7 @@ export interface BuildOwners {
    * Deletes liveAt and liveEpoch iff the record's host is `host` and its liveEpoch is `epoch`: the
    * marker's own writer. Not live's `<=`: after a heal to epoch 0, a session displaced at a lower
    * epoch on the same host would otherwise clear the marker of the session that displaced it. Any
-   * other state is left alone.
+   * other state is left alone. liveV and liveVAt stay: they describe the relay, not the session.
    */
   clearLive(buildId: string, host: string, epoch: number): Promise<void>;
   /**
@@ -115,6 +144,8 @@ export class MemoryBuildOwners implements BuildOwners {
     if (r.host !== host || r.epoch > epoch) return 'stale';
     r.liveAt = atMs;
     r.liveEpoch = epoch;
+    r.liveV = LIVE_V;
+    r.liveVAt = atMs;
     delete r.orphanAt;
     return 'ok';
   }
@@ -186,6 +217,9 @@ local function dec(v)
   if o.orphanAt ~= nil and type(o.orphanAt) ~= 'number' then return nil end
   if o.liveEpoch ~= nil and (type(o.liveEpoch) ~= 'number' or o.liveEpoch < 0
     or o.liveEpoch % 1 ~= 0) then return nil end
+  if o.liveV ~= nil and (type(o.liveV) ~= 'number' or o.liveV < 1
+    or o.liveV % 1 ~= 0) then return nil end
+  if o.liveVAt ~= nil and type(o.liveVAt) ~= 'number' then return nil end
   return o
 end
 `;
@@ -202,7 +236,8 @@ redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
 return redis.call('HGET', KEYS[1], ARGV[1])
 `;
 
-// KEYS: hash. ARGV: build id, host, token epoch, atMs. A write removes orphanAt; a refusal keeps it.
+// KEYS: hash. ARGV: build id, host, token epoch, atMs, LIVE_V. A write removes orphanAt and marks
+// the relay's version beside its liveAt; a refusal keeps both.
 const LIVE = `${DECODE}
 local v = redis.call('HGET', KEYS[1], ARGV[1])
 if not v then return 'missing' end
@@ -211,6 +246,8 @@ if not o then return 'malformed' end
 if o.host ~= ARGV[2] or o.epoch > tonumber(ARGV[3]) then return 'stale' end
 o.liveAt = tonumber(ARGV[4])
 o.liveEpoch = tonumber(ARGV[3])
+o.liveV = tonumber(ARGV[5])
+o.liveVAt = o.liveAt
 o.orphanAt = nil
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
 return 'ok'
@@ -318,7 +355,12 @@ export class RedisBuildOwners implements BuildOwners {
   }
 
   async live(buildId: string, host: string, epoch: number, atMs: number): Promise<LiveResult> {
-    return (await this.verdict(buildId, LIVE, [host, String(epoch), String(atMs)])) as LiveResult;
+    return (await this.verdict(buildId, LIVE, [
+      host,
+      String(epoch),
+      String(atMs),
+      String(LIVE_V),
+    ])) as LiveResult;
   }
 
   async clearLive(buildId: string, host: string, epoch: number): Promise<void> {
@@ -364,7 +406,8 @@ export class RedisBuildOwners implements BuildOwners {
 
 /**
  * A stored value as a BuildOwner: string host, non-negative integer epoch, optional number liveAt,
- * optional non-negative integer liveEpoch, optional number orphanAt.
+ * optional non-negative integer liveEpoch, optional number orphanAt, optional integer liveV of at
+ * least 1, optional number liveVAt.
  */
 function parse(buildId: string, v: string): BuildOwner {
   let o: unknown;
@@ -374,7 +417,7 @@ function parse(buildId: string, v: string): BuildOwner {
     throw malformed(buildId);
   }
   if (typeof o !== 'object' || o === null) throw malformed(buildId);
-  const { host, epoch, liveAt, liveEpoch, orphanAt } = o as Record<string, unknown>;
+  const { host, epoch, liveAt, liveEpoch, orphanAt, liveV, liveVAt } = o as Record<string, unknown>;
   if (typeof host !== 'string' || !Number.isInteger(epoch) || (epoch as number) < 0) {
     throw malformed(buildId);
   }
@@ -383,11 +426,17 @@ function parse(buildId: string, v: string): BuildOwner {
     throw malformed(buildId);
   }
   if (orphanAt !== undefined && typeof orphanAt !== 'number') throw malformed(buildId);
+  if (liveV !== undefined && (!Number.isInteger(liveV) || (liveV as number) < 1)) {
+    throw malformed(buildId);
+  }
+  if (liveVAt !== undefined && typeof liveVAt !== 'number') throw malformed(buildId);
   return {
     host,
     epoch: epoch as number,
     ...(liveAt !== undefined ? { liveAt } : {}),
     ...(liveEpoch !== undefined ? { liveEpoch: liveEpoch as number } : {}),
     ...(orphanAt !== undefined ? { orphanAt } : {}),
+    ...(liveV !== undefined ? { liveV: liveV as number } : {}),
+    ...(liveVAt !== undefined ? { liveVAt } : {}),
   };
 }

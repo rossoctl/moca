@@ -1,5 +1,5 @@
 import { hostManaged } from './activation.js';
-import type { BuildOwner } from './build-owner.js';
+import { relayCurrent, type BuildOwner } from './build-owner.js';
 import { auditBestEffort } from './handler-util.js';
 import type { CpDeps } from './handlers.js';
 import { fenceOf, type FenceRefusal, type HostRecord, type HostRecords } from './host-fence.js';
@@ -34,8 +34,12 @@ export const DEFAULT_FAILOVER_MARGIN_S = 30;
 export const DEFAULT_OWNER_LIVE_S = 90;
 export const OWNER_LIVE_MIN_S = 90;
 
-/** Why an orphaned build does not move: a fence refusal, or no host to move it to. */
-export type FailoverRefusal = FenceRefusal | 'no_failover_target';
+/**
+ * Why an orphaned build does not move: a fence refusal; `relay_too_old`, no sign that the relay
+ * that last attached the build drops a session whose live writes fail (relayCurrent); or no host
+ * to move it to.
+ */
+export type FailoverRefusal = FenceRefusal | 'relay_too_old' | 'no_failover_target';
 
 export type Decision =
   | { kind: 'mark'; buildId: string; epoch: number }
@@ -174,8 +178,10 @@ function targetOf(
  * - Orphaned, no orphanAt: `mark`, then this tick's wait or stuck as though orphanAt were nowMs (the
  *   state readiness reads at once; the sweep keeps it only when the mark lands). Never a move.
  * - Orphaned, orphanAt set: the fence over every record first, `stuck` with its reason when it
- *   refuses; then the target, `stuck` `no_failover_target` with none; then `wait` until
- *   orphanAt + T_fence, or `move` once nowMs has reached it.
+ *   refuses; then the owner's relay, `stuck` `relay_too_old` unless relayCurrent (a build with no
+ *   live write from this release, one that never attached included, fails closed); then the
+ *   target, `stuck` `no_failover_target` with none; then `wait` until orphanAt + T_fence, or
+ *   `move` once nowMs has reached it.
  */
 export function orphanDecisions(i: {
   owners: Map<string, BuildOwner>;
@@ -207,6 +213,11 @@ export function orphanDecisions(i: {
     const orphanAt = o.orphanAt ?? i.nowMs;
     if (!fence.ok) {
       out.push({ kind: 'stuck', buildId, reason: fence.reason });
+      continue;
+    }
+    // A lapsed marker means the old worker was dropped only if its relay has the live-lost drop.
+    if (!relayCurrent(o)) {
+      out.push({ kind: 'stuck', buildId, reason: 'relay_too_old' });
       continue;
     }
     const to = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);

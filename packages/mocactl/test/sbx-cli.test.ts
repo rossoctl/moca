@@ -496,6 +496,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         lost({ until: 300 }, '31'),
         lost({ stuck: 'no_failover_target' }, '30'),
         lost({ stuck: 'fsync_not_below_timeout' }, '30'),
+        lost({ stuck: 'relay_too_old' }, '30'),
         minted,
       ]);
       const x = execs();
@@ -509,13 +510,14 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
           now: k.now,
         }),
       ).toBe(0);
-      expect(k.slept).toEqual([330_000, 31_000, 30_000, 30_000]);
+      expect(k.slept).toEqual([330_000, 31_000, 30_000, 30_000, 30_000]);
       expect(x.sent()).toBe(1);
       expect(io.errs.filter((e) => e.includes('host is unavailable'))).toEqual([
         "sbx: the sandbox's host is unavailable; another host is due to take it over at 2100-01-01T00:00:00Z; waiting 330 s for the template's worker",
         "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:05:00Z, is overdue; waiting 31 s for the template's worker",
         "sbx: the sandbox's host is unavailable, and no other host can take it over yet: no other host holds a verified copy; waiting 30 s for the template's worker",
         "sbx: the sandbox's host is unavailable, and no other host can take it over yet: a host's fsync bound is not below its CephFS session timeout; waiting 30 s for the template's worker",
+        "sbx: the sandbox's host is unavailable, and no other host can take it over yet: the relay has not been upgraded to a release with the live-lost drop; waiting 30 s for the template's worker",
       ]);
     });
 

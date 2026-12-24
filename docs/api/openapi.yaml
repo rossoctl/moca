@@ -256,11 +256,21 @@ components:
             seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`
         stuck:
           type: string
-          enum: [no_report, incomplete, blocklist_off, fsync_not_below_timeout, no_failover_target]
+          enum:
+            [
+              no_report,
+              incomplete,
+              blocklist_off,
+              fsync_not_below_timeout,
+              relay_too_old,
+              no_failover_target,
+            ]
           description: |
             1.65.0, host_unavailable: why no other host can take the build over (a host's fence
-            report missing, incomplete or unsafe, or no fresh host holding a copy); the build waits
-            for its own host's return. Absent with `until`
+            report missing, incomplete or unsafe; `relay_too_old`, nothing on the build's record
+            shows its last attach went through a relay with the live-lost drop (this release on);
+            or no fresh host holding a copy); the build waits for its own host's return. Absent
+            with `until`
     TurnGrants:
       type: object
       description: |
@@ -996,7 +1006,15 @@ components:
             build over, epoch seconds (the error body's `until`). Absent with `takeoverStuck`
         takeoverStuck:
           type: string
-          enum: [no_report, incomplete, blocklist_off, fsync_not_below_timeout, no_failover_target]
+          enum:
+            [
+              no_report,
+              incomplete,
+              blocklist_off,
+              fsync_not_below_timeout,
+              relay_too_old,
+              no_failover_target,
+            ]
           description: |
             1.65.0, with `readinessReason: host_unavailable`: why no other host can take the build
             over (the error body's `stuck`). Absent with `takeoverAt`
