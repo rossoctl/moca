@@ -119,8 +119,19 @@ function sameHost(buildId: string, host: string): RangeError {
   return new RangeError(`build ${buildId} cannot move to ${host}: it is already its owner`);
 }
 
-function malformed(buildId: string): Error {
-  return new Error(`build owner record for ${buildId} is malformed`);
+/**
+ * A stored record that does not parse (or that a script found malformed): Redis answered, the record
+ * is bad. Typed so a caller that maps a failed read to redis_unavailable can say which it was.
+ */
+export class MalformedOwnerRecord extends Error {
+  constructor(readonly buildId: string) {
+    super(`build owner record for ${buildId} is malformed`);
+    this.name = 'MalformedOwnerRecord';
+  }
+}
+
+function malformed(buildId: string): MalformedOwnerRecord {
+  return new MalformedOwnerRecord(buildId);
 }
 
 /** The model the handler tests run on; it returns copies, so a caller can't edit a stored record. */

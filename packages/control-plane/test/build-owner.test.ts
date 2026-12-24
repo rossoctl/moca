@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createClient } from 'redis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  MalformedOwnerRecord,
   MemoryBuildOwners,
   RedisBuildOwners,
   relayCurrent,
@@ -510,6 +511,13 @@ describe('RedisBuildOwners', () => {
     await expect(owners.clearOrphan('sha256:junk', 0)).rejects.toThrow(
       'build owner record for sha256:junk is malformed',
     );
+    // Typed, from parse() and from a script's verdict alike, so orphanRefusal can tell it from an
+    // outage (#1453).
+    await expect(owners.get('sha256:junk')).rejects.toBeInstanceOf(MalformedOwnerRecord);
+    await expect(owners.clearOrphan('sha256:junk', 0)).rejects.toMatchObject({
+      name: 'MalformedOwnerRecord',
+      buildId: 'sha256:junk',
+    });
     await done();
   });
 

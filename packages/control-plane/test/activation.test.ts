@@ -48,7 +48,7 @@ import {
   type TestDeps,
 } from './helpers/deps.js';
 import { activationLock } from '../src/activation-lock.js';
-import { MemoryBuildOwners } from '../src/build-owner.js';
+import { MalformedOwnerRecord, MemoryBuildOwners } from '../src/build-owner.js';
 import { FailoverMemory } from '../src/failover.js';
 import { MemoryHostFenceStore } from '../src/host-fence.js';
 import { WantedWake } from '../src/wanted-wake.js';
@@ -3167,6 +3167,21 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       vi.spyOn(d.buildOwners!, 'get').mockRejectedValue(new Error('ECONNRESET'));
       expect((await refusal(() => mint(d, id))).code).toBe('redis_unavailable');
       expect((await refusal(() => create(d))).code).toBe('redis_unavailable');
+      expect(writeOf(await mint(d, id).catch((x) => x)).status).toBe(503);
+      expect(await leasesOf(d)).toEqual(leases);
+    });
+
+    it('answers 503 redis_unavailable naming the record, not Redis, when the ownership record is malformed (#1453)', async () => {
+      const { d, id } = await orphaned();
+      const leases = await leasesOf(d);
+      vi.spyOn(d.buildOwners!, 'get').mockRejectedValue(new MalformedOwnerRecord(hash('1')));
+      for (const call of [() => mint(d, id), () => create(d)]) {
+        const e = await refusal(call);
+        expect(e.code).toBe('redis_unavailable');
+        expect(e.message).toBe(
+          `the build owner record for ${hash('1')} in sbx:build-owner is malformed (redis is answering)`,
+        );
+      }
       expect(writeOf(await mint(d, id).catch((x) => x)).status).toBe(503);
       expect(await leasesOf(d)).toEqual(leases);
     });

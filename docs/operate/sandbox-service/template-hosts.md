@@ -888,6 +888,9 @@ again`, and `... move to <host> answered <live|stale|missing>; retrying next tic
 - `failover: host <host> has no readable report; no decision for its builds`,
   `failover: build owner record <id> is malformed; no failover for it`, and
   `host fence record malformed: <hosts>; no failover until rewritten`: unknowns, all failing closed.
+  A token mint, create or activation that reads a malformed ownership record answers
+  `503 redis_unavailable` with `the build owner record for <id> in sbx:build-owner is malformed
+(redis is answering)`: the record is at fault, not Redis.
 
 The relay (`deployment/sandbox-relay`) logs `attach for <id> closed: its ownership live marker could not be refreshed for 60 s`
 when a checked session's live writes stop landing for 60 s: it closes the stream so the worker

@@ -63,7 +63,7 @@ import {
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { DEFAULT_FAILOVER_MARGIN_S, type FailoverState } from './failover.js';
-import { relayCurrent, type BuildOwner } from './build-owner.js';
+import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
 import { runtimeRead } from './runtime-read.js';
@@ -2824,7 +2824,8 @@ async function unattachedBuild(
  * live write from a relay at this release (relayCurrent). That fallback checks no move target: a
  * build with none reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
  * read, the ownership record or the fence reports, is `503 redis_unavailable`: going on could
- * take the lease this check exists to prevent.
+ * take the lease this check exists to prevent. A malformed ownership record is refused the same
+ * way, with a message naming the record rather than Redis.
  */
 async function orphanRefusal(
   deps: CpDeps,
@@ -2838,7 +2839,14 @@ async function orphanRefusal(
   let owner: BuildOwner | undefined;
   try {
     owner = await deps.buildOwners.get(buildId);
-  } catch {
+  } catch (e) {
+    // Still fail closed, but a bad record is not a Redis outage: say which, so the operator looks
+    // at the record (the sweep logs it too).
+    if (e instanceof MalformedOwnerRecord)
+      throw new CpError(
+        'redis_unavailable',
+        `the build owner record for ${buildId} in ${OWNER_KEY} is malformed (redis is answering)`,
+      );
     throw new CpError('redis_unavailable', 'redis is not answering');
   }
   const orphanAt = owner?.orphanAt;
