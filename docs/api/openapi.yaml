@@ -847,7 +847,9 @@ components:
         ]
       description: |
         present only with readiness `unavailable` (1.12.0): why placement left the build waiting,
-        or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot;
+        or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot,
+        or (1.64.0) the host the build is pinned to (its owner, else its builder) does not hold it,
+        though another host may;
         `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
         memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
         brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
@@ -5792,7 +5794,8 @@ paths:
           to that host again, and that host is never issued the build's worker token. Any other
           code is listed again after a retry wait: 600 s after the first failure, doubling with
           each failure in a row (1200 s after the second, 2400 s after the third), at most a day;
-          the count starts again once the host holds the build. The reason is kept to its first 1024
+          the count starts again once the host holds the build. A `disk` failure is listed again
+          only once its wait is over and the copy fits the host's disk again (hostWanted `copy`). The reason is kept to its first 1024
           characters; the agent redacts it before it sends it.
 
         The snapshot name is not matched against anything: the copying host verifies the copy

@@ -45,7 +45,8 @@ frame is plan 4's (§6.4); placement's pin to the owner comes with copies, plan 
 v0.12, from building the distribution copy (plan 3): §5 as built: the distribution route and the
 wanted answer's `publish`, `copy` and `unpublish`; `microvm-worker -probe-restore` and its exit
 codes, a second probe failure in a row making a host `incompatible`; `COPY_RETRY_S`; the disk rule
-counts the copies pending on the host; `unpublish` waits for the inventories' `copying`; a token for
+counts the copies pending on the host; `unpublish` waits for the inventories' `copying`, for at
+most `HOST_STALE_S` (360 s) per host; a token for
 the builder or an assigned host holding the build, never after `incompatible`, and the assignee
 never writes the ownership record. §6.2: placement pins a build to its owner (with worker tokens
 on), else its builder, and preemption follows the pin. §10 item 3 built.
