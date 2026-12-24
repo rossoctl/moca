@@ -92,6 +92,7 @@ type probeCase struct {
 	pool     probePool // when set, newPool returns it instead of vmpool's pool
 	launcher error     // when set, newLauncher fails with it
 	poolErr  error     // when set, newPool fails with it
+	tools    error     // when set, the host's preflight fails with it
 }
 
 type probeRun struct {
@@ -183,6 +184,7 @@ func runProbeCase(t *testing.T, c probeCase) probeRun {
 			return p, nil
 		},
 		detect:     func(context.Context) string { return c.hostType },
+		preflight:  func(func(string) string) error { return c.tools },
 		cgroupRoot: r.cgRoot,
 		signals:    c.signals,
 		stderr:     &stderr,
@@ -549,5 +551,54 @@ func TestRunCLIProbeRestoreUsage(t *testing.T) {
 		if code := runCLI(args, envOf(nil), &stderr); code != 2 {
 			t.Errorf("runCLI(%q) = %d, want 2", args, code)
 		}
+	}
+}
+
+// A host without a program the restore runs (found live: a missing jailer or mkfs.ext4 failed
+// the restore, exit 4, which the agent would bar the build for) is exit 5, before any run
+// directory, cgroup or launcher exists.
+func TestProbeRestoreAMissingToolIsAHostFailure(t *testing.T) {
+	r := runProbeCase(t, probeCase{tools: errors.New("no jailer at /nonexistent (SH_JAILER_BIN)")})
+	if r.code != probeHostFailed {
+		t.Fatalf("exit %d, want %d; stderr: %s", r.code, probeHostFailed, r.stderr)
+	}
+	if !strings.Contains(lastLine(r.stderr), "no jailer at /nonexistent") {
+		t.Fatalf("last line %q does not name the missing tool", lastLine(r.stderr))
+	}
+	if r.gotEnv != nil {
+		t.Fatal("the launcher was built after a failed preflight")
+	}
+	if ents, _ := os.ReadDir(filepath.Join(r.base, probeChrootDir)); len(ents) != 0 {
+		t.Fatalf("the probe made %d entries under its base after a failed preflight", len(ents))
+	}
+}
+
+func TestProbeToolsNamesWhatIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	exe := func(name string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	jailer, fc := exe("jailer", 0o755), exe("firecracker", 0o755)
+	exe("mkfs.ext4", 0o755)
+	t.Setenv("PATH", dir)
+	ok := envOf(map[string]string{"SH_JAILER_BIN": jailer, "SH_FIRECRACKER_BIN": fc})
+	if err := probeTools(ok); err != nil {
+		t.Fatalf("all tools present: %v", err)
+	}
+	for name, get := range map[string]func(string) string{
+		"no jailer":            envOf(map[string]string{"SH_JAILER_BIN": filepath.Join(dir, "gone"), "SH_FIRECRACKER_BIN": fc}),
+		"firecracker not exec": envOf(map[string]string{"SH_JAILER_BIN": jailer, "SH_FIRECRACKER_BIN": exe("fc-noexec", 0o644)}),
+	} {
+		if err := probeTools(get); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := probeTools(ok); err == nil || !strings.Contains(err.Error(), "mkfs.ext4") {
+		t.Errorf("no mkfs.ext4 on PATH: err = %v, want one naming mkfs.ext4", err)
 	}
 }

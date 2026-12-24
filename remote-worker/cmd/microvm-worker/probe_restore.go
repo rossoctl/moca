@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -48,9 +49,11 @@ type probeHost struct {
 	newLauncher func(get func(string) string, snapDir string, perVMBytes int64) (vmpool.Launcher, error)
 	newPool     func(cfg vmpool.Config, lc vmpool.Launcher) (probePool, error)
 	detect      func(context.Context) string
-	cgroupRoot  string           // the cgroup2 mount; "" = vmpool.Cgroup2Root
-	signals     <-chan os.Signal // a receive cancels the probe; nil = SIGINT and SIGTERM
-	stderr      io.Writer
+	// preflight checks the host has what a restore runs (probeTools); nil checks nothing.
+	preflight  func(get func(string) string) error
+	cgroupRoot string           // the cgroup2 mount; "" = vmpool.Cgroup2Root
+	signals    <-chan os.Signal // a receive cancels the probe; nil = SIGINT and SIGTERM
+	stderr     io.Writer
 }
 
 func productionProbeHost(stderr io.Writer) probeHost {
@@ -65,9 +68,44 @@ func productionProbeHost(stderr io.Writer) probeHost {
 			}
 			return p, nil
 		},
-		detect: detectHostInstanceType,
-		stderr: stderr,
+		detect:    detectHostInstanceType,
+		preflight: probeTools,
+		stderr:    stderr,
 	}
+}
+
+// probeTools checks, before the probe touches anything, that this host has the programs a
+// Firecracker restore runs: the jailer and Firecracker binaries the launcher would pick
+// (SH_JAILER_BIN and SH_FIRECRACKER_BIN, else on PATH, else /usr/bin, the launcher's own
+// order), and mkfs.ext4 for the workspace image. Without one the restore fails, and the pool
+// says so as a failed restore, which the host agent would read as a snapshot that cannot run
+// here (exit 4, twice: incompatible for good). A missing program says nothing about the
+// snapshot: it is this host's, exit 5, and the copy is retried once the host is fixed.
+func probeTools(get func(string) string) error {
+	for _, b := range []struct{ env, name, fallback string }{
+		{"SH_JAILER_BIN", "jailer", "/usr/bin/jailer"},
+		{"SH_FIRECRACKER_BIN", "firecracker", "/usr/bin/firecracker"},
+	} {
+		path := get(b.env)
+		if path == "" {
+			if p, err := exec.LookPath(b.name); err == nil {
+				path = p
+			} else {
+				path = b.fallback
+			}
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("no %s at %s (%s): %v", b.name, path, b.env, err)
+		}
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+			return fmt.Errorf("%s at %s (%s) is not an executable file", b.name, path, b.env)
+		}
+	}
+	if _, err := exec.LookPath("mkfs.ext4"); err != nil {
+		return fmt.Errorf("no mkfs.ext4 on PATH, which the workspace image needs: %v", err)
+	}
+	return nil
 }
 
 // overlay is get with the keys of set answered from set instead.
@@ -123,8 +161,8 @@ func probeSliceFor(parent string) string {
 //
 // Exit 0 (probeOK): verified, restored, `true` ran and the VM was destroyed. 2: usage, or a
 // snapshot that fails verification. 3: another instance type. 4: the restore or `true`
-// failed. 5: the probe could not run on this host (its setup, the launcher, the pool, a
-// failed close, a signal). The last stderr line names the outcome. Firecracker only: the
+// failed. 5: the probe could not run on this host (a missing jailer, Firecracker or
+// mkfs.ext4, its setup, the launcher, the pool, a failed close, a signal). The last stderr line names the outcome. Firecracker only: the
 // Cloud Hypervisor arm's systemd scopes and run directory are not per-run, so it exits 5.
 func probeRestore(dir string, get func(string) string, h probeHost) int {
 	logger := log.New(h.stderr, "", log.LstdFlags)
@@ -162,6 +200,12 @@ func runProbe(dir string, get func(string) string, h probeHost, logger *log.Logg
 		// The worker's refusal, and its words: no host fallback (spec §3.5).
 		_, err := launcherFor(kind, iso, dir, 0)
 		return probeUnusable, err.Error()
+	}
+
+	if h.preflight != nil {
+		if err := h.preflight(iso); err != nil {
+			return probeHostFailed, err.Error()
+		}
 	}
 
 	// The snapshot decides the guest's size, never the environment (install-host.sh's rule).
