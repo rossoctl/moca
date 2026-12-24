@@ -4950,6 +4950,28 @@ describe("placement's owner pin (host failover §6.2)", () => {
         err.mockRestore();
       }
     });
+
+    it('pins a malformed record to its builder and the good ones to their owners, logging once', async () => {
+      const owners = new MemoryBuildOwners();
+      vi.spyOn(owners, 'all').mockResolvedValue({
+        owners: new Map([[hash('a'), { host: 'h2', epoch: 1 }]]),
+        malformed: [hash('b'), hash('c')],
+      });
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
+        expect([...pins].sort()).toEqual([
+          [hash('a'), 'h2'],
+          [hash('b'), 'h1'],
+        ]);
+        expect(err).toHaveBeenCalledTimes(1);
+        expect(err).toHaveBeenCalledWith(
+          `build owner record malformed: ${hash('b')}, ${hash('c')}; pinned to builders`,
+        );
+      } finally {
+        err.mockRestore();
+      }
+    });
   });
 });
 

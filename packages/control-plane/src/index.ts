@@ -195,10 +195,12 @@ export {
   MemoryBuildOwners,
   OWNER_KEY,
   RedisBuildOwners,
+  type AllOwners,
   type BuildOwner,
   type BuildOwners,
   type LiveResult,
   type MoveResult,
+  type OrphanResult,
   type OwnerRedisLike,
 } from './build-owner.js';
 export {

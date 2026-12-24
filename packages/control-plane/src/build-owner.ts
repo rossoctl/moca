@@ -3,17 +3,27 @@
  * up only when the owning host changes, and rides in the worker token so the relay can refuse an
  * attach from a host the build moved away from. `liveAt`: epoch ms of a relay's last live write,
  * the attach marker a move must wait out. `liveEpoch`: the token epoch that write carried, set and
- * removed together with liveAt, so only the session that wrote the marker can clear it.
+ * removed together with liveAt, so only the session that wrote the marker can clear it. `orphanAt`
+ * (§6.4): epoch ms the build was first seen with its owner gone, at this epoch; a live write or a
+ * move removes it.
  */
 export interface BuildOwner {
   host: string;
   epoch: number;
   liveAt?: number;
   liveEpoch?: number;
+  orphanAt?: number;
 }
 
 export type LiveResult = 'ok' | 'stale' | 'missing';
 export type MoveResult = 'moved' | 'live' | 'stale' | 'missing';
+export type OrphanResult = 'marked' | 'already' | 'stale' | 'missing';
+
+/** Every record that parses, and the build ids of those that do not: one bad field costs only itself. */
+export interface AllOwners {
+  owners: Map<string, BuildOwner>;
+  malformed: string[];
+}
 
 /**
  * The per-build ownership records. A move and a relay's live write serialize on the one record
@@ -22,16 +32,24 @@ export type MoveResult = 'moved' | 'live' | 'stale' | 'missing';
  */
 export interface BuildOwners {
   get(buildId: string): Promise<BuildOwner | undefined>;
-  all(): Promise<Map<string, BuildOwner>>;
+  all(): Promise<AllOwners>;
   /** Writes {host, epoch: 0} if the build has no record; returns the stored record either way. */
   ensure(buildId: string, host: string): Promise<BuildOwner>;
   /**
    * Sets liveAt = atMs and liveEpoch = `epoch` iff the record's host is `host` and its epoch is
-   * <= `epoch`. `<=`, not `===`: a record rewritten at 0 by the heal after a Redis restore must keep
-   * admitting the worker that holds a higher-epoch token for the same host. 'missing' with no
-   * record, 'stale' otherwise.
+   * <= `epoch`, and deletes orphanAt: the owner is back. `<=`, not `===`: a record rewritten at 0 by
+   * the heal after a Redis restore must keep admitting the worker that holds a higher-epoch token
+   * for the same host. 'missing' with no record, 'stale' otherwise (orphanAt kept).
    */
   live(buildId: string, host: string, epoch: number, atMs: number): Promise<LiveResult>;
+  /**
+   * Sets orphanAt = atMs iff the record's epoch is `epoch` and it has no orphanAt: the first sighting
+   * stands. Checks in order: no record 'missing'; epoch differs 'stale'; orphanAt set 'already'; else
+   * 'marked'.
+   */
+  markOrphan(buildId: string, epoch: number, atMs: number): Promise<OrphanResult>;
+  /** Deletes orphanAt iff the record's epoch is `epoch`. Any other state is left alone. */
+  clearOrphan(buildId: string, epoch: number): Promise<void>;
   /**
    * Deletes liveAt and liveEpoch iff the record's host is `host` and its liveEpoch is `epoch`: the
    * marker's own writer. Not live's `<=`: after a heal to epoch 0, a session displaced at a lower
@@ -40,7 +58,7 @@ export interface BuildOwners {
    */
   clearLive(buildId: string, host: string, epoch: number): Promise<void>;
   /**
-   * {host: toHost, epoch: fromEpoch + 1}, liveAt and liveEpoch removed, iff the record's epoch is
+   * {host: toHost, epoch: fromEpoch + 1}, liveAt, liveEpoch and orphanAt removed, iff the record's epoch is
    * fromEpoch and liveAt is absent or nowMs - liveAt >= liveMs. Checks in order: no record 'missing'; epoch differs
    * 'stale'; toHost the record's host throws RangeError; marker fresh 'live'; else 'moved'. Stale
    * before the throw: a mover retrying on an out-of-date view (a lost reply, the record already at
@@ -75,8 +93,8 @@ export class MemoryBuildOwners implements BuildOwners {
     return r && { ...r };
   }
 
-  async all(): Promise<Map<string, BuildOwner>> {
-    return new Map([...this.recs].map(([id, r]) => [id, { ...r }]));
+  async all(): Promise<AllOwners> {
+    return { owners: new Map([...this.recs].map(([id, r]) => [id, { ...r }])), malformed: [] };
   }
 
   async ensure(buildId: string, host: string): Promise<BuildOwner> {
@@ -90,7 +108,22 @@ export class MemoryBuildOwners implements BuildOwners {
     if (r.host !== host || r.epoch > epoch) return 'stale';
     r.liveAt = atMs;
     r.liveEpoch = epoch;
+    delete r.orphanAt;
     return 'ok';
+  }
+
+  async markOrphan(buildId: string, epoch: number, atMs: number): Promise<OrphanResult> {
+    const r = this.recs.get(buildId);
+    if (!r) return 'missing';
+    if (r.epoch !== epoch) return 'stale';
+    if (r.orphanAt !== undefined) return 'already';
+    r.orphanAt = atMs;
+    return 'marked';
+  }
+
+  async clearOrphan(buildId: string, epoch: number): Promise<void> {
+    const r = this.recs.get(buildId);
+    if (r && r.epoch === epoch) delete r.orphanAt;
   }
 
   async clearLive(buildId: string, host: string, epoch: number): Promise<void> {
@@ -128,13 +161,14 @@ export interface OwnerRedisLike {
 
 // Decodes a stored value with the checks parse() makes in TypeScript; nil when it fails them, which
 // a script answers with 'malformed'. cjson writes numbers with 14 significant digits, enough for an
-// epoch-ms liveAt.
+// epoch-ms liveAt or orphanAt.
 const DECODE = `
 local function dec(v)
   local ok, o = pcall(cjson.decode, v)
   if not ok or type(o) ~= 'table' or type(o.host) ~= 'string' or type(o.epoch) ~= 'number'
     or o.epoch < 0 or o.epoch % 1 ~= 0 then return nil end
   if o.liveAt ~= nil and type(o.liveAt) ~= 'number' then return nil end
+  if o.orphanAt ~= nil and type(o.orphanAt) ~= 'number' then return nil end
   if o.liveEpoch ~= nil and (type(o.liveEpoch) ~= 'number' or o.liveEpoch < 0
     or o.liveEpoch % 1 ~= 0) then return nil end
   return o
@@ -153,7 +187,7 @@ redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
 return redis.call('HGET', KEYS[1], ARGV[1])
 `;
 
-// KEYS: hash. ARGV: build id, host, token epoch, atMs.
+// KEYS: hash. ARGV: build id, host, token epoch, atMs. A write removes orphanAt; a refusal keeps it.
 const LIVE = `${DECODE}
 local v = redis.call('HGET', KEYS[1], ARGV[1])
 if not v then return 'missing' end
@@ -162,6 +196,32 @@ if not o then return 'malformed' end
 if o.host ~= ARGV[2] or o.epoch > tonumber(ARGV[3]) then return 'stale' end
 o.liveAt = tonumber(ARGV[4])
 o.liveEpoch = tonumber(ARGV[3])
+o.orphanAt = nil
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
+return 'ok'
+`;
+
+// KEYS: hash. ARGV: build id, epoch, atMs. The first sighting stands: a set orphanAt is 'already'.
+const MARK_ORPHAN = `${DECODE}
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then return 'missing' end
+local o = dec(v)
+if not o then return 'malformed' end
+if o.epoch ~= tonumber(ARGV[2]) then return 'stale' end
+if o.orphanAt ~= nil then return 'already' end
+o.orphanAt = tonumber(ARGV[3])
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
+return 'marked'
+`;
+
+// KEYS: hash. ARGV: build id, epoch.
+const CLEAR_ORPHAN = `${DECODE}
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then return 'missing' end
+local o = dec(v)
+if not o then return 'malformed' end
+if o.epoch ~= tonumber(ARGV[2]) then return 'stale' end
+o.orphanAt = nil
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
 return 'ok'
 `;
@@ -182,7 +242,7 @@ return 'ok'
 
 // KEYS: hash. ARGV: build id, fromEpoch, toHost, nowMs, liveMs.
 // 'same_host' is the wrapper's RangeError. The new record carries no liveAt or liveEpoch: the old
-// host's marker does not hold off the new owner's attach.
+// host's marker does not hold off the new owner's attach. Nor orphanAt: the new owner is not gone.
 const MOVE = `${DECODE}
 local v = redis.call('HGET', KEYS[1], ARGV[1])
 if not v then return 'missing' end
@@ -219,11 +279,19 @@ export class RedisBuildOwners implements BuildOwners {
     return v === null ? undefined : parse(buildId, v);
   }
 
-  async all(): Promise<Map<string, BuildOwner>> {
+  async all(): Promise<AllOwners> {
     const flat = (await this.run(ALL, [])) as string[];
-    const out = new Map<string, BuildOwner>();
-    for (let i = 0; i + 1 < flat.length; i += 2) out.set(flat[i]!, parse(flat[i]!, flat[i + 1]!));
-    return out;
+    const owners = new Map<string, BuildOwner>();
+    const bad: string[] = [];
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      const id = flat[i]!;
+      try {
+        owners.set(id, parse(id, flat[i + 1]!));
+      } catch {
+        bad.push(id);
+      }
+    }
+    return { owners, malformed: bad };
   }
 
   async ensure(buildId: string, host: string): Promise<BuildOwner> {
@@ -237,6 +305,17 @@ export class RedisBuildOwners implements BuildOwners {
 
   async clearLive(buildId: string, host: string, epoch: number): Promise<void> {
     await this.verdict(buildId, CLEAR_LIVE, [host, String(epoch)]);
+  }
+
+  async markOrphan(buildId: string, epoch: number, atMs: number): Promise<OrphanResult> {
+    return (await this.verdict(buildId, MARK_ORPHAN, [
+      String(epoch),
+      String(atMs),
+    ])) as OrphanResult;
+  }
+
+  async clearOrphan(buildId: string, epoch: number): Promise<void> {
+    await this.verdict(buildId, CLEAR_ORPHAN, [String(epoch)]);
   }
 
   async move(
@@ -259,7 +338,7 @@ export class RedisBuildOwners implements BuildOwners {
 
 /**
  * A stored value as a BuildOwner: string host, non-negative integer epoch, optional number liveAt,
- * optional non-negative integer liveEpoch.
+ * optional non-negative integer liveEpoch, optional number orphanAt.
  */
 function parse(buildId: string, v: string): BuildOwner {
   let o: unknown;
@@ -269,7 +348,7 @@ function parse(buildId: string, v: string): BuildOwner {
     throw malformed(buildId);
   }
   if (typeof o !== 'object' || o === null) throw malformed(buildId);
-  const { host, epoch, liveAt, liveEpoch } = o as Record<string, unknown>;
+  const { host, epoch, liveAt, liveEpoch, orphanAt } = o as Record<string, unknown>;
   if (typeof host !== 'string' || !Number.isInteger(epoch) || (epoch as number) < 0) {
     throw malformed(buildId);
   }
@@ -277,10 +356,12 @@ function parse(buildId: string, v: string): BuildOwner {
   if (liveEpoch !== undefined && (!Number.isInteger(liveEpoch) || (liveEpoch as number) < 0)) {
     throw malformed(buildId);
   }
+  if (orphanAt !== undefined && typeof orphanAt !== 'number') throw malformed(buildId);
   return {
     host,
     epoch: epoch as number,
     ...(liveAt !== undefined ? { liveAt } : {}),
     ...(liveEpoch !== undefined ? { liveEpoch: liveEpoch as number } : {}),
+    ...(orphanAt !== undefined ? { orphanAt } : {}),
   };
 }

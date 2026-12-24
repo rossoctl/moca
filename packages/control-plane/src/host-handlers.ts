@@ -2064,6 +2064,8 @@ function realSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * and without an ownership store, every build is pinned to its builder. A failed read of the
  * records pins every build to its builder, logged once per call: placement stands, as on a
  * deployment without the records, and the next pass reads them again.
+ * A malformed record costs only its own build, pinned to its builder, and the ids are logged
+ * once per call.
  */
 export async function pinsOf(
   deps: CpDeps,
@@ -2072,7 +2074,13 @@ export async function pinsOf(
   let owners: Map<string, { host: string }> | undefined;
   if (deps.buildOwners && deps.config.workerTokens === true) {
     try {
-      owners = await deps.buildOwners.all();
+      const read = await deps.buildOwners.all();
+      owners = read.owners;
+      if (read.malformed.length > 0) {
+        console.error(
+          `build owner record malformed: ${read.malformed.join(', ')}; pinned to builders`,
+        );
+      }
     } catch (e) {
       console.error(
         `build owner read failed: ${e instanceof Error ? e.message : String(e)}; placing on builders`,
