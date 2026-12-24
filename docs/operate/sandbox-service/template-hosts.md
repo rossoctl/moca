@@ -769,8 +769,21 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    turns on the sweep. `setup.sh` does not write either yet: set them on the
    Deployments by hand. `SH_FAILOVER_MARGIN_SECONDS` (default 30) and `SH_OWNER_LIVE_SECONDS`
    (default 90, at least 90) stay at their defaults unless you have a reason.
-6. **Control-plane replica clocks agree.** A host's last inventory time is the clock of the replica
-   that received it, and another replica's sweep compares it with its own.
+6. **The control plane's and the relay's clocks agree, well within 30 s.** A host's last inventory
+   time is the clock of the replica that received it, and another replica's sweep compares it with
+   its own. A build's live marker (`liveAt`) is the relay's clock, and the sweep compares it with
+   the control plane's: the relay drops a session whose live writes stop landing after 60 s, and a
+   marker holds off a move for `SH_OWNER_LIVE_SECONDS` (90 s), so a relay clock more than 30 s
+   behind the control plane's lets a build be marked and moved while the relay still holds its
+   worker.
+7. **No would-be target is `incompatible` for the build.** A move goes only to a host that holds a
+   verified copy, and a copy that ended `incompatible` on a host (its probe failed twice in a row,
+   or its instance type or egress CA is not the host's:
+   [Distribution copies](#distribution-copies-publish-and-copy)) is never retried there. That host
+   is no target for that build, so a build whose other hosts are all `incompatible` waits at
+   `no_failover_target` until it is rebuilt. The rebuild is the way out: it is a new build, with new
+   copy assignments, so each host copies and probes it afresh. There is no route to clear one
+   host's assignment.
 
 **Open risk: a host that keeps CephFS but loses both the relay and the control plane.** Its
 workers self-fence (they kill their VMs and bound the pool close and the shared root's `syncfs` by
@@ -922,7 +935,7 @@ kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGET sbx:build-owner <build 
 - **The agent reads only `SH_WORKER_SELF_FENCE_SECONDS=` and `SH_EXEC_FSYNC_SECONDS=` lines that
   start at the line's first character.** A line with leading spaces is skipped, so the run uses
   the default: write the two without indentation.
-- **Control-plane replica clocks must agree** (above).
+- **The control plane's and the relay's clocks must agree, well within 30 s** (above).
 
 ### What comes later
 

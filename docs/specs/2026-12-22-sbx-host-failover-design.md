@@ -727,7 +727,11 @@ The values should agree, since the Ceph ones are one setting; a disagreement mea
 a change, so taking the largest is the safe reading. A stored record that does not parse is logged
 once per process and keeps failover off for every build until it is rewritten (a live host's next
 inventory) or deleted (a retired host's). The stored time is the receiving replica's clock, and
-another replica compares it with its own, so the replicas' clocks must agree.
+another replica compares it with its own, so the replicas' clocks must agree. So must the relay's
+with the control plane's, well within 30 s: a live marker's `liveAt` is the relay's clock, which
+the sweep compares with its own, and the slack between the relay's 60 s live-lost drop and the 90 s
+`SH_OWNER_LIVE_SECONDS` is 30 s (§6.2), so a relay clock that far behind lets a build be marked
+while the relay still holds its worker.
 
 ### 6.5 Maintenance drain
 
