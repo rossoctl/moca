@@ -593,7 +593,10 @@ The agent takes one copy a run (the others log `waiting`), and holds no bytes it
 probe-restored:
 
 1. A build it holds already is skipped. A snapshot directory already there with the published
-   copy's manifest and no record is probed in place rather than copied again.
+   copy's manifest and no record (an operator's copy, say) is probed and verified in place rather
+   than copied again, read-only: if that fails, the directory is left as it is, and the reported
+   reason starts `probed in place, left as it is (remove <dir> for a fresh copy)`. Remove it to have
+   the build copied afresh after the retry wait.
 2. A worker binary (`SBX_WORKER_BIN`) without `-probe-restore` fails the copy before anything is
    copied: upgrade the host. Free disk less the copy's size below `SBX_DISK_FLOOR_GB` is `disk`,
    and ends the step (not checked for a snapshot probed in place, which copies nothing).

@@ -1655,10 +1655,12 @@ distribution() {
   fi
   # So are this host's copies (copy_builds): a .copy- dir or a copying marker is a run's that died.
   # A marker's snapshot directory goes too when no record holds it (a run that died after the rename
-  # and before the record); any other snapshot directory, an operator's included, is never touched.
+  # and before the record), unless the marker says `in-place` (a snapshot probed in place, which this
+  # agent did not put there); any other snapshot directory, an operator's included, is never touched.
   for t in "$SBX_SRV"/copying/*; do
     [[ -f "$t" ]] || continue
     s="$(head -n 1 "$t" 2>/dev/null)" || s=''
+    [[ "$(sed -n 2p "$t" 2>/dev/null)" != in-place ]] || s=''
     if [[ "$s" =~ $COPY_RE && -e "$SBX_SRV/snapshots/$s" ]] && ! snapshot_held "$s"; then
       rm -rf -- "${SBX_SRV:?}/snapshots/$s" || error "cannot clear leftover $SBX_SRV/snapshots/$s"
     fi
@@ -1735,14 +1737,16 @@ unpublish() {
 # No bytes are held that this host did not probe-restore:
 #   1. A build this host holds already (a record with its manifest hash), or one copied in this run,
 #      is a repeat: nothing done. A snapshot directory already there with the dist copy's manifest
-#      and no record is probed in place (below) rather than copied again; one with another manifest
-#      is copy_failed.
+#      and no record (an operator's copy, say) is probed and verified in place (below) rather than
+#      copied again, read-only: a failure leaves it as it is, and says so in its reason; one with
+#      another manifest is copy_failed.
 #   2. A microvm-worker (SBX_WORKER_BIN) without -probe-restore, as an older build has, is copy_failed
 #      before anything is copied (upgrade the host). So is a build this host's install would refuse
 #      (copy_guard, on the dist copy's record and manifest): copy_failed for this host's bounds,
 #      incompatible for a snapshot that does not trust this host's egress CA. Free disk less the
 #      copy's size (GiB, rounded up) below SBX_DISK_FLOOR_GB: `disk`, and the step ends.
-#   3. $SBX_SRV/copying/<hex> (holding the snapshot name) is written, so every inventory (either
+#   3. $SBX_SRV/copying/<hex> (holding the snapshot name, and `in-place` on a second line for a
+#      snapshot probed in place, which the sweep then leaves) is written, so every inventory (either
 #      unit's) lists the build in `copying` until the record is written or the failure reported.
 #   4. The dist copy is copied (cp -a, the sealed modes kept) to snapshots/.copy-<snapshot>, its two
 #      record files kept apart; the dist copy must still be there with the same manifest afterwards
@@ -1770,8 +1774,8 @@ unpublish() {
 #      written takes the snapshot directory with it and is copy_failed.
 # snapshots/ and templates/ are made with copying/ when missing: only template-build.sh makes them, and
 # a host that never built anything is the usual copy target.
-# A failure removes the .copy- dir (and a snapshot in place that failed its probe or verify) and the
-# marker, and is reported copy_failed {code, reason}; a 404 answer (the build retired or unknown) is
+# A failure removes the .copy- dir (never a snapshot probed in place) and the marker, and is reported
+# copy_failed {code, reason}; a 404 answer (the build retired or unknown) is
 # final, a note; any other failed report an error line (the control plane lists the copy again).
 # Without SBX_SHARED each entry is an error line. A marker left by a run that died is swept with the
 # snapshot directory it names, if no record holds it (distribution()).
@@ -1921,7 +1925,8 @@ copy_builds() {
     fi
     # snapshots/ and templates/ too: template-build.sh makes them, and a host that never built
     # anything (the copy's usual target) has neither.
-    { mkdir -p -- "$SBX_SRV/copying" "$SBX_SRV/snapshots" "$SBX_SRV/templates" && printf '%s\n' "$snap" >"$SBX_SRV/copying/$hex"; } ||
+    { mkdir -p -- "$SBX_SRV/copying" "$SBX_SRV/snapshots" "$SBX_SRV/templates" &&
+      { printf '%s\n' "$snap"; ((!inplace)) || echo in-place; } >"$SBX_SRV/copying/$hex"; } ||
       { error "copy of $snap: cannot write its copying marker"; continue; }
     rm -f -- "$WORK/copy-record.json" "$WORK/copy-record.name"
     if ((inplace)); then
@@ -1970,9 +1975,10 @@ copy_builds() {
     env "${PROBE_ENV[@]}" "$bin" -probe-restore "$dir" </dev/null >/dev/null 2>"$WORK/probe.log" 7>&- || rc=$?
     why="$(tail -n 1 "$WORK/probe.log")"
     [[ -n "$why" ]] || why="microvm-worker -probe-restore exited $rc"
+    # A snapshot in place that failed its probe is not held, and is left as it is: this agent did not
+    # put it there (an operator's copy), and a probe exit 5 says nothing of its bytes.
+    ((!inplace)) || why="probed in place, left as it is (remove $dest for a fresh copy): $why"
     ((rc == 4)) || rm -f -- "$SBX_SRV/copy-probe-failed/$hex"
-    # A snapshot in place that failed its probe is not held, and goes as a .copy- dir does.
-    ((rc == 0 || !inplace)) || rm -rf -- "$dest"
     case "$rc" in
     0) ;;
     2) copy_fail "$b" "$snap" hash_mismatch "$why" || :; continue ;;
@@ -2001,15 +2007,22 @@ copy_builds() {
     rc=0
     env "${PROBE_ENV[@]}" "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$bin" -verify-snapshot "$dest" </dev/null >/dev/null 2>"$WORK/probe.log" 7>&- || rc=$?
     if ((rc != 0)); then
-      rm -rf -- "$dest" || error "copy of $snap: cannot remove $dest after its failed verify"
-      copy_fail "$b" "$snap" hash_mismatch "-verify-snapshot under its final name exited $rc: $(tail -n 1 "$WORK/probe.log")" || :
+      why="-verify-snapshot under its final name exited $rc: $(tail -n 1 "$WORK/probe.log")"
+      if ((inplace)); then
+        why="probed in place, left as it is (remove $dest for a fresh copy): $why"
+      else
+        rm -rf -- "$dest" || error "copy of $snap: cannot remove $dest after its failed verify"
+      fi
+      copy_fail "$b" "$snap" hash_mismatch "$why" || :
       continue
     fi
     if ! { cp -a -- "$WORK/copy-record.json" "$SBX_SRV/templates/$name.tmp" &&
       mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; } >"$WORK/copy.log" 2>&1; then
-      # Nothing half-held: the snapshot goes with the record that could not be written. Reported
-      # copy_failed, so the copy is retried after its backoff, not copied again at the next poll.
-      rm -rf -- "$SBX_SRV/templates/$name.tmp" "$dest" || error "copy of $snap: cannot remove $dest after its failed record"
+      # Nothing half-held: the snapshot goes with the record that could not be written (one in place
+      # is left as it is). Reported copy_failed, so the copy is retried after its backoff, not copied
+      # again at the next poll.
+      rm -rf -- "$SBX_SRV/templates/$name.tmp" || error "copy of $snap: cannot remove its record's temp file"
+      ((inplace)) || rm -rf -- "$dest" || error "copy of $snap: cannot remove $dest after its failed record"
       copy_fail "$b" "$snap" copy_failed "its template record could not be written: $(tail -n 1 "$WORK/copy.log")" || :
       continue
     fi

@@ -252,7 +252,8 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   probe's 90 s deadline, a signal, the Cloud Hypervisor VMM, another instance type read from the DMI
   fallback), `copy_failed`. Only after exit 0 is the directory
   renamed to its final name (a directory already there with the dist copy's manifest and no
-  record is probed in place instead), verified there again (`-verify-snapshot`, which seeds the workers'
+  record is probed in place instead, read-only: a failure leaves it as it is, and its copying
+  marker says `in-place`, so the sweep of a dead run's leftovers leaves it too), verified there again (`-verify-snapshot`, which seeds the workers'
   cache; a failure is `hash_mismatch`), and the record written last, byte for byte under its own
   name: only then is the build held (a record that cannot be written takes the snapshot with it,
   `copy_failed`; `snapshots/` and `templates/` are created when missing, as on a host that never

@@ -1669,28 +1669,38 @@ copy_wanted "$(copy_entry cpy-1 "$HC1")" "$(copy_entry cpy-1 "$HC1")"
 cpo || fail 'the repeated copy run failed'
 [[ "$(probe_calls)" == 0 && ! -s "$TMP/state/dist-reports" ]] && grep -q '"errors":0' "$TMP/out" || fail 'a repeat entry was copied again or reported'
 ! grep -q '"agent":"copied"' "$TMP/out" || fail 'a repeat of a held build did anything'
-# The snapshot there with the same manifest and no record (a record write that failed): probed in
-# place, not copied, and only then held; a probe that fails there removes it and is reported.
+# The snapshot there with the same manifest and no record (an operator's copy, say): probed in
+# place, not copied, and only then held. Read-only: a probe or a verify that fails there leaves it as
+# it is, reported with a reason that says so (the marker says in-place, so no sweep takes it either).
 rm -f "$R1"
 cpo || fail 'the run after a lost record failed'
 cmp -s "$R1" "$D1/template-record.json" && [[ "$(probe_calls)" == 1 && ! -s "$TMP/state/dist-reports" ]] &&
   grep -q "^microvm-worker -probe-restore $S1\$" "$MOCK_LOG" || fail 'a snapshot in place was not probed before its record was written'
-rm -f "$R1"; echo 2 >"$TMP/state/probe-rc"
-cpo || fail 'the in-place run with a failing probe failed'
-rm -f "$TMP/state/probe-rc"
-jq -e '.code == "hash_mismatch"' "$TMP/state/dist-reports" >/dev/null && [[ ! -e "$S1" && ! -e "$R1" ]] && no_leftovers ||
-  fail 'a snapshot in place that failed its probe was held or kept'
+[[ "$(sed -n 2p "$TMP/state/probe-marker")" == in-place ]] || fail "the copying marker of a snapshot in place does not say in-place: $(cat "$TMP/state/probe-marker")"
+for e in 'probe-rc 2 hash_mismatch' 'probe-rc 5 copy_failed' 'verify-rc 1 hash_mismatch'; do
+  read -r f v c <<<"$e"
+  rm -f "$R1"; echo "$v" >"$TMP/state/$f"
+  cpo || fail "the in-place run with $f $v failed"
+  rm -f "$TMP/state/$f"
+  # The path in the reason is matched loosely: redact may mask part of the random $TMP.
+  jq -e --arg c "$c" '.code == $c and (.reason | test("^probed in place, left as it is \\(remove .*/snapshots/cpy-1 for a fresh copy\\): "))' \
+    "$TMP/state/dist-reports" >/dev/null || fail "an in-place $f $v is not $c saying it was left: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+  [[ -f "$S1/manifest.json" && -f "$S1/memfile" && ! -e "$R1" ]] && no_leftovers ||
+    fail "a snapshot in place that failed ($f $v) was held, or not left as it is"
+done
 cpo || fail 'the copy after the in-place failure failed'
-[[ -f "$R1" ]] || fail 'the build was not copied again after the in-place failure'
+[[ -f "$R1" ]] || fail 'the build in place was not held after its failures'
 # A stale marker (a run killed after the rename, before the record) names its snapshot: swept with
-# it when no record holds it; a snapshot no marker names (an operator's) and a held one never.
+# it when no record holds it; a snapshot no marker names (an operator's), one a marker says was
+# probed in place (a run killed mid-probe of an operator's copy) and a held one never.
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
-mkdir -p "$TMP/srv/copying" "$TMP/srv/snapshots/gone-1" "$TMP/srv/snapshots/op-1"
+mkdir -p "$TMP/srv/copying" "$TMP/srv/snapshots/gone-1" "$TMP/srv/snapshots/op-1" "$TMP/srv/snapshots/op-2"
 echo gone-1 >"$TMP/srv/copying/${HC2#sha256:}"; echo cpy-1 >"$TMP/srv/copying/$(printf 'a%.0s' {1..64})"
+printf 'op-2\nin-place\n' >"$TMP/srv/copying/$(printf 'c%.0s' {1..64})"
 cpo || fail 'the sweep of a stale marker failed'
-[[ ! -e "$TMP/srv/snapshots/gone-1" && -d "$TMP/srv/snapshots/op-1" && -f "$S1/manifest.json" && -f "$R1" ]] && no_leftovers ||
-  fail 'the sweep did not take the stale marker'"'"'s unheld snapshot, or took another'
-rm -rf "$TMP/srv/snapshots/op-1"
+[[ ! -e "$TMP/srv/snapshots/gone-1" && -d "$TMP/srv/snapshots/op-1" && -d "$TMP/srv/snapshots/op-2" && -f "$S1/manifest.json" && -f "$R1" ]] && no_leftovers ||
+  fail 'the sweep did not take the stale marker'"'"'s unheld snapshot, or took another (an operator'"'"'s, one probed in place, a held one)'
+rm -rf "$TMP/srv/snapshots/op-1" "$TMP/srv/snapshots/op-2"
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
 pass 'a copy is probed in .copy-<snap> (the lock fd closed) while every inventory lists it copying, renamed, synced, verified, and held by its record last; a repeat is a no-op; a snapshot in place is probed first; a stale marker takes its unheld snapshot only'
 
