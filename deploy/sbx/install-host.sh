@@ -711,8 +711,16 @@ uninstall_egress_credentials() {
 # where a template build bounds its own two VMs (deploy/microvm/build-snapshot.sh's build-<pid>-<role>
 # cgroups). It does not by itself turn memory on for sbx.slice's children: systemd does that for a
 # child unit with memory accounting, a worker's slice or a build's own delegated scope. The slice is
-# systemd's and not delegated, so nothing else may write its cgroup.subtree_control: a later
-# daemon-reload would undo it.
+# systemd's and not delegated, so nothing else may write its cgroup.subtree_control, with one
+# exception: the host agent's copy probe (microvm-worker -probe-restore) enables memory on the chain
+# down to sbx.slice/sbx-probe.slice (a cgroup it makes itself, not a systemd unit), sbx.slice's
+# subtree_control included. That write holds: while sbx-probe.slice keeps +memory in its own
+# subtree_control (the slice outlives each probe run), the kernel refuses a later daemon-reload's
+# removal of memory from sbx.slice (EBUSY). It is safe because it changes no limit and no accounting
+# systemd relies on: it only makes memory available in sbx.slice's children, as a worker slice with
+# memory accounting already makes systemd do, and a slice holds no processes of its own for the
+# no-internal-processes rule to catch. A reload that lands inside the probe's few writes fails that
+# probe at its next write, exit 5, which the agent retries.
 install_units() {
   install -d -m 0755 "$SBX_UNIT_DIR" "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR/sbx.slice.d"
   install -m 0644 "$SCRIPT_DIR/sbx.slice" "$SBX_UNIT_DIR/sbx.slice"

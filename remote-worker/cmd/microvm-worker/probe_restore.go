@@ -403,6 +403,16 @@ func startProbeRun(base, cgRoot, slice string, logger *log.Logger, deferFn func(
 // cgroup.controllers lists memory, and writes +memory into the cgroup.subtree_control of each
 // level from that one back down to rel. The cgroup root's own subtree_control is never written:
 // when no level below the root has memory, the host has not delegated it, and that is an error.
+//
+// On a Moca Sandbox host rel is sbx.slice, a systemd slice that is not delegated, which
+// install-host.sh's install_units otherwise keeps systemd's alone: the probe enables memory on
+// the chain down to sbx.slice/sbx-probe.slice, and then on that slice and the run (startProbeRun).
+// The write holds: while sbx-probe.slice keeps +memory in its own subtree_control (the slice
+// outlives each run), the kernel refuses a later daemon-reload's removal of memory from sbx.slice
+// with EBUSY. It is safe: it sets no limit and changes no accounting, and only makes memory
+// available in the slice's children, as systemd itself does for a worker's slice with memory
+// accounting. A reload that lands between these writes fails the probe at its next write (exit 5,
+// retried), never a worker.
 func delegateMemoryTo(cgRoot, rel string) error {
 	if rel == "." || rel == "" {
 		return fmt.Errorf("the probe slice is a child of the cgroup root, whose subtree_control the probe never writes")
