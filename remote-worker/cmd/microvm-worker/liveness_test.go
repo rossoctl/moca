@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -188,5 +189,198 @@ func TestSharedConfigReadsRelayLiveness(t *testing.T) {
 		if _, err := sharedConfig(baseEnv(map[string]string{"SH_RELAY_LIVENESS": bad}), &cfg); err == nil {
 			t.Fatalf("SH_RELAY_LIVENESS=%q was accepted", bad)
 		}
+	}
+}
+
+// livenessTimers is the indices of a's timers armed for the liveness deadline.
+func livenessTimers(a *fakeAfter) []int {
+	var out []int
+	for i := 0; i < a.count(); i++ {
+		if a.timer(i).d == session.LivenessDeadline {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// served reads out in the background and says when the Exec reqID has ended: the attach served it.
+func served(out <-chan *pb.WorkerFrame, reqID uint64) <-chan struct{} {
+	c := make(chan struct{})
+	go func() {
+		if fr := terminal(out, reqID); fr.GetEnd() != nil {
+			close(c)
+		}
+	}()
+	return c
+}
+
+// wiredAttach is one attach through wireAttach, as main builds it for shared mode, on fakes.
+func wiredAttach(t *testing.T, sh sharedSettings, p *fakePool, a *fakeAfter) (*frameStream, <-chan error) {
+	t.Helper()
+	g, _ := guardOn(&fakeAfter{})
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	w := wireAttach(sh, p, g, newLateFence("", a.after, func(int) {}), a.after, f.dial)
+	sess := session.New(session.Config{
+		SandboxID: "sbx-1", OnWelcome: w.onWelcome, Liveness: w.liveness, OnFrame: w.onFrame, Serving: w.serving,
+	}, &countRunner{})
+	st := newFrameStream()
+	done := make(chan error, 1)
+	go func() {
+		_, err, _ := serveOnce(context.Background(), func() (string, error) { return "t", nil }, w.attach,
+			w.serve(func(ctx context.Context, _ pb.SandboxWorker_AttachClient) error {
+				st.ctx = f.stream(0)
+				return sess.Serve(ctx, st)
+			}))
+		done <- err
+	}()
+	<-f.opened
+	return st, done
+}
+
+func requiredShared() sharedSettings {
+	return sharedSettings{Shared: true, WelcomeBound: defaultWelcomeBound, RequireLiveness: true}
+}
+
+// main's shared wiring, required: the Hello asks for frames, and a relay whose welcome offers
+// none (an older relay) ends the stream with errRelayNoLiveness before Adopt and is never served.
+func TestSharedWiringRequiredRefusesARelayWithoutFrames(t *testing.T) {
+	p, a := &fakePool{}, &fakeAfter{}
+	st, done := wiredAttach(t, requiredShared(), p, a)
+	caps := (<-st.out).GetHello().GetCapabilities()
+	if !slices.Contains(caps, session.LivenessCapability) || !slices.Contains(caps, session.WelcomeCapability) {
+		t.Fatalf("shared Hello capabilities %v, want %s and %s", caps, session.LivenessCapability, session.WelcomeCapability)
+	}
+	ran := served(st.out, 1)
+	st.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Welcome{Welcome: &pb.Welcome{EpochChecked: true}}}
+	st.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Exec{Exec: &pb.Exec{ReqId: 1, Command: "true"}}}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errRelayNoLiveness) {
+			t.Fatalf("attach behind a relay without frames ended with %v, want errRelayNoLiveness", err)
+		}
+	case <-ran:
+		t.Fatal("a worker that requires frames served behind a relay that sends none")
+	}
+	if n := p.adoptCount(); n != 0 {
+		t.Fatalf("Adopt called %d time(s) behind a relay without frames", n)
+	}
+}
+
+// main's shared wiring, required, behind a relay with frames: the attach is served, the deadline
+// is armed, and its expiry ends the attach as errLivenessLost.
+func TestSharedWiringDetectsASilentRelay(t *testing.T) {
+	p, a := &fakePool{}, &fakeAfter{}
+	st, done := wiredAttach(t, requiredShared(), p, a)
+	<-st.out // the Hello
+	ran := served(st.out, 1)
+	st.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Welcome{Welcome: &pb.Welcome{EpochChecked: true, LivenessIntervalMs: 5000}}}
+	st.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Exec{Exec: &pb.Exec{ReqId: 1, Command: "true"}}}
+	<-ran
+	live := livenessTimers(a)
+	if len(live) == 0 {
+		t.Fatal("no liveness deadline armed after a welcome with frames was accepted")
+	}
+	// The Exec after the welcome is a frame: it replaced the welcome's deadline with a fresh one.
+	if len(live) != 2 || !a.timer(live[0]).stoppedNow() {
+		t.Fatalf("liveness timers %v after the welcome and one frame, want two, the first stopped", live)
+	}
+	a.fire(live[1])
+	if err := <-done; !errors.Is(err, errLivenessLost) {
+		t.Fatalf("attach ended with %v, want errLivenessLost", err)
+	}
+}
+
+// Across re-attaches: an attach ended by the deadline does not make the next one's normal end
+// errLivenessLost; a normal end stops the armed deadline; and that stopped timer firing late,
+// while the next attach's Adopt is held, neither arms anything nor marks the next attach ended.
+func TestLivenessWatchAcrossReattaches(t *testing.T) {
+	a := &fakeAfter{}
+	g, _ := guardOn(&fakeAfter{})
+	p := &fakePool{}
+	w := newLivenessWatch(a.after)
+	hook := w.hook(onWelcome(p, g, true, true))
+	f := &attachFake{opened: make(chan struct{}, 1)}
+	attach := func(i int) (*frameStream, <-chan error) {
+		sess := session.New(session.Config{SandboxID: "sbx-1", OnWelcome: hook, Liveness: true, OnFrame: w.frame}, &countRunner{})
+		st := newFrameStream()
+		done := make(chan error, 1)
+		go func() {
+			_, err, _ := serveOnce(context.Background(), func() (string, error) { return "t", nil }, w.attach(f.dial),
+				w.serve(func(ctx context.Context, _ pb.SandboxWorker_AttachClient) error {
+					st.ctx = f.stream(i)
+					return sess.Serve(ctx, st)
+				}))
+			done <- err
+		}()
+		<-f.opened
+		<-st.out // the Hello
+		return st, done
+	}
+	welcome := &pb.ServerFrame{Msg: &pb.ServerFrame_Welcome{Welcome: &pb.Welcome{EpochChecked: true, LivenessIntervalMs: 5000}}}
+	exec := func(st *frameStream, id uint64) {
+		ran := served(st.out, id)
+		st.in <- &pb.ServerFrame{Msg: &pb.ServerFrame_Exec{Exec: &pb.Exec{ReqId: id, Command: "true"}}}
+		<-ran
+	}
+
+	// 1: ended by the deadline.
+	st, done := attach(0)
+	st.in <- welcome
+	exec(st, 1)
+	a.fire(a.count() - 1)
+	if err := <-done; !errors.Is(err, errLivenessLost) {
+		t.Fatalf("attach 1 ended with %v, want errLivenessLost", err)
+	}
+
+	// 2: armed, then a normal end.
+	st, done = attach(1)
+	st.in <- welcome
+	exec(st, 2)
+	last := a.count() - 1
+	close(st.gone)
+	if err := <-done; errors.Is(err, errLivenessLost) {
+		t.Fatalf("attach 2's normal end reported %v", err)
+	}
+	if !a.timer(last).stoppedNow() {
+		t.Fatal("attach 2's deadline is still armed after its stream ended")
+	}
+
+	// 3: attach 2's stopped timer fires late while attach 3's Adopt is held.
+	p.adoptIn, p.adoptHold = make(chan struct{}, 1), make(chan struct{})
+	st, done = attach(2)
+	n := a.count()
+	st.in <- welcome
+	<-p.adoptIn
+	a.fire(last)
+	if got := a.count(); got != n {
+		t.Fatalf("%d timer(s) armed while attach 3's welcome hook runs, want none", got-n)
+	}
+	close(p.adoptHold)
+	exec(st, 3)
+	close(st.gone)
+	if err := <-done; errors.Is(err, errLivenessLost) {
+		t.Fatalf("attach 3's normal end reported %v after the previous attach's stopped timer fired", err)
+	}
+}
+
+// A re-attach drops the previous attach's deadline even if nothing stopped it, so a frame on the
+// new stream re-arms nothing until its own welcome is accepted.
+func TestReattachDropsThePreviousDeadline(t *testing.T) {
+	a := &fakeAfter{}
+	w := newLivenessWatch(a.after)
+	dial := func(context.Context) (pb.SandboxWorker_AttachClient, error) { return nil, nil }
+	if _, err := w.attach(dial)(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.hook(func(session.Welcome) error { return nil })(framesWelcome); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.attach(dial)(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	w.frame()
+	if !a.timer(0).stoppedNow() || a.count() != 1 {
+		t.Fatalf("after a re-attach: first deadline stopped %v, timers %d; want stopped and no re-arm",
+			a.timer(0).stoppedNow(), a.count())
 	}
 }

@@ -396,6 +396,50 @@ func (w *welcomeWatch) serve(serve func(context.Context, pb.SandboxWorker_Attach
 	}
 }
 
+// attachWiring is the attach side of the worker as main builds it: the session.Config hooks and
+// the wrapped dial and serve that serveOnce runs.
+type attachWiring struct {
+	onWelcome func(session.Welcome) error
+	liveness  bool
+	onFrame   func()
+	serving   func() bool
+	attach    func(context.Context) (pb.SandboxWorker_AttachClient, error)
+	serve     func(func(context.Context, pb.SandboxWorker_AttachClient) error) func(context.Context, pb.SandboxWorker_AttachClient) error
+}
+
+// wireAttach builds the attach side. Unshared it is dial and serve as they are and no hooks, so
+// an unshared Hello is unchanged. Shared: the welcome hook advertises sbx:welcome-v1 and gates
+// serving per attach (welcomeWatch: nothing is dispatched until this attach's welcome has been
+// accepted, and an attach with none within SH_WELCOME_SECONDS is ended); Liveness asks for the
+// relay's frames (sbx:relay-liveness-v1), and after a welcome that offers them an attach with no
+// frame for session.LivenessDeadline is ended (livenessWatch); SH_RELAY_LIVENESS=1 refuses a
+// relay that offers none; and a fenced worker does not attach (lateFence.gate).
+func wireAttach(sh sharedSettings, pool vmpool.Pool, g *selffence.Guard, lf *lateFence,
+	after func(time.Duration, func()) selffence.Timer,
+	dial func(context.Context) (pb.SandboxWorker_AttachClient, error),
+) attachWiring {
+	if !sh.Shared {
+		return attachWiring{
+			attach: dial,
+			serve: func(s func(context.Context, pb.SandboxWorker_AttachClient) error) func(context.Context, pb.SandboxWorker_AttachClient) error {
+				return s
+			},
+		}
+	}
+	watch := newWelcomeWatch(sh.WelcomeBound, after)
+	live := newLivenessWatch(after)
+	return attachWiring{
+		onWelcome: live.hook(watch.hook(onWelcome(pool, g, true, sh.RequireLiveness))),
+		liveness:  true,
+		onFrame:   live.frame,
+		serving:   watch.serving,
+		attach:    lf.gate(watch.attach(live.attach(dial))),
+		serve: func(s func(context.Context, pb.SandboxWorker_AttachClient) error) func(context.Context, pb.SandboxWorker_AttachClient) error {
+			return live.serve(watch.serve(s))
+		},
+	}
+}
+
 // detach is g.Detached after a stream ended, unless the worker is stopping: then the stream
 // ended because ctx did, and arming the relay-loss timer would let a long Close turn the
 // SIGTERM into a fence and exit 75.

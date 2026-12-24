@@ -65,6 +65,18 @@ func TestFenceTimesDetectFollowsRelayLiveness(t *testing.T) {
 	}
 }
 
+// SH_WORKSPACE_SHARED does not change detectS: the agent's runs never carry it (fence_env), and an
+// unshared worker that reports 15 without enforcing it writes no shared root, so no takeover waits
+// on it.
+func TestFenceTimesDetectIgnoresSharedMode(t *testing.T) {
+	for _, shared := range []string{"", "0", "1"} {
+		code, got, stderr := fenceTimesOut(t, map[string]string{"SH_RELAY_LIVENESS": "1", "SH_WORKSPACE_SHARED": shared})
+		if code != 0 || got["detectS"] != 15 {
+			t.Errorf("-fence-times with SH_RELAY_LIVENESS=1 SH_WORKSPACE_SHARED=%q = %d %v (stderr %q), want detectS 15", shared, code, got, stderr)
+		}
+	}
+}
+
 // A value the worker would refuse is exit 2, naming the variable; nothing is printed.
 func TestFenceTimesBadEnvExits2(t *testing.T) {
 	for _, kv := range []map[string]string{

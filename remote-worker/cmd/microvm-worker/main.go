@@ -1301,32 +1301,15 @@ func main() {
 	// moca.dev/build: the manifest hash verified above, so a session pinned to a build runs only here
 	// (combined control plane spec §3.4).
 	labels := session.WithBuild(session.Labels(os.LookupEnv, "microvm"), man.Hash)
-	// Shared mode only: the hook is what advertises sbx:welcome-v1, so an unshared Hello is
-	// unchanged. An attach with no accepted welcome within SH_WELCOME_SECONDS is ended.
-	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
-	// It also gates serving per attach: nothing is dispatched until this attach's welcome has
-	// been accepted (welcomeWatch.serving). The hook also asks for the relay's liveness frames
-	// (sbx:relay-liveness-v1): after a welcome that offers them, an attach with no frame for
-	// session.LivenessDeadline is ended (livenessWatch), and SH_RELAY_LIVENESS=1 refuses a relay
-	// that offers none.
-	var welcome func(session.Welcome) error
-	var serving func() bool
-	var onFrame func()
-	var watch *welcomeWatch
-	var live *livenessWatch
-	if sh.Shared {
-		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
-		live = newLivenessWatch(realAfter)
-		welcome = live.hook(watch.hook(onWelcome(pool, g, true, sh.RequireLiveness)))
-		serving = watch.serving
-		onFrame = live.frame
-		attach = lf.gate(watch.attach(live.attach(attach)))
-	}
+	// The attach side (wireAttach): unshared, the Hello is unchanged; shared, the welcome and
+	// liveness watches and the fence's gate.
+	wiring := wireAttach(sh, pool, g, lf, realAfter,
+		func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) })
 	sess := session.New(session.Config{
-		OnWelcome:     welcome,
-		Liveness:      sh.Shared,
-		OnFrame:       onFrame,
-		Serving:       serving,
+		OnWelcome:     wiring.onWelcome,
+		Liveness:      wiring.liveness,
+		OnFrame:       wiring.onFrame,
+		Serving:       wiring.serving,
 		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
 		Trust:         env(get, "SANDBOX_TRUST", "untrusted"),
@@ -1373,13 +1356,10 @@ func main() {
 		defer stopControl()
 	}
 
-	serve := func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) }
-	if watch != nil {
-		serve = live.serve(watch.serve(serve))
-	}
+	serve := wiring.serve(func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) })
 	backoff := backoffMin
 	for ctx.Err() == nil {
-		tokenErr, err, lasted := serveOnce(ctx, token, attach, serve)
+		tokenErr, err, lasted := serveOnce(ctx, token, wiring.attach, serve)
 		detach(ctx, g)
 		if lasted > 30*time.Second {
 			backoff = backoffMin

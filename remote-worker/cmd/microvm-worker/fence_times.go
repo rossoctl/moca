@@ -42,6 +42,10 @@ func readFenceTimes(get func(string) string) (fenceTimes, error) {
 	// What the worker enforces, not what its relay last offered (host failover §6.4): only a
 	// worker that requires the relay's frames is sure to end a silent attach within the liveness
 	// deadline; one that does not may sit behind a relay that sends none, on the keepalive alone.
+	// SH_WORKSPACE_SHARED is not read: the host agent runs this with only the term lines of a
+	// worker's env (fence_env), so it could not tell. An unshared worker with SH_RELAY_LIVENESS=1
+	// so reports 15 and enforces nothing, which is harmless: it writes no shared root, so no
+	// takeover waits on it.
 	requireLiveness, err := relayLiveness(get)
 	if err != nil {
 		return fenceTimes{}, err
