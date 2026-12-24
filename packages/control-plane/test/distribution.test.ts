@@ -193,6 +193,28 @@ describe('the host distribution report (host failover §5)', () => {
     });
   });
 
+  it('copy_failed keeps an incompatible failure incompatible, and counts it (host failover §6.4)', async () => {
+    const { d, cat, advance } = setup();
+    const failed = { code: 'incompatible' as const, reason: 'cpu m8i != m7i', at: NOW_S, count: 1 };
+    await seed(cat, {
+      dist: { snapshot: 'snap-1', sizeBytes: 1, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S - 5, failed } },
+    });
+    advance(60);
+    const r = await report(d, 'host-b', {
+      event: 'copy_failed',
+      buildId: BUILD,
+      code: 'disk',
+      reason: 'full',
+    });
+    expect(r).toEqual({ status: 200, body: { recorded: 'copy_failed' } });
+    expect((await stored(cat)).copies!['host-b']!.failed).toEqual({
+      ...failed,
+      at: NOW_S + 60,
+      count: 2,
+    });
+  });
+
   it('copy_failed after a failure stored with no count (an older control plane) counts it as one', async () => {
     const { d, cat } = setup();
     const failed = { code: 'disk' as const, reason: 'full', at: NOW_S - 700 };

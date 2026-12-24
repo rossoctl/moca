@@ -2,6 +2,7 @@ import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { BuildOwners } from './build-owner.js';
+import { parseFence } from './host-fence.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
 import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
@@ -1311,19 +1312,17 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // `count`: the failures in a row (copyRetryS doubles the wait per one); the wanted pass
       // clears the failure once the host holds the build (copiesToClear). `inPlace`: the host
       // probed a snapshot directory already there, so its retry moves no bytes (copiesFor).
+      // An `incompatible` failure stays one, its reason (and inPlace) with it: the probe restore
+      // failed on this host, and a later failure of another kind must not make the copy retried
+      // or token-worthy.
       patch = (y, nowS) => {
         const a = y.copies![host]!;
         const count = (a.failed ? (a.failed.count ?? 1) : 0) + 1;
-        return {
-          ...y,
-          copies: {
-            ...y.copies,
-            [host]: {
-              ...a,
-              failed: { code: code as CopyFailure, reason, at: nowS, count, ...inPlace },
-            },
-          },
-        };
+        const sticky = a.failed?.code === 'incompatible' ? a.failed : undefined;
+        const failed = sticky
+          ? { ...sticky, at: nowS, count }
+          : { code: code as CopyFailure, reason, at: nowS, count, ...inPlace };
+        return { ...y, copies: { ...y.copies, [host]: { ...a, failed } } };
       };
     } else {
       patch = ({ dist: _dist, ...y }) => y;
@@ -1517,8 +1516,21 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
     const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
     for (const id of running) delete refused[id];
+    const at = seconds(deps);
+    // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time in
+    // Redis, every inventory, so the orphan wait and T_fence survive a control-plane restart.
+    const fence = parseFence(b.fence);
+    if (deps.hostFence) {
+      try {
+        await deps.hostFence.put(host, { at, ...(fence ? { fence } : {}) });
+      } catch (e) {
+        console.error(
+          `host fence record write failed for ${host}: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+    }
     deps.hosts?.set(host, {
-      at: seconds(deps),
+      at,
       holds,
       copying,
       running,
