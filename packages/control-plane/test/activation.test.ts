@@ -524,6 +524,19 @@ describe('activation (§6.2-§6.3)', () => {
     );
   });
 
+  it('judges the active limit of 0 by the host the build is pinned to, not a copy elsewhere (host failover §6.2)', async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    // Built on host-1 (its pin), whose limit is 0; host-2 holds a copy and has room.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 0);
+    await inventory(d, 'host-2', { [hash('1')]: 't1' }, 4);
+    const e = await activate(d, 't1').catch((x) => x);
+    expect(e.code).toBe('no_active_slot');
+    expect(e.message).toBe(
+      'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it',
+    );
+  });
+
   it("caps a subject's active builds at quota.active", async () => {
     const d = await setup(1);
     await registered(d, 't1', hash('1'), 'sbx_t1');
@@ -2393,6 +2406,21 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       });
     }
     expect(await leasesOf(d)).toEqual(leases);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
+  it('takes no lease for a build only a host it is not pinned to holds (a copy; host failover §6.2)', async () => {
+    const { d, id } = await stopped();
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    // Its builder (the pin) holds it no more; host-2 holds a copy placement never starts it on.
+    await inventory(d, 'host-1', {}, 2);
+    await inventory(d, 'host-2', { [hash('1')]: 't1' }, 2);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
     expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
   });
 

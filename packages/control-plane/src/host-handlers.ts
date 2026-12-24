@@ -621,17 +621,38 @@ export function buildWaitReason(
 
 /**
  * Whether a fresh host's last inventory (freshHosts) holds this snapshot, by its manifest hash:
- * the hosts placement reads, so a host gone silent past HOST_STALE_S does not count.
+ * the hosts placement reads, so a host gone silent past HOST_STALE_S does not count. Held as
+ * placement judges it (host failover §6.2): a build pinned to a host (`pin`, pinsOf) is held only
+ * when that host holds it, never by another holder (a copy, which placement never starts it on);
+ * an unpinned one by any fresh host.
  */
-export const heldFresh = (deps: CpDeps, buildId: string): boolean =>
-  freshHosts(deps).some(([, h]) => h.holds[buildId] !== undefined);
+export const heldFresh = (deps: CpDeps, buildId: string, pin?: string): boolean =>
+  heldBy(
+    freshHosts(deps).map(([id, h]) => ({ id, holds: h.holds })),
+    buildId,
+    pin,
+  ).length > 0;
+
+/** The hosts that hold a build as placement judges it: its pin (pinsOf), when it has one, or any. */
+export const heldBy = <H extends { id: string; holds: Record<string, string> }>(
+  hosts: readonly H[],
+  buildId: string,
+  pin: string | undefined,
+): H[] =>
+  hosts.filter((h) => h.holds[buildId] !== undefined && (pin === undefined || h.id === pin));
 
 /**
  * heldFresh, leaving one host out: at registration, the host reporting `built` is expected to
  * hold the snapshot it has just built (its inventory may list it before the report arrives).
  */
-const heldFreshElsewhere = (deps: CpDeps, buildId: string, host: string): boolean =>
-  freshHosts(deps).some(([id, h]) => id !== host && h.holds[buildId] !== undefined);
+const heldFreshElsewhere = (deps: CpDeps, buildId: string, host: string, pin?: string): boolean =>
+  heldBy(
+    freshHosts(deps)
+      .filter(([id]) => id !== host)
+      .map(([id, h]) => ({ id, holds: h.holds })),
+    buildId,
+    pin,
+  ).length > 0;
 
 /** sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag (§3.3). */
 export function workerIdOf(templateId: string, handle: string): string {
@@ -1699,18 +1720,23 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // naming the old id then move to the new one (below). A rebuild of a still-registered build
       // that fails those conditions is rejected (`unsuperseded`), never registered beside it.
       const byLink = deps.config.workerTokens === true;
+      // Held as placement judges it: by the build's pin (heldFresh), so a copy elsewhere of a build
+      // whose pinned host is gone does not stand in the way of the rebuild that recovers it.
+      const pins = await pinsOf(deps, [c]);
       const old = byLink
         ? c.builds.find((x) => x !== y && (x.handle ?? x.buildId) === y.rebuildOf)
         : undefined;
       const supersedes = byLink
-        ? old?.status === 'registered' && y.claim?.held !== true && !heldFresh(deps, old.buildId)
+        ? old?.status === 'registered' &&
+          y.claim?.held !== true &&
+          !heldFresh(deps, old.buildId, pins.get(old.buildId))
           ? old
           : undefined
         : twin?.status === 'registered' &&
             y.rebuildOf !== undefined &&
             y.rebuildOf === (twin.handle ?? twin.buildId) &&
             y.claim?.held !== true &&
-            !heldFreshElsewhere(deps, manifestHash, host)
+            !heldFreshElsewhere(deps, manifestHash, host, pins.get(manifestHash))
           ? twin
           : undefined;
       // By the link, a rebuild of a registered build that cannot supersede it is no rebuild

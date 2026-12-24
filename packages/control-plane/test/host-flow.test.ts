@@ -546,13 +546,31 @@ describe('the host agent flow (§6.1, §8.2)', () => {
       );
     });
 
+    it('supersedes when only a host it is not pinned to holds the old snapshot (a copy; host failover §6.2)', async () => {
+      const { d, b1 } = await registeredB1();
+      await inventory(d, 'host-1', []);
+      expect((await createAgain(d)).status).toBe(202);
+      const b2 = await claimAndBuild(d);
+      // b1 is pinned to its builder, host-1, which holds it no more: host-2's copy is never placed.
+      await inventory(d, 'host-2', [HASH]);
+      expect(await reportB2(d, b2)).toEqual({ status: 'registered', buildId: HASH_2 });
+      const t = (await d.templates!.get(ID))!;
+      expect(t.builds.find((x) => x.handle === b1)).toMatchObject({ status: 'retired' });
+    });
+
     it.each([
-      ['another host', 'host-2'],
+      ['the host its ownership record names', 'host-2'],
       ['the reporting host', 'host-1'],
     ])(
       'does not supersede when a fresh host still holds the old snapshot (%s)',
       async (_n, holder) => {
         const { d, b1 } = await registeredB1();
+        // Pinned to holder: its owner when it is another host than the builder.
+        if (holder !== 'host-1') {
+          const owners = new MemoryBuildOwners();
+          await owners.ensure(HASH, holder);
+          d.buildOwners = owners;
+        }
         await inventory(d, 'host-1', []);
         expect((await createAgain(d)).status).toBe(202);
         const b2 = await claimAndBuild(d);
@@ -666,8 +684,35 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     expect(builds.find((x) => x.handle === first)).toMatchObject({ status: 'retired' });
   });
 
-  it('rejects a rebuild when another fresh host holds the snapshot by its report', async () => {
+  it('supersedes when only a host the build is not pinned to holds the snapshot (a copy; host failover §6.2)', async () => {
     const d = await setup();
+    const first = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build: first }, { event: 'built', ...records() }),
+      d,
+    );
+    await inventory(d, 'host-1', []);
+    await createAgain(d);
+    const second = await claimAndBuild(d);
+    // Pinned to its builder, host-1: host-2's copy does not make it usable (placement never starts
+    // it there), so the rebuild recovers it.
+    await inventory(d, 'host-2', [HASH]);
+    const r = (
+      await HANDLERS.hostBuildReport!(
+        asHost('host-1', { build: second }, { event: 'built', ...records() }),
+        d,
+      )
+    ).body as Body;
+    expect(r).toEqual({ status: 'registered', buildId: HASH });
+    const after = (await d.templates!.get(ID))!.builds;
+    expect(after.find((x) => x.handle === first)).toMatchObject({ status: 'retired' });
+  });
+
+  it('rejects a rebuild when the fresh host the build is pinned to holds the snapshot by its report', async () => {
+    const d = await setup();
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(HASH, 'host-2');
+    d.buildOwners = owners;
     const first = await claimAndBuild(d);
     await HANDLERS.hostBuildReport!(
       asHost('host-1', { build: first }, { event: 'built', ...records() }),
@@ -724,6 +769,27 @@ describe('the host agent flow (§6.1, §8.2)', () => {
     expect(w.stop).toEqual([]);
     const chain = await d.provenance!.chain(`template/${ID}`);
     expect(chain.at(-1)).toMatchObject({ kind: 'retire', body: { leasesMoved: 1 } });
+  });
+
+  it('does not reuse a registered build only a host it is not pinned to holds (a copy; host failover §6.2)', async () => {
+    const d = await setup();
+    const first = await claimAndBuild(d);
+    await HANDLERS.hostBuildReport!(
+      asHost('host-1', { build: first }, { event: 'built', ...records() }),
+      d,
+    );
+    // Its builder (the pin) holds it no more; host-2's copy is never placed.
+    await inventory(d, 'host-1', []);
+    await inventory(d, 'host-2', [HASH]);
+    // Pinned to host-2 by an ownership record: held there, so reused.
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(HASH, 'host-2');
+    d.buildOwners = owners;
+    expect((await createAgain(d)).body).toMatchObject({ reused: true, buildId: HASH });
+    d.buildOwners = undefined;
+    const again = await createAgain(d);
+    expect(again.status).toBe(202);
+    expect(again.body).not.toHaveProperty('reused');
   });
 
   it('reuses the registered build when no fresh host reports at all (a control-plane restart)', async () => {

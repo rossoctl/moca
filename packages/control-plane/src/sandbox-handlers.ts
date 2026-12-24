@@ -53,6 +53,7 @@ import {
   busyWorkers,
   type BuildWaitReason,
   freshHosts,
+  heldBy,
   heldFresh,
   HOST_STALE_S,
   hostViewsOf,
@@ -824,6 +825,8 @@ interface ReadinessFacts {
   queue: StartQueue | null;
   /** The hosts as last reported (empty without host agents): a start line's Retry-After reads them. */
   hosts: HostView[];
+  /** Placement's pins (pinsOf), when any host agent has reported. */
+  pins: Map<string, string> | undefined;
   /**
    * Every host as last reported, stale ones too, for each build's `heldBy`: it is the snapshot
    * inventory, not placement, and a silent host still holds what it last reported (it is told to
@@ -889,6 +892,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       preempt,
       queue,
       hosts,
+      pins,
       holders,
       shared,
       nowS,
@@ -912,6 +916,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     preempt,
     queue,
     hosts,
+    pins,
     holders,
     shared,
     nowS,
@@ -1515,15 +1520,17 @@ async function admitBuild(
           // is answered instead of a second build (two creates would otherwise queue two builds
           // that register under one manifest hash). A registered one counts only while a host
           // holds its snapshot (stillHeld).
+          const pins = await pinsOf(deps, cur ? [cur] : []);
           reused = cur?.builds.find(
-            (x) => REUSABLE.has(x.status) && buildReuseKey(x) === want && stillHeld(deps, x),
+            (x) => REUSABLE.has(x.status) && buildReuseKey(x) === want && stillHeld(deps, x, pins),
           );
           if (reused) return cur!;
           // The registered build of the same inputs that was skipped because no fresh host holds
           // its snapshot: this build rebuilds it, and only such a rebuild may supersede it at
           // registration (host-handlers.ts, rule T.unique).
           const rebuilds = cur?.builds.find(
-            (x) => x.status === 'registered' && buildReuseKey(x) === want && !stillHeld(deps, x),
+            (x) =>
+              x.status === 'registered' && buildReuseKey(x) === want && !stillHeld(deps, x, pins),
           );
           const u = await usage(cat, charged);
           // A template takes a slot when it holds none yet: a new id, or one whose builds all
@@ -1713,14 +1720,16 @@ function reuseKey(
  * silent), holding is unknown and the build is reused as before. A build on its way has no snapshot
  * yet and is reused as before. A create admitted because fresh hosts hold nothing of it is its
  * rebuild (rebuildOf), which may supersede it at registration (host-handlers.ts, rule T.unique).
+ * Held as placement judges it (heldFresh): by the build's pin (`pins`, pinsOf) when it has one, so a
+ * copy on another host does not keep a build reused that placement would never start.
  */
-function stillHeld(deps: CpDeps, x: TemplateBuild): boolean {
+function stillHeld(deps: CpDeps, x: TemplateBuild, pins: ReadonlyMap<string, string>): boolean {
   if (x.status !== 'registered' || !deps.hosts) return true;
   // No fresh host reports at all (a control-plane restart, the only host silent): whether the
   // snapshot is held is unknown, so the build is reused as before. Only hosts that report and
   // hold nothing of it say it is gone.
   if (freshHosts(deps).length === 0) return true;
-  return heldFresh(deps, x.buildId);
+  return heldFresh(deps, x.buildId, pins.get(x.buildId));
 }
 
 /** A stored build's reuse key; none for an imported build (it has no request). */
@@ -2133,7 +2142,9 @@ async function takeLeaseLocked(
     // (every wanted-state run, 15 s), so it is a wait, not a refusal, and `activate --wait` retries
     // it. No lease is kept. Bounded by HOST_STALE_S from the registration: a snapshot still not
     // listed by then is refused as below.
-    const builder = fresh?.claim ? hosts.find((h) => h.id === fresh.claim!.host) : undefined;
+    // The host it is pinned to (pinsOf: its owner, else its builder) is the one to list it.
+    const pin = pins.get(target.buildId) ?? fresh?.claim?.host;
+    const builder = pin !== undefined ? hosts.find((h) => h.id === pin) : undefined;
     if (
       !displaces &&
       builder !== undefined &&
@@ -2173,8 +2184,9 @@ async function takeLeaseLocked(
     // is the soonest another build placed on one of them loses its last live lease. Other hosts'
     // builds, and other subjects' leases on a build that stays leased, free nothing here. 60 s when
     // no leased build holds those slots (draining workers, whose end no lease tells).
+    // Held as placement judges it: by the build's pin, when it has one (heldBy).
     const holders = new Set(
-      hosts.filter((h) => h.holds[target.buildId] !== undefined).map((h) => h.id),
+      heldBy(hosts, target.buildId, pins.get(target.buildId)).map((h) => h.id),
     );
     const free = Math.min(
       ...trial
@@ -2783,8 +2795,10 @@ async function waitForWorker(
   if (now === 'active' || now === 'unknown') return;
   const leased = liveLeases(t.build, nowS).some((l) => l.subject === p.sub);
   // No fresh host holds its snapshot (placement's `not_held`, whether or not it is wanted).
+  // Held as placement judges it: by the build's pin, when it has one (heldBy).
   const notHeld =
-    facts.placement !== null && !facts.hosts.some((h) => h.holds[t.build.buildId] !== undefined);
+    facts.placement !== null &&
+    heldBy(facts.hosts, t.build.buildId, facts.pins?.get(t.build.buildId)).length === 0;
   let started = false;
   if (!leased && !notHeld) {
     await takeLease(deps, p, t.doc, t.build, undefined, 'first_use');
