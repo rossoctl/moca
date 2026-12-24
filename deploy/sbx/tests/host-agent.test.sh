@@ -1811,6 +1811,75 @@ jq -n --arg h "$HC1" --arg w "$WC" '{run: [], stop: [], remove: [{worker: $w, bu
 cpwo || fail 'the removal run failed'
 [[ ! -e "$S1" && ! -e "$R1" && ! -e "$TMP/srv/snapshots/.copy-cpy-1" && ! -e "$TMP/srv/copying/${HC1#sha256:}" && ! -e "$TMP/srv/copy-probe-failed/${HC1#sha256:}" ]] ||
   fail 'removal left a copy leftover of the build'
+# What this host's install would refuse is not copied (copy_guard), nothing probed or left: with
+# egress credentials on, a snapshot that does not trust this host's CA (none recorded, or another
+# host's) is incompatible, and a CA the host cannot read copy_failed; this host's bounds
+# (SBX_AGENT_MAX_GUEST_MB, SBX_AGENT_EGRESS=0) copy_failed. The host's own CA, credentials off, or a
+# record with egress false passes through and is held.
+copy_wanted "$(copy_entry cpy-1 "$HC1")"
+mkdir -p "$(dirname "$DROPIN")" "$TMP/egress"; : >"$DROPIN"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=t \
+  -keyout "$TMP/egress/ca.key" -out "$TMP/egress/ca.crt" >/dev/null 2>&1 || fail 'cannot make a test CA'
+FP="sha256:$(openssl x509 -in "$TMP/egress/ca.crt" -outform DER | sha256sum | cut -d' ' -f1)"
+dist_ca() { # dist_ca CA|'' [RECORD-JQ]: the dist copy of cpy-1 with that egress_ca_sha256, its record edited
+  dist_make cpy-1 "$HC1"
+  [[ -z "$1" ]] || { jq --arg c "$1" '.egress_ca_sha256 = $c' "$D1/manifest.json" >"$TMP/m.x" && mv "$TMP/m.x" "$D1/manifest.json"; }
+  [[ -z "${2:-}" ]] || { jq "$2" "$D1/template-record.json" >"$TMP/m.x" && mv "$TMP/m.x" "$D1/template-record.json"; }
+}
+# cp, logged (cp-log), so a copy into .copy- can be told apart from none.
+mkdir -p "$TMP/cplog"
+printf '#!/usr/bin/env bash\nprintf "cp %%s\\n" "$*" >>"$MOCK_STATE/cp-log"\nexec /bin/cp "$@"\n' >"$TMP/cplog/cp"
+chmod +x "$TMP/cplog/cp"
+refused() { # refused CODE REASON-RE [VAR=VALUE...]: the copy run, with those set, is refused so before any bytes move
+  rm -rf "$S1" "$R1" "$TMP/state/cp-log"
+  ( export PATH="$TMP/cplog:$PATH"; [[ $# -le 2 ]] || export "${@:3}"; cpo ) || fail "the copy run refused $1 failed"
+  ! grep -q -- '/\.copy-' "$TMP/state/cp-log" 2>/dev/null || fail "a copy refused $1 was copied first: $(cat "$TMP/state/cp-log")"
+  jq -e --arg c "$1" --arg r "$2" '.code == $c and (.reason | test($r))' "$TMP/state/dist-reports" >/dev/null ||
+    fail "want $1 /$2/: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+  [[ "$(probe_calls)" == 0 && ! -e "$S1" && ! -e "$R1" ]] && no_leftovers || fail "a copy refused $1 was probed, copied or held"
+  ! grep -q '"agent":"error"' "$TMP/out" || fail "a copy refused $1 logged an error"
+}
+held_ok() { # held_ok WHAT [VAR=VALUE...]: the copy run, with those set, holds the build
+  rm -rf "$S1" "$R1"
+  ( [[ $# -le 1 ]] || export "${@:2}"; cpo ) || fail "the copy run ($1) failed"
+  [[ -f "$R1" && ! -s "$TMP/state/dist-reports" && "$(probe_calls)" == 1 ]] || fail "a copy ($1) was not held: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+}
+dist_ca ''
+refused incompatible "^the snapshot does not trust this host's egress CA \\(its egress_ca_sha256 none, this host's $FP\\)"
+dist_ca "sha256:$(printf '0%.0s' {1..64})"
+refused incompatible "does not trust this host's egress CA .*rebuilt against an egress CA the hosts share"
+dist_ca "$FP"
+held_ok 'the host CA'
+dist_ca '' '.egress = false'
+held_ok 'a record with egress false'
+mv "$TMP/egress/ca.crt" "$TMP/egress/ca.away"
+dist_ca "$FP"
+refused copy_failed '^egress credentials are on but the host CA .* cannot be read'
+mv "$TMP/egress/ca.away" "$TMP/egress/ca.crt"
+rm -f "$DROPIN"
+dist_ca ''
+held_ok 'credentials off'
+dist_ca '' '.guest_ram_mb = 4096'
+refused copy_failed '^template cpy guest_ram_mb 4096 is over SBX_AGENT_MAX_GUEST_MB 2048 on this host$' SBX_AGENT_MAX_GUEST_MB=2048
+held_ok 'guest within SBX_AGENT_MAX_GUEST_MB' SBX_AGENT_MAX_GUEST_MB=4096
+dist_ca ''
+refused copy_failed 'asks for egress and this host installs none' SBX_AGENT_EGRESS=0
+# Checked again on the copied record: one that the copy changes (here, its guest) is refused after
+# the copy, before the probe, the .copy- dir gone.
+mkdir -p "$TMP/cpedit"
+cat >"$TMP/cpedit/cp" <<'MOCK'
+#!/usr/bin/env bash
+/bin/cp "$@" || exit
+d="${!#}"
+if [[ "$d" == */.copy-* ]]; then jq '.guest_ram_mb = 4096' "$d/template-record.json" >"$d/r.x" && mv "$d/r.x" "$d/template-record.json"; fi
+MOCK
+chmod +x "$TMP/cpedit/cp"
+dist_ca '' '.guest_ram_mb = 1024'
+refused copy_failed 'is over SBX_AGENT_MAX_GUEST_MB 2048' SBX_AGENT_MAX_GUEST_MB=2048 PATH="$TMP/cpedit:$PATH"
+rm -rf "$TMP/units" "$TMP/egress" "$S1" "$R1"
+dist_make cpy-1 "$HC1"
+pass "a copy this host's install would refuse is not copied: another host's egress CA (or none) with credentials on is incompatible, an unreadable host CA and this host's bounds copy_failed, checked again on the copied record; the host's CA, egress false and credentials off are held"
+
 # Without SBX_SHARED, an entry is an error line.
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
 : >"$MOCK_LOG"; SBX_WORKER_BIN="$TMP/bin/microvm-worker" bash "$A" --once >"$TMP/out" 2>&1 || fail 'the copy run without SBX_SHARED failed'

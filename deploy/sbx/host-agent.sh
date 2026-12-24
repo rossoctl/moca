@@ -1735,8 +1735,10 @@ unpublish() {
 #      and no record is probed in place (below) rather than copied again; one with another manifest
 #      is copy_failed.
 #   2. A microvm-worker (SBX_WORKER_BIN) without -probe-restore, as an older build has, is copy_failed
-#      before anything is copied (upgrade the host). Free disk less the copy's size (GiB, rounded up)
-#      below SBX_DISK_FLOOR_GB: `disk`, and the step ends.
+#      before anything is copied (upgrade the host). So is a build this host's install would refuse
+#      (copy_guard, on the dist copy's record and manifest): copy_failed for this host's bounds,
+#      incompatible for a snapshot that does not trust this host's egress CA. Free disk less the
+#      copy's size (GiB, rounded up) below SBX_DISK_FLOOR_GB: `disk`, and the step ends.
 #   3. $SBX_SRV/copying/<hex> (holding the snapshot name) is written, so every inventory (either
 #      unit's) lists the build in `copying` until the record is written or the failure reported.
 #   4. The dist copy is copied (cp -a, the sealed modes kept) to snapshots/.copy-<snapshot>, its two
@@ -1744,7 +1746,7 @@ unpublish() {
 #      (copy_failed). The record's name (template-record.name) must be a plain .json name, checked
 #      before any use of it; the manifest's hash and the record's manifest_hash must be the build id,
 #      its schema the template record's and its snapshot and worker the entry's (hash_mismatch
-#      otherwise, for each).
+#      otherwise, for each). copy_guard runs again on the copied record and manifest.
 #   5. microvm-worker -probe-restore DIR (the .copy- dir, or the snapshot in place) verifies every file
 #      in full and restores one VM from it, run with the worker defaults
 #      ($SBX_AGENT_BUNDLE/worker-defaults.env, when readable), the VMM settings sbx-worker@.service sets
@@ -1834,6 +1836,37 @@ snapshot_held() {
   return 1
 }
 
+# ca_fingerprint CRT -> the hex sha256 of the certificate's DER form, as install-host.sh's own
+# ca_fingerprint (and build-snapshot.sh's egress_ca_sha256) has it; fails when it cannot be read.
+ca_fingerprint() {
+  local der="$WORK/ca.der"
+  command -v openssl >/dev/null && openssl x509 -in "$1" -outform DER >"$der" 2>/dev/null &&
+    sha256sum "$der" | cut -d' ' -f1
+}
+
+# copy_guard RECORD MANIFEST: what install-host.sh --agent would refuse of this build on this host,
+# as "CODE<tab>REASON", nothing when it would install it; checked before a copy moves any bytes, so a
+# copy is held only where its worker can run. install-host.sh cannot be sourced (it runs on load), so
+# its check_snapshot_ca is mirrored here, kept in step by hand:
+# - this host's bounds (agent_guard): copy_failed, as a setting can change;
+# - with egress credentials on (the drop-in) and a record whose egress is not false (install-host.sh
+#   is run without --no-egress), the manifest's egress_ca_sha256 must be this host's CA's: each host
+#   generates its own, so a build of another host's CA is incompatible (it cannot run here until it
+#   is rebuilt against a CA the hosts share). No CA to read (or no openssl): copy_failed.
+copy_guard() {
+  local why want got crt
+  why="$(agent_guard "$1")"
+  [[ -z "$why" ]] || { printf 'copy_failed\t%s' "$why"; return 0; }
+  [[ -f "$(egress_dropin)" && "$(jq -r '.egress' "$1" 2>/dev/null)" != false ]] || return 0
+  crt="$(egress_ca)"
+  want="$([[ -f "$crt" ]] && ca_fingerprint "$crt")" || want=''
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] ||
+    { printf 'copy_failed\tegress credentials are on but the host CA %s cannot be read' "$crt"; return 0; }
+  got="$(jq -r '.egress_ca_sha256 | strings' "$2" 2>/dev/null)" || got=''
+  [[ "$got" == "sha256:$want" ]] ||
+    printf "incompatible\tthe snapshot does not trust this host's egress CA (its egress_ca_sha256 %s, this host's sha256:%s): it runs here only once rebuilt against an egress CA the hosts share" "${got:-none}" "$want"
+}
+
 copy_builds() {
   local b w snap size hex dist tmp name dest dir inplace free need rc why bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" copied=0
   local -a PROBE_ENV
@@ -1868,6 +1901,12 @@ copy_builds() {
     # An older build's flag parse would exit 2, read as hash_mismatch: tell it by the flag's name in
     # the binary (as install-host.sh tells SH_LEASE_TIMING support), before a multi-GiB copy.
     grep -qa -- '-probe-restore' "$bin" || { copy_report "$b" copy_failed 'microvm-worker has no -probe-restore (upgrade the host)' || :; continue; }
+    # What this host's install would refuse, before a multi-GiB copy (the dist copy's record and
+    # manifest; checked again on the copied ones below). One not there fails the copy below.
+    if [[ -f "$dist/template-record.json" && -f "$dist/manifest.json" ]]; then
+      why="$(copy_guard "$dist/template-record.json" "$dist/manifest.json")"
+      [[ -z "$why" ]] || { copy_report "$b" "${why%%$'\t'*}" "${why#*$'\t'}" || :; continue; }
+    fi
     free="$(free_gb)" need=$(((size + 1073741823) / 1073741824))
     if ((!inplace)) && { [[ -z "$free" ]] || ((free - need < SBX_DISK_FLOOR_GB)); }; then
       copy_report "$b" disk "free disk ${free:-?} GB less the copy's $need GB is below the floor $SBX_DISK_FLOOR_GB GB" || :
@@ -1905,6 +1944,11 @@ copy_builds() {
       ! jq -e --arg b "$b" --arg s "$snap" --arg w "$w" '.schema == "moca-sbx-template/1" and .manifest_hash == $b and .snapshot == $s and .worker == $w' \
         "$WORK/copy-record.json" >/dev/null 2>&1; then
       copy_fail "$b" "$snap" hash_mismatch "the dist copy of $snap is not build $b's (its manifest hash, or its record's schema, hash, snapshot or worker)" || :
+      continue
+    fi
+    why="$(copy_guard "$WORK/copy-record.json" "$dir/manifest.json")"
+    if [[ -n "$why" ]]; then
+      copy_fail "$b" "$snap" "${why%%$'\t'*}" "${why#*$'\t'}" || :
       continue
     fi
     if [[ -e "$SBX_SRV/templates/$name" ]]; then
