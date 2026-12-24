@@ -5528,7 +5528,9 @@ paths:
                       assigned, the control plane logs `copy not assigned` (the same line at most
                       hourly) and the next answer tries again. An assigned build is listed until
                       the host holds it, except after a `copy_failed`: never again after
-                      `incompatible`, and after any other code once 600 s have passed. A retired
+                      `incompatible`, and after any other code once its retry wait has passed:
+                      600 s after the first failure, doubling with each failure in a row, at most
+                      a day (and a `disk` failure only once the copy fits again). A retired
                       build is not listed. The agent copies it, verifies it against the build id,
                       probe-restores one VM from it, and holds it (lists it in `holds`), or reports
                       `copy_failed`. Absent when empty
@@ -5785,7 +5787,9 @@ paths:
           copy, for a registered build: stored on that host's assignment. `incompatible` (the
           probe restore failed on this host's CPU, KVM or VMM) is final: the copy is never listed
           to that host again, and that host is never issued the build's worker token. Any other
-          code is listed again 600 s after the report. The reason is kept to its first 1024
+          code is listed again after a retry wait: 600 s after the first failure, doubling with
+          each failure in a row (1200 s after the second, 2400 s after the third), at most a day;
+          the count starts again once the host holds the build. The reason is kept to its first 1024
           characters; the agent redacts it before it sends it.
 
         The snapshot name is not matched against anything: the copying host verifies the copy

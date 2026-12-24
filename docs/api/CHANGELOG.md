@@ -37,8 +37,10 @@ standby until a move names its host. Additive:
   entry: `publish` (`{template, buildId, worker}`) and `unpublish` (`{buildId, snapshot}`) to a
   build's builder, `copy` (`{template, buildId, worker, snapshot, sizeBytes}`) to a host assigned
   the copy. A copy is assigned only when it fits the host's disk with `SH_COPY_DISK_MARGIN_GB`
-  (default 10) to spare, and a failed one is listed again after 600 s, except `incompatible`,
-  never. A long-poll `version` covers the three lists when present.
+  (default 10) to spare, and a failed one is listed again after a retry wait, except
+  `incompatible`, never: 600 s after the first failure, doubling with each failure in a row, at
+  most a day (the count starts again once the host holds the build), and a `disk` failure only once
+  the copy fits again. A long-poll `version` covers the three lists when present.
 - `POST /v1/hosts/{host}/inventory` takes `limits.shared` (the host mounts the shared filesystem:
   only such a host is told to publish or copy) and a top-level `copying` (the build ids whose copy
   is in progress there: a published copy is not unpublished under a running copy, while that
