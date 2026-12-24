@@ -28,12 +28,14 @@ gone silent, with no live worker, is marked orphaned, waits `T_fence` and moves 
 that holds a verified copy. Additive:
 
 - New error code `host_unavailable`, `503` with Retry-After, on an activity token mint
-  (`POST /v1/sandboxes/{id}/token`), a sandbox or session create, and a template activation, while the build is orphaned on a lost host. It comes before every other answer about the build's worker, and no
-  lease is taken. The body has `readiness: unavailable`, `reason: host_unavailable`, and either
-  `until` (epoch seconds: when another host is due to take the build over) or `stuck` (why none
-  can: `no_report`, `incomplete`, `blocklist_off`, `fsync_not_below_timeout` or
-  `no_failover_target`). Retry-After is the seconds to `until` (at least 1) plus 30, or 30 with
-  `stuck`. A failed read of the build's ownership record there is `503 redis_unavailable`.
+  (`POST /v1/sandboxes/{id}/token`), a sandbox or session create, and a template activation,
+  while the build is orphaned on a lost host. It comes before every other answer about the build's
+  worker, and no lease is taken. The body has `readiness: unavailable`,
+  `reason: host_unavailable`, and either `until` (epoch seconds: when another host is due to take
+  the build over) or `stuck` (why none can: `no_report`, `incomplete`, `blocklist_off`,
+  `fsync_not_below_timeout` or `no_failover_target`). Retry-After is the seconds to `until` (at
+  least 1) plus 30, or 30 with `stuck`. A failed read of the build's ownership record there is
+  `503 redis_unavailable`.
 - New `readinessReason` `host_unavailable`: an orphaned build reads `unavailable` whatever
   placement and presence say, with the build's new `takeoverAt` (the body's `until`) or
   `takeoverStuck` (its `stuck`).
@@ -56,7 +58,8 @@ What clients should know:
   or why there is none. A client that treats every 503 as Redis down should branch on the code.
 - `takeoverAt` and `until` are an expectation: the move lands at the failover sweep's next tick
   (every 15 s) after it. For up to a minute after a control-plane start, readiness may not yet show
-  `host_unavailable` for a build marked before the start; the mint and the create still answer it.
+  `host_unavailable` for a build marked before the start; an activity mint or a create on a build
+  with no attached worker still answers it, and an activation always does.
 - A lease end reason a client does not know should be shown as it is: `host_moved` reaches only
   sessions of builds that moved.
 

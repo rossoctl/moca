@@ -295,7 +295,8 @@ before the `end` or the `error`. `state` is `start`, `end` (with an end `reason`
   The guest's state is gone with the old host. The workspace keeps every file as of the session's
   last lease end; what the lease's Execs wrote since then may be lost (only what the guest had
   already written back is there). A lease the same host's worker finds open at a restart ends
-  `worker_restart`, as does one opened by a worker that did not record its host.
+  `worker_restart`, as does one opened by a worker that did not record its host, and every lease a
+  worker finds when it cannot read its own hostname.
 - **A per-exec Exec never carries one.** A downgrade's `mode_change` end therefore comes back in the
   `set_mode` result's `status.pending`.
 

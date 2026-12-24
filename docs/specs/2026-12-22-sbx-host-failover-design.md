@@ -8,7 +8,7 @@ crash takeover (plan 4, §6.4, §7). Plan 4b is next: the maintenance drain (§6
 liveness frame (§6.4) and the agent's mount recovery (§6.7).
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
-when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s since v0.10); and an fsync that
+when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s at v0.10, 220 s since v0.13); and an fsync that
 spans an eviction can report success for lost data, so a bound on it is added (§6.7).
 v0.3 answers the design review: the fencing timeouts are filesystem-wide and read with moca's own
 credential (§6.4); the epoch check fails closed and failover waits for every relay to carry it
@@ -127,7 +127,20 @@ should run on another host, against the same files.
    60 s and at the next 15 s sweep, so `orphanAt` comes up to about 75 s after the power-off; the
    move lands at the sweep after `orphanAt + T_fence`, up to 15 s later, and the new host's wanted
    pass follows. At the default that is about 435 s before the new host starts the worker, leaving
-   about 15 s of the 7 minutes 30 seconds; the live acceptance run measures it.
+   about 15 s of the 7 minutes 30 seconds.
+
+   **Open decision (for the operator and the maintainer): acceptance 1 is at risk as built.** The
+   15 s left at the 330 s default does not count the client: `mocactl` sleeps the Retry-After,
+   which is the seconds to `until` plus 30, so its first retry comes about 30 s after the takeover
+   is due, and it then waits for a cold restore. So at the default the 7 minutes 30 seconds is more
+   likely missed than met. The numbers stand until one of these is chosen:
+   - grow the budget to fit the as-built steps and the client's retry;
+   - drop the default `T_fence` to the 220 s target once a frozen-client run confirms `T_ceph`
+     (§6.4, §9);
+   - have `mocactl` retry at `until` rather than at `until` plus 30.
+
+   The live acceptance run measures it.
+
 2. **Crash mid-exec.** As 1, but A dies during an exec that is writing. That exec is reported
    failed. The next exec on B sees a consistent filesystem (ext4 replayed its journal): every exec
    that finished before the crash is there; the interrupted one's writes may be partly there.
@@ -606,8 +619,8 @@ term; `blocklist_off`; `fsync_not_below_timeout`: a host's `T_fsync` is not belo
 carries a fence block; a shared host's report without its block reads as unknown terms, never as
 none, so a later inventory that lost the block can't erase a larger term reported before.
 
-While a build waits, a token mint, a sandbox or session create and a template activation answer
-`503 host_unavailable` (`readiness: unavailable`, `reason: host_unavailable`), before every other
+While a build waits, an activity token mint, a sandbox or session create and a template activation
+answer `503 host_unavailable` (`readiness: unavailable`, `reason: host_unavailable`), before every other
 answer about the build's worker (a placement failure of the lost host, the presence shortcut, a
 first-use lease), and take no lease, which would point placement at the lost host. The body carries
 `until` (epoch s: `orphanAt + T_fence`) or `stuck` (the reason above). `Retry-After` is the seconds
@@ -630,8 +643,8 @@ notices the detach (at most `T_detect` after it) and once its in-flight Execs' f
 or timed out (`T_fsync`), and stops writing within `T_flush`, all before `T_fence`. If A kept the
 relay longer than CephFS, it self-fences on the storage probe and detaches, and the MDS's last
 contact came before that. The margin covers clock and probe jitter. It is not what the argument
-rests on. Failover needs `mds_session_blocklist_on_timeout` on. A host that reports it off gets no
-failover.
+rests on. Failover needs `mds_session_blocklist_on_timeout` on. A host that reports it off turns
+failover off for the whole deployment: no build anywhere moves.
 
 **Open risk: a host that keeps CephFS but loses both the relay and the control plane.** After a
 `syncfs` that times out at its `T_flush` bound, the kernel keeps writing the dirty pages back. That
@@ -656,7 +669,9 @@ its inventory's `fence` block beside the worker's own terms (`selfFenceS`, `fsyn
 `flushS`), which `microvm-worker -fence-times` prints from the settings and constants the worker
 runs with; the agent takes each term's largest over a run with the bundle's worker defaults and one
 per installed worker env, and any run that fails leaves all four out. A host that hasn't set all
-three Ceph settings, or whose worker terms it couldn't read, gets no failover.
+three Ceph settings, or whose worker terms it couldn't read, turns failover off for the whole
+deployment, since `T_fence` is the largest over every host's last report and one unknown term
+leaves it unknown: no build anywhere moves, not only that host's.
 
 **The control plane retains each host's last report, in Redis** (v0.13): the hash
 `sbx:host-fence`, one field per host holding its last inventory time, `shared` and fence block,
@@ -797,7 +812,7 @@ processes at level 2. There is no drain yet (plan 4b), so no notice promises eve
 | `SH_WORKER_SELF_FENCE_SECONDS`  | worker (`T_self`)                                | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                                                                                                               |
 | `T_detect`                      | worker (constant)                                | 40                  | How long after the relay the worker can notice its stream is dead: its gRPC keepalive, 30 s + 10 s (`remote-worker/internal/session/dial.go`). Not a setting (§6.4)                                                                                                                              |
 | `T_flush`                       | worker (constant)                                | 60                  | How long the fence can still write once it starts: the pool close and the `syncfs`, 30 s each (`fenceCloseBound`). Not a setting (§6.4)                                                                                                                                                          |
-| `SH_EXEC_FSYNC_SECONDS`         | worker (`T_fsync`)                               | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and the control plane gives no failover to a host whose bound is not below it                                                                                     |
+| `SH_EXEC_FSYNC_SECONDS`         | worker (`T_fsync`)                               | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and one host whose bound is not below it turns failover off for the whole deployment                                                                              |
 
 `T_detect` and `T_flush` are constants of the worker build. The host agent reports them with
 `T_self`, `T_fsync` and the Ceph settings (`microvm-worker -fence-times` for the worker's four), and
@@ -882,7 +897,7 @@ Copying runs at about 300 MiB/s. **Sizing rule:** copy time is linear in a build
 which is its memfile (the guest's RAM) plus a rootfs and kernel that don't grow with RAM (about
 3.7 GiB for this template). A 16 GiB build is about 20 GiB on disk: about 70 s per host at this
 rate, and that much disk per host. Eager copying at registration (§5) keeps the copy out of every
-takeover window whatever the build's size. Without it, a large build's copy would not fit the 190 s
+takeover window whatever the build's size. Without it, a large build's copy would not fit the 220 s
 target.
 
 ### 9.3 Bind-mounted workspace and fsync cost, 2026-12-22

@@ -5130,7 +5130,7 @@ paths:
                       minimum: 0
                       description: |
                         T_fsync, the worker's SH_EXEC_FSYNC_SECONDS (default 30); must be below
-                        sessionTimeoutS, or no failover
+                        sessionTimeoutS, or no build anywhere fails over
                     detectS:
                       type: number
                       minimum: 0

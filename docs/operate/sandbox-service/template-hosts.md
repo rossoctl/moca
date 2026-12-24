@@ -793,13 +793,32 @@ A build that cannot move stays orphaned, with a reason:
 A host with no stored report at all, or a malformed one, is unknown: its builds get no decision,
 and it is never read as silent.
 
+One host can block every move: the fence is computed over every host's last report, so a shared
+host missing a term, reporting the blocklist off or an `fsyncS` not below its `sessionTimeoutS`
+holds every orphaned build at that reason. The sweep's `cannot fail over: <reason>` line names the
+reason, not the host. A malformed record is named in `host fence record malformed: <hosts>`; for
+the other reasons, read the stored reports and find the host whose record lacks a term or breaks a
+rule, then its agent's `fence terms: ...` error lines (`journalctl -u sbx-host-agent`):
+
+```bash
+kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGETALL sbx:host-fence |
+  paste - - | jq -rR 'split("\t") | .[0] as $h | (.[1] | fromjson) as $r
+    | select($r.shared or $r.fence) | ($r.fence // {}) as $f
+    | select(([$f.sessionTimeoutS, $f.sessionAutocloseS, $f.blocklistOnTimeout, $f.selfFenceS,
+        $f.fsyncS, $f.detectS, $f.flushS] | any(. == null)) or $f.blocklistOnTimeout == false
+        or $f.fsyncS >= $f.sessionTimeoutS) | "\($h) \($r.fence // "no fence block")"'
+```
+
 ### What a user sees
 
-While a build waits, a token mint, a sandbox or session create and a template activation answer
+While a build waits, an activity token mint (an `exec`'s; a mint for `sbx get`, `env` or `rm` is
+not refused), a sandbox or session create and a template activation answer
 `503 host_unavailable` with Retry-After, ahead of every other answer about the worker, and take no
 lease. The body carries `until` (epoch seconds, when another host is due to take the build over)
 or `stuck` (one of the reasons above). `mocactl sbx exec` waits on it within its usual 10 minutes,
-printing `the sandbox's host is unavailable; another host is due to take it over at <time>`, or
+printing `the sandbox's host is unavailable; another host is due to take it over at <time>`; once
+that time has passed, `the sandbox's host is unavailable; its takeover by another host, due at
+<time>, is overdue` (the move lands at the next sweep); or
 `..., and no other host can take it over yet: <why>`. The build's readiness reads `unavailable`
 with `readinessReason: host_unavailable` and `takeoverAt` or `takeoverStuck`; for up to a minute
 after a control-plane start it may not show yet, while a mint or create on a build with no
@@ -820,8 +839,9 @@ The control plane (`kubectl logs deployment/moca-control-plane -c control-plane 
 - `failover: build <id> moved from <host> to <host> at epoch <n> after <s> s`: the move, counted
   from the mark; an audit entry `decision: build_moved` (with `buildId`, `host`, `fromHost`,
   `ownerEpoch`) goes to the log and the `sh:cp:audit` stream.
-- `failover: build <id> no longer orphaned (owner <host>)`: the owner reported again, or a worker
-  re-attached.
+- `failover: build <id> no longer orphaned (owner <host>)`: the owner reported again (or stopped
+  reporting `limits.shared`). A worker's re-attach clears the mark itself, with its live write, so
+  it logs no such line unless the sweep read the mark just before the write.
 - `failover: build <id> not moved: its orphan mark was cleared since it was read; the wait starts
 again`, and `... move to <host> answered <live|stale|missing>; retrying next tick`: a race with a
   re-attach or another replica, settled on the record.
@@ -848,11 +868,13 @@ kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGET sbx:build-owner <build 
 - **Remove `SBX_SHARED` from an agent only after its shared workers are gone.** The host's next
   inventory is not shared, so its workers' terms stop counting in `T_fence` and its builds are no
   longer orphaned, while workers still running on the shared root keep writing there.
-- **A retired host's malformed `sbx:host-fence` record keeps failover off** (`incomplete`) until you
-  delete it: `redis-cli HDEL sbx:host-fence <host>`. A live host rewrites its own at its next
-  inventory.
-- **One bad worker env file drops failover for its whole host**: the agent reports none of the
-  worker terms, not the terms of the other workers.
+- **A retired host's record keeps failover off** (`incomplete`) when it is malformed, or when it is
+  well formed but says `shared` without a full `fence` block (its last report came from an older
+  agent, or lacked a term). It stays until you delete it: `redis-cli HDEL sbx:host-fence <host>`.
+  A live host rewrites its own at its next inventory.
+- **One bad worker env file turns failover off for the whole deployment**: the agent then reports
+  none of its host's worker terms, not the terms of the other workers, and `T_fence` is the largest
+  over every host's report, so one unknown term blocks every move, not only that host's builds.
 - **The agent reads only `SH_WORKER_SELF_FENCE_SECONDS=` and `SH_EXEC_FSYNC_SECONDS=` lines that
   start at the line's first character.** A line with leading spaces is skipped, so the run uses
   the default: write the two without indentation.
