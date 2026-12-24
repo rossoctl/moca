@@ -82,6 +82,7 @@ interface Candidate {
  * most-recent-first); between holders, the fewest, then the most recent pick, then the host id
  * (decision 2). A build that fits on no holder even with every candidate stopped is not waiting
  * (decision 3). The room a waiting build takes, and what its asks free, carry to the next one.
+ * `pins`: place()'s, so a pinned build is considered on its pin alone.
  */
 export function planPreemption(
   docs: TemplateDoc[],
@@ -89,6 +90,7 @@ export function planPreemption(
   p: Placement,
   nowS: number,
   inp: PreemptInputs,
+  pins?: ReadonlyMap<string, string>,
 ): void {
   p.waiting.clear();
   p.preempt.clear();
@@ -191,6 +193,9 @@ export function planPreemption(
     for (const room of [...rooms.values()].sort((a, b) => (a.h.id < b.h.id ? -1 : 1))) {
       const { h } = room;
       if (h.holds[build.buildId] === undefined) continue;
+      // place()'s pin: room made on any other holder could never place it.
+      const pin = pins?.get(build.buildId);
+      if (pin !== undefined && h.id !== pin) continue;
       if ((h.memory?.memfileMismatch ?? []).includes(build.buildId)) continue;
       const pick = fewest(
         room.cands.filter((c) => !taken.has(c.worker)),

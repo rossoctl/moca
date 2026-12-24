@@ -99,6 +99,14 @@ grep -q 'no snapshot' "$TMP/out" || fail 'missing-snapshot refusal does not say 
 b="$(bundle sbx_bad)"; sed -i.bak 's/^SANDBOX_TOKEN=.*/SANDBOX_TOKEN=short/' "$b/worker.env"
 ! bash "$INSTALL" "$b" --snapshot default >"$TMP/out" 2>&1 || fail 'accepted a malformed token'
 ! grep -q 'short' "$TMP/out" || fail 'the refusal printed the token value'
+# The worker id probe is reserved: its slice, sbx.slice/sbx-probe.slice, is the host agent's copy
+# probe's. Refused, naming the slice, before systemd is touched; --uninstall probe too.
+: >"$MOCK_LOG"
+! bash "$INSTALL" "$(bundle probe)" --snapshot default >"$TMP/out" 2>&1 || fail 'installed a worker with the reserved id probe'
+grep -q 'sbx.slice/sbx-probe.slice' "$TMP/out" || fail 'the refusal of worker id probe does not name the probe slice'
+! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing worker id probe'
+! bash "$INSTALL" --uninstall probe >"$TMP/out" 2>&1 || fail 'uninstalled the reserved worker id probe'
+grep -q 'sbx-probe.slice' "$TMP/out" || fail 'the --uninstall refusal of probe does not name the probe slice'
 for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_IDLE_CEILING_S=30m' 'SH_LEASE_IDLE_CEILING_S=1.5' 'SH_LEASE_IDLE_CEILING_S=0' 'SH_LEASE_IDLE_CEILING_S=299' 'SH_LEASE_IDLE_CEILING_S=86401' 'SH_LEASE_IDLE_CEILING_S= ' \
   'SH_LEASE_CACHE_DROP_S=30s' 'SH_LEASE_CACHE_DROP_S=-1' 'SH_LEASE_CACHE_DROP_S=030' 'SH_LEASE_CACHE_DROP_S=86401' 'SH_LEASE_CACHE_DROP_S= ' \

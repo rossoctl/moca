@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -403,10 +404,28 @@ func (p *pool) Probe(ctx context.Context) error {
 	//
 	// Armed off p.clk, not context.WithTimeout, for the same reason everything else
 	// in this package takes a Clock: a test must be able to drive this expiry.
+	//
+	// Each failure is marked by what it says (ErrProbeSnapshot, ErrProbeDeadline): the
+	// worker's start fails either way, but -probe-restore bars a copied build from this host
+	// only for a failure the snapshot is to blame for.
+	parentCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tm := p.clk.AfterFunc(probeTimeout, cancel)
+	var expired atomic.Bool
+	tm := p.clk.AfterFunc(probeTimeout, func() { expired.Store(true); cancel() })
 	defer tm.Stop()
+	// fail marks err: ErrProbeDeadline once the deadline has run out, whatever failed;
+	// ErrProbeSnapshot when the snapshot is to blame (snap) and neither the deadline nor the
+	// caller ended the probe; else unmarked.
+	fail := func(err error, snap bool) error {
+		switch {
+		case expired.Load():
+			return &markedError{err: fmt.Errorf("%w (its deadline of %s ran out)", err, probeTimeout), mark: ErrProbeDeadline}
+		case snap && parentCtx.Err() == nil:
+			return &markedError{err: err, mark: ErrProbeSnapshot}
+		}
+		return err
+	}
 
 	p.mu.Lock()
 	if p.closed {
@@ -427,7 +446,8 @@ func (p *pool) Probe(ctx context.Context) error {
 
 	vm, err := p.warm(ctx, probeKey, dir, id)
 	if err != nil {
-		return fmt.Errorf("startup probe: could not restore a VM: %w", err)
+		// Only the snapshot's load is the snapshot's: the rest of a restore is this host's setup.
+		return fail(fmt.Errorf("startup probe: could not restore a VM: %w", err), errors.Is(err, ErrSnapshotLoad))
 	}
 	defer func() {
 		if err := vm.Destroy(); err != nil {
@@ -436,14 +456,14 @@ func (p *pool) Probe(ctx context.Context) error {
 		_ = removeWorkspace(dir)
 	}()
 	if err := vm.Resume(ctx); err != nil {
-		return fmt.Errorf("startup probe: could not resume: %w", err)
+		return fail(fmt.Errorf("startup probe: could not resume: %w", err), true)
 	}
 	res, err := vm.Run(ctx, Command{Command: "true", TimeoutS: probeCommandTimeoutS, CapBytes: OutputCapBytes}, discardingSink{})
 	if err != nil {
-		return fmt.Errorf("startup probe: guest did not answer: %w", err)
+		return fail(fmt.Errorf("startup probe: guest did not answer: %w", err), true)
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("startup probe: `true` exited %d in the guest", res.ExitCode)
+		return fail(fmt.Errorf("startup probe: `true` exited %d in the guest", res.ExitCode), true)
 	}
 	return nil
 }

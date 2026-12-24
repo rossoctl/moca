@@ -701,6 +701,14 @@ func (l *firecrackerLauncher) Restore(ctx context.Context, req RestoreRequest) (
 	// uses it here instead of trying to guess or fix up the recorded path.
 	fc.setVsockOverride(vsockRelPath)
 	if err := fc.LoadSnapshot(ctx, filepath.Join("/", fileVMState), filepath.Join("/", fileMemory)); err != nil {
+		// Firecracker's own refusal of the load (a fault_message) is marked as the snapshot's,
+		// unlike every failure above (the host's setup) and unlike a transport error (no answer: a
+		// VMM the host killed, a cgroup or OOM kill): -probe-restore bars a build from a host only
+		// for a marked one (ErrSnapshotLoad).
+		var refusal *fcRefusal
+		if errors.As(err, &refusal) {
+			err = MarkSnapshotLoad(err)
+		}
 		return nil, errors.Join(fmt.Errorf("firecracker: restore %s: load snapshot: %w", req.ID, err), cleanup())
 	}
 

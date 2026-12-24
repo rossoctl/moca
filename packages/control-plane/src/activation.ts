@@ -404,7 +404,10 @@ export function runningOnHosts(docs: TemplateDoc[], hosts: HostView[]): RunningO
  * and paid for: no start at all (§6.5), and no displacement for it; any other goes to a holder
  * under its activeLimit, the one that fits without displacing a graced build first, then the
  * lowest count, then by id. A build no host holds is `not_held`; one whose every holder is full is
- * `no_slot`.
+ * `no_slot`. `pins` (host failover §6.2, pinsOf): build id to the one host it may be placed on,
+ * its owner else its builder; a pinned build's only holder is its pin, when that host holds it,
+ * so one whose pin does not hold it (or is not among `hosts`) is `not_held`. Unpinned builds, and
+ * every build with no `pins`, are placed on any holder.
  *
  * A host that reports its memory figures must also have room for a build it does not run yet:
  *   pending  = Σ cost(placed here this pass, its worker not running yet; or running by an attached
@@ -441,6 +444,7 @@ export function place(
   hosts: HostView[],
   nowS: number,
   busy: ReadonlySet<string> = new Set(),
+  pins?: ReadonlyMap<string, string>,
 ): Placement {
   const placed = new Map<string, string>();
   const unplaced = new Map<string, Unplaced>();
@@ -508,6 +512,10 @@ export function place(
     for (const d of docs) {
       for (const b of d.builds) {
         if (taken.has(b.buildId) || h.holds[b.buildId] === undefined) continue;
+        // A pinned build is graced only on its pin, as it is placed only there (below): a host
+        // running it from a copy keeps it no longer than its lease.
+        const pin = pins?.get(b.buildId);
+        if (pin !== undefined && h.id !== pin) continue;
         if (b.worker === '' || !runningBuilds.get(h.id)!.has(b.buildId) || busy.has(b.worker))
           continue;
         const until = graceUntil(b, g, nowS);
@@ -535,7 +543,12 @@ export function place(
     }
   };
   for (const { build } of wanted) {
-    const holders = hosts.filter((h) => h.holds[build.buildId] !== undefined);
+    // A pinned build's only holder is its pin, when that host holds it (not even a host running
+    // it elsewhere keeps it): the ownership record names where it runs.
+    const pin = pins?.get(build.buildId);
+    const holders = hosts.filter(
+      (h) => h.holds[build.buildId] !== undefined && (pin === undefined || h.id === pin),
+    );
     if (holders.length === 0) {
       unplaced.set(build.buildId, 'not_held');
       continue;

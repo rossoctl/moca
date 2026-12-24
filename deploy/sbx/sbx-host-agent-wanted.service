@@ -2,7 +2,8 @@
 # often, apart from builds (template lifecycle spec §6.3): one run reports the inventory, starts or
 # stops installed workers and removes retired builds (§6.1 step 7), and claims and builds nothing,
 # so an activation waits for this timer (15 s), not for a build poll that may take minutes. Same settings as sbx-host-agent.service; the
-# two never apply the wanted state at once (a lock in host-agent.sh).
+# two never apply the wanted state at once (a lock in host-agent.sh). It never publishes or copies a
+# distribution copy (host failover §5): sbx-host-agent.service does, outside that lock.
 # With SBX_AGENT_WANTED_WAIT_S set (host-agent.env, #1281), one run long-polls the wanted state for
 # SBX_AGENT_WANTED_LOOP_S (at most 240 s, under TimeoutStartSec), so an activation is applied when
 # the control plane answers, not at the next tick.

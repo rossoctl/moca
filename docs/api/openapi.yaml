@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.63.0
+  version: 1.64.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -847,7 +847,9 @@ components:
         ]
       description: |
         present only with readiness `unavailable` (1.12.0): why placement left the build waiting,
-        or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot;
+        or (1.43.0) why its host can't start its worker. `not_held` no host holds its snapshot,
+        or (1.64.0) the host the build is pinned to (its owner, else its builder) does not hold it,
+        though another host may;
         `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
         memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
         brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
@@ -4271,7 +4273,8 @@ paths:
         Template lifecycle spec §6.3. Body `{tag?, build?, leaseSeconds?}`: the build by tag
         (default `default`) or `build`, its build id or (1.52.0) the `b-<26 hex>` handle its create
         answered, as on the build routes; the lease 60-86400 s (default the largest
-        `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400, else 3600), renewed by calling again, without limit.
+        `idleLimitSeconds` of the hosts that hold it, clamped to 60-86400, else 3600; since 1.64.0 a
+        build pinned to a host takes its pin's alone), renewed by calling again, without limit.
         A build is wanted running only while a lease stands, and a leased build is never evicted,
         except (1.48.0) an idle personal build's worker stopped to make room for a system-wide one
         (below).
@@ -5017,6 +5020,15 @@ paths:
         is not a git tree; a value that does not match the pattern is dropped. The control plane
         shows it beside each host so a control plane / backend version skew is a query. A control
         plane before 1.60.0 ignores it.
+
+        `limits.shared` and `copying` (1.64.0, host failover design §5) are optional.
+        `limits.shared: true` says the host mounts the shared filesystem (the agent's `SBX_SHARED`):
+        only such a host is told to publish the builds it built and to copy others' published
+        builds; absent (an older agent) or anything but `true` reads `false`, and the host gets
+        neither list (its earlier copy assignments are kept). `copying` lists the build ids whose
+        copy is in progress on the host: a build's published copy is not unpublished while any host
+        assigned its copy lists it there, or has sent no inventory since the control plane started.
+        A malformed entry is dropped. A control plane before 1.64.0 ignores both.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5034,6 +5046,13 @@ paths:
                     1.60.0, optional: the moca commit the reporting agent is (the checkout its
                     units run, $SBX_SRV/src by default). Absent from an older agent; a non-sha
                     value is dropped
+                copying:
+                  type: array
+                  items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                  description: |
+                    1.64.0, optional: the build ids this host is copying now, from before a copy
+                    starts until it is held or its failure is reported; empty when none. Absent
+                    from an older agent
                 holds:
                   type: array
                   items:
@@ -5085,6 +5104,13 @@ paths:
                         control plane may ask this host to stop idle personal workers to make
                         room for a system-wide build; absent (an older agent) reads false, and no
                         worker on the host is ever asked
+                    shared:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.64.0: the host mounts the shared filesystem (`SBX_SHARED`), so it
+                        publishes the builds it built and copies others'; absent (an older agent)
+                        or anything but `true` reads false, and the host is listed neither
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -5340,6 +5366,12 @@ paths:
         with the state and its version (the same version if nothing changed). The host stays
         outbound-only: it holds one request instead of polling. Without `wait` the answer is as
         before, at once and with no `version`, so an older agent is unaffected.
+
+        Distribution (1.64.0, host failover design §5): `publish`, `copy` and `unpublish`, each
+        only when it has an entry. `publish` and `copy` go only to a host whose last inventory
+        says `limits.shared: true`; `unpublish` goes to a build's builder whatever it says (an agent
+        without `SBX_SHARED` logs it and deletes nothing, until it has it). The agent reports what
+        it did to hostDistributionReport. See each property for its rule.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5393,9 +5425,10 @@ paths:
                     pattern: '^w1:[0-9a-f]{32}$'
                     description: |
                       1.54.0 (#1281), only when the request names `wait`: a digest of `run`, `stop`,
-                      `remove`, `preempt`, `starting` and `graced` (not `egressSids`), for the next
-                      read's `since`. Absent from a control plane before 1.54.0: the agent then
-                      polls on its timer.
+                      `remove`, `preempt`, `starting` and `graced` (not `egressSids`), and (1.64.0)
+                      `publish`, `copy` and `unpublish` when present, for the next read's `since`.
+                      Absent from a control plane before 1.54.0: the agent then polls on its
+                      timer.
                   egressSids:
                     type: array
                     items: { type: string }
@@ -5453,6 +5486,77 @@ paths:
                       wait (mintSandboxToken), not a token. An agent that ignores this list (an
                       older one, which does not report `limits.preempt`) is never sent an entry.
                       Absent from a control plane before 1.48.0.
+                  publish:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId, worker]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                        worker: { type: string }
+                    description: |
+                      1.64.0 (host failover design §5): the registered, host-managed builds this
+                      host built and holds that have no published copy yet, one entry per build
+                      id. The agent finds the snapshot from its own template record of that build
+                      and worker (no snapshot name is sent), copies it to the shared filesystem
+                      and reports `published` with its size. Absent when empty
+                  copy:
+                    type: array
+                    items:
+                      type: object
+                      required: [template, buildId, worker, snapshot, sizeBytes]
+                      properties:
+                        template: { type: string }
+                        buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                        worker: { type: string }
+                        snapshot:
+                          type: string
+                          description: the published copy's directory, as its builder reported it
+                        sizeBytes:
+                          { type: integer, description: its size, as its builder reported it }
+                    description: |
+                      1.64.0 (host failover design §5): the published, registered, host-managed
+                      builds this host is assigned to copy, for a host that did not build them, does
+                      not hold them, and whose inventory is fresh. A build with no assignment for
+                      the host is assigned (the control plane's own record, written before it is
+                      listed) only when the copy fits: `diskFreeGb` less its pending copies (the
+                      registered builds assigned to it that it does not hold yet and that will
+                      land on disk once listed, now or after their retry wait: no failure recorded,
+                      or a `copy_failed` or `hash_mismatch` not reported `inPlace`; a `disk`
+                      failure once it is listed again; plus those assigned to it earlier in the
+                      same answer; never a `refused` one, which the host refuses again before any
+                      bytes move),
+                      less the build's size in GiB (rounded up), less
+                      SH_COPY_DISK_MARGIN_GB (default 10), is at least its `diskFloorGb`, both from
+                      its last inventory. A copy never evicts anything: one that does not fit is not
+                      assigned, the control plane logs `copy not assigned` (the same line at most
+                      hourly) and the next answer tries again. An assigned build is listed until
+                      the host holds it, except after a `copy_failed`: never again after
+                      `incompatible`, and after any other code once its retry wait has passed:
+                      600 s after the first failure, doubling with each failure in a row, at most
+                      a day (and a `disk` failure only once the copy fits again). A retired
+                      build is not listed. The agent copies it, verifies it against the build id,
+                      probe-restores one VM from it, and holds it (lists it in `holds`), or reports
+                      `copy_failed`. Absent when empty
+                  unpublish:
+                    type: array
+                    items:
+                      type: object
+                      required: [buildId, snapshot]
+                      properties:
+                        buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                        snapshot: { type: string, description: the published copy's directory }
+                    description: |
+                      1.64.0 (host failover design §5), to the builder: the retired, host-managed
+                      builds with a published copy that no host holds (by every host's last
+                      inventory, a stale one included), that no registered build shares the build
+                      id of, and that no host assigned the copy may be copying (its last inventory,
+                      at most 360 s old, lists it in `copying`, or it has sent none in the 360 s
+                      since the control plane started; a host whose copy ended `incompatible` is not
+                      waited for). The
+                      agent deletes the copy, after checking its template record is the named
+                      build's, and reports `unpublished`. Absent when empty
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -5596,7 +5700,7 @@ paths:
   /v1/hosts/{host}/workers/{worker}/token:
     post:
       operationId: hostWorkerToken
-      summary: A worker token for a store build's worker, issued only to the host that built it and still holds it
+      summary: A worker token for a store build's worker, issued only to a host that built it or was assigned its copy, and holds it
       description: |
         1.44.0, self-serve templates design §3.2. The host's own bearer; no body. The answer is a
         `moca-worker+jwt` signed with the sandbox signing key: it admits one worker id to the relay
@@ -5612,12 +5716,17 @@ paths:
         `sbx_<template id, - as _>_<the first 12 hex after the handle's "b-">`), so a build with an
         image-digest worker id gets none. The calling host is the one that built it (the build's
         claim, the control plane's own record: listing another host's build in an inventory gets
-        nothing). And the host still holds it: its last inventory lists it, or it reported the
-        build `built` after that inventory (times are whole seconds: a build reported built in the
-        same second as the last inventory counts as built after it). A host that has sent no inventory since the control
-        plane started counts as not holding it, until its next inventory. (1.63.0, host failover
-        design §6.2) And the build's ownership record names this host: the route writes
-        `{host: <this host>, epoch: 0}` when the build has none, and the token then carries the
+        nothing). Or (1.64.0, host failover design §5) the control plane assigned the calling host
+        the build's copy (its own record, as the claim is), and that host has not reported the copy
+        `incompatible`: an earlier failure of any other code is kept after a retry that succeeds,
+        and does not refuse. And the host still holds it: its last inventory lists it, or, for the
+        builder only, it reported the build `built` after that inventory (times are whole seconds:
+        a build reported built in the same second as the last inventory counts as built after it).
+        A host that has sent no inventory since the control plane started counts as not holding
+        it, until its next inventory. (1.63.0, host failover design §6.2) And the build's ownership
+        record names this host: for the builder the route writes `{host: <this host>, epoch: 0}`
+        when the build has none; for an assigned host it never writes one, so with no record, or
+        one naming another host, it is refused (until a move names it). The token then carries the
         record's epoch as a further claim, `epoch`, which a relay with `SH_FAILOVER=1` checks at
         attach.
 
@@ -5645,9 +5754,11 @@ paths:
             `worker_tokens_off`: this control plane does not issue worker tokens (`SH_WORKER_TOKENS`
             is off, or the profile has no sandbox service). `forbidden`: the worker id does not have
             the template-worker shape, is a declared template's worker, or is not named from its
-            build's handle (`W.id`); this host did not build it; or this host's last inventory does
-            not hold it (or it has sent none); or (1.63.0) the build's ownership record names
-            another host ("this host does not own this build"). (1.47.0) An agent refused `forbidden` reports the build
+            build's handle (`W.id`); this host did not build it and was not assigned its copy, or
+            reported that copy `incompatible` (1.64.0: "this host did not build this build and was
+            not assigned a copy"); or this host's last inventory does not hold it (or it has sent
+            none); or (1.63.0) the build's ownership record names another host, or (1.64.0, an
+            assigned host) the build has none ("this host does not own this build"). (1.47.0) An agent refused `forbidden` reports the build
             `refused` with code `not_agent_installable` and this answer's message, and asks again
             no sooner than 5 minutes after
           content:
@@ -5655,6 +5766,134 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`unknown_build`: no registered, host-managed build has this worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/distribution:
+    post:
+      operationId: hostDistributionReport
+      summary: A host agent reports a build's distribution copy published or unpublished, or its own copy failed
+      description: |
+        1.64.0, host failover design §5. The host's own bearer. A build is built and sealed on one
+        host, which publishes the sealed snapshot to the shared filesystem, and every other host
+        that mounts it copies it, verifies it and probe-restores it before it holds it. The wanted
+        answer (hostWanted `publish`, `copy`, `unpublish`) says what to do; this route is how the
+        host says what it did. Each report names a host-managed build by its build id (its
+        manifest hash):
+
+        - `published` (`snapshot`, `sizeBytes`), from the host that built the build (its claim, the
+          control plane's own record), for a registered build: the control plane keeps the
+          published copy (its snapshot directory's name and size), and lists the build in other
+          hosts' `copy`. A repeat updates the size and time.
+        - `unpublished`, from the build's builder, for a registered or retired build with a
+          published copy: the copy is forgotten. When a retired build and its registered rebuild
+          share the build id, it acts on the retired one.
+        - `copy_failed` (`code`, `reason`, optional `inPlace`), from a host the control plane
+          assigned the build's copy, for a registered build: stored on that host's assignment.
+          `refused` and a failure `inPlace` are not counted as a pending copy on its disk. `incompatible` (the
+          probe restore failed on this host's CPU, KVM or VMM) is final: the copy is never listed
+          to that host again, and that host is never issued the build's worker token. Any other
+          code is listed again after a retry wait: 600 s after the first failure, doubling with
+          each failure in a row (1200 s after the second, 2400 s after the third), at most a day;
+          the count starts again once the host holds the build. A `disk` failure is listed again
+          only once its wait is over and the copy fits the host's disk again (hostWanted `copy`). The reason is kept to its first 1024
+          characters; the agent redacts it before it sends it.
+
+        The snapshot name is not matched against anything: the copying host verifies the copy
+        against the build id, so a wrong name can only make a copy fail. Each report is one catalog
+        update, under the same lock as the wanted pass's copy assignment, so an assignment and its
+        failure never cross. No provenance record: distribution moves bytes, it is not a lifecycle
+        event. A control plane before 1.64.0 has no such route (404), and its wanted answer lists
+        nothing to publish or copy.
+      security: [{ hostToken: [] }]
+      parameters:
+        - { name: host, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [event, buildId, snapshot, sizeBytes]
+                  properties:
+                    event: { type: string, enum: [published] }
+                    buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                    snapshot:
+                      type: string
+                      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$'
+                      description: the published copy's directory under `$SBX_SHARED/dist/`
+                    sizeBytes:
+                      type: integer
+                      minimum: 1
+                      description: |
+                        the bytes of the sealed snapshot's files and of the copy's template record;
+                        the copy's disk rule (hostWanted `copy`) reads it
+                - type: object
+                  required: [event, buildId, code, reason]
+                  properties:
+                    event: { type: string, enum: [copy_failed] }
+                    buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                    code:
+                      type: string
+                      enum: [incompatible, hash_mismatch, copy_failed, disk, refused]
+                      description: |
+                        `incompatible`: the probe restore failed on this host (final);
+                        `hash_mismatch`: the copy does not verify against the build id;
+                        `copy_failed`: the copy itself, or a host problem, once bytes moved;
+                        `disk`: no room; `refused`: this host refuses the build before it can
+                        land, and will until the host or the build changes (its install bounds
+                        or egress CA, a name taken there, a worker without `-probe-restore`, an
+                        instance type it cannot prove). Retried, but never counted as a pending
+                        copy on the host's disk
+                    inPlace:
+                      type: boolean
+                      description: |
+                        true when the host probed a snapshot directory already there rather than
+                        copying it: its retry moves no bytes, so it is not a pending copy. Absent
+                        is false
+                    reason:
+                      type: string
+                      minLength: 1
+                      description: why, as the agent saw it; kept to its first 1024 characters
+                - type: object
+                  required: [event, buildId]
+                  properties:
+                    event: { type: string, enum: [unpublished] }
+                    buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+      responses:
+        '200':
+          description: the report was recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recorded]
+                properties:
+                  recorded: { type: string, enum: [published, copy_failed, unpublished] }
+        '400':
+          description: |
+            `invalid_request`: an unknown event, or a field the event needs missing or malformed
+            (`buildId` not `sha256:<64 hex>`; `snapshot` not one directory name; `sizeBytes` not a
+            positive whole number; `code` not one of the five; an empty `reason`; `inPlace` not a
+            boolean)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `forbidden`: `published` or `unpublished` from a host that did not build the build
+            ("this host did not build this build"), or `copy_failed` from a host not assigned its
+            copy ("this host was not assigned a copy of this build")
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: |
+            `unknown_build`: no registered, host-managed build has this build id (for
+            `unpublished`, nor an ended one with a published copy). The agent takes it as final for a
+            `copy_failed`: the build retired meanwhile
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

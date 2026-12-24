@@ -29,6 +29,40 @@ var ErrWorkspaceSync = errors.New("workspace sync failed")
 // ErrClosed means the pool is shutting down.
 var ErrClosed = errors.New("vmpool: closed")
 
+// ErrSnapshotLoad marks a Restore failure in the snapshot's own load: Firecracker refusing
+// LoadSnapshot with a fault_message. Not a failure in the host's setup before it (the VM's
+// cgroup, its jail, the workspace image, the jailer and its API socket), nor a load with no
+// answer (a VMM the host killed mid-load). A launcher marks its load failure
+// with MarkSnapshotLoad; errors.Is matches the mark. Probe reads it (ErrProbeSnapshot).
+var ErrSnapshotLoad = errors.New("vmpool: snapshot load failed")
+
+// ErrProbeSnapshot marks a Probe failure the snapshot's restore on this host is to blame
+// for, within the probe's own deadline: its load (ErrSnapshotLoad), its resume, or the
+// guest's `true` (no answer, or a non-zero exit). Every other Probe failure is unmarked: the
+// pool closed, a restore's setup on the host (see ErrSnapshotLoad), or the probe's deadline
+// (ErrProbeDeadline), none of which says anything about the snapshot. -probe-restore maps
+// only a marked failure to "this snapshot does not restore here".
+var ErrProbeSnapshot = errors.New("vmpool: the snapshot did not restore and run")
+
+// ErrProbeDeadline marks a Probe that its own deadline (probeTimeout) ended, whatever it was
+// doing then: a busy host as much as a wedged guest, so never ErrProbeSnapshot.
+var ErrProbeDeadline = errors.New("vmpool: startup probe deadline ran out")
+
+// markedError is err, unchanged in its message, with mark added to what errors.Is matches.
+type markedError struct{ err, mark error }
+
+func (e *markedError) Error() string   { return e.err.Error() }
+func (e *markedError) Unwrap() []error { return []error{e.err, e.mark} }
+
+// MarkSnapshotLoad marks err as a failure of the snapshot's load (ErrSnapshotLoad), its
+// message unchanged. nil stays nil.
+func MarkSnapshotLoad(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &markedError{err: err, mark: ErrSnapshotLoad}
+}
+
 // ErrShortResponse means the guest closed, or the connection cut, before an explicit
 // End frame arrived. Spec §5.4: "A missing or short response is an ExecError, counted
 // — never coerced into a zero exit with truncated output." Firecracker documents vsock

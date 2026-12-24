@@ -839,6 +839,16 @@ export const ROUTES: readonly RouteSpec[] = [
     bodyRequired: false,
     operationId: 'hostWorkerToken',
   },
+  // Host failover §5: a build's distribution copy, published or removed by its builder, and a
+  // copy that failed on a host assigned it.
+  {
+    method: 'POST',
+    path: '/v1/hosts/{host}/distribution',
+    auth: 'host',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'hostDistributionReport',
+  },
   // Enrollment and roles through the API (member-handlers.ts): admin only, on both profiles as the
   // template routes; with no members store (no SH_PROVENANCE_DIR) they answer 400.
   {

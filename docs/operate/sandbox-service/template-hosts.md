@@ -27,6 +27,8 @@ users do is [Make a template from a container image](../../sandbox/how-to/templa
    `template-build.sh` on each with its gate record, and reports the result;
 3. starts and stops installed workers by the host's wanted state;
 4. removes the retired builds it is told to (worker and snapshot).
+5. on a host with `SBX_SHARED`, publishes the builds it built to the shared filesystem and copies
+   the ones other hosts published ([Distribution copies](#distribution-copies-publish-and-copy)).
 
 The control plane registers or rejects each build by policy
 ([Template policy](template-policy.md)); nobody approves it by hand.
@@ -541,6 +543,152 @@ reports `removed`. The template's provenance gains a `retire` record by `host:<i
   to revoke its relay token ([Templates](runbook.md#5-adding-updating-and-removing-a-template)).
 - `mocactl sbx templates retire ID --wait` returns once the worker has stopped and every holding
   host has removed it. A host that is down removes it at its next poll.
+
+## Distribution copies: publish and copy
+
+On a deployment whose hosts share a filesystem, a build is built and sealed on one host and copied
+to the others, so a build can later move to another host without being rebuilt (host failover
+design §5). It is off until a host's `host-agent.env` has an `SBX_SHARED=` line: the shared
+directory, mounted on every host that takes part (the same storage on each; the path may differ),
+on another filesystem than `/srv/sbx`. The agent refuses every run when `SBX_SHARED` is not an
+existing directory, or is `SBX_SRV`, inside it or contains it. `--check` refuses it the same way
+(its `settings` line fails), but prints no line for a valid `SBX_SHARED`, nor checks the worker
+binary's `-probe-restore`.
+
+With it set, the host's inventory says `limits.shared: true`, and its wanted state can list:
+
+- `publish`, for a build this host built and holds that has no published copy yet;
+- `copy`, for a build another host published, once the control plane assigns this host its copy;
+- `unpublish`, for a retired build this host built and published.
+
+Only the build poll, `sbx-host-agent.service` (`--once`, every 2 minutes), does them, after it
+applies the wanted state and outside the activation lock, so a multi-GiB copy never holds off a
+start, a stop or a removal. `sbx-host-agent-wanted.service` never does. They run under their own
+lock, `/srv/sbx/.dist.lock`: a run that finds it held logs `skipped` and leaves the work to the next
+poll.
+
+**Publishing.** The agent finds the snapshot from its own template record of the build and worker
+(the control plane sends no snapshot name), copies the sealed snapshot directory and the record to
+`$SBX_SHARED/dist/.tmp/<host id>/`, syncs it and renames it to `$SBX_SHARED/dist/<snapshot>/`, so a
+published copy is whole or absent. Beside the snapshot's files it holds `template-record.json` (the
+record) and `template-record.name` (the record's file name). The agent then reports `published`
+with the copy's size, and logs `published`. A directory already there with the same `manifest.json`
+is reported again without a copy; one with another manifest is an error line, and nothing is
+replaced. A failed publish is an error line: the next poll tries again. Each poll clears this
+host's own leftover temp copies first, never another host's.
+
+**Copying.** The control plane assigns a copy only to a host whose inventory is fresh and that has
+room: its `diskFreeGb`, less its pending copies, less the
+build's size in GiB (rounded up), less `SH_COPY_DISK_MARGIN_GB` (default 10), must be at least its
+`diskFloorGb` (`SBX_DISK_FLOOR_GB`). Its pending copies are, in GiB, the registered builds
+assigned to it that it does not hold yet and that will land on its disk once listed, now or after
+their retry wait: no failure recorded, or a `copy_failed` or `hash_mismatch` that was not probed in
+place; plus a `disk` failure once it is listed again, and those assigned to it earlier in the same
+pass. A `refused` copy is never counted: the host refuses it again before any bytes move, so
+counting it would keep every other copy off the host for good.
+A `disk` failure is listed again only once its retry wait is over and the host has room for it by
+the same rule. A copy never evicts anything. A host that does not fit gets
+no copy, the control plane logs `copy not assigned: build <id> to host <host>: ...` with the
+figures (the same line at most hourly), and the next wanted-state pass tries again, so a host that
+frees space picks the copy up. Each host needs room for a local copy of every build it holds; the
+shared filesystem, one copy of each published build.
+
+The agent takes one copy a run (the others log `waiting`), and holds no bytes it has not
+probe-restored:
+
+1. A build it holds already is skipped. A snapshot directory already there with the published
+   copy's manifest and no record (an operator's copy, say) is probed and verified in place rather
+   than copied again, read-only: if that fails, the directory is left as it is, and the reported
+   reason starts `probed in place, left as it is (remove <dir> for a fresh copy)`. Remove it to have
+   the build copied afresh after the retry wait.
+2. A worker binary (`SBX_WORKER_BIN`) without `-probe-restore` fails the copy before anything is
+   copied: upgrade the host. Free disk less the copy's size below `SBX_DISK_FLOOR_GB` is `disk`,
+   and ends the step (not checked for a snapshot probed in place, which copies nothing).
+3. It writes `/srv/sbx/copying/<hex of the build id>`, so every inventory lists the build in
+   `copying` until the copy is held or its failure reported: the control plane does not unpublish
+   a copy while a host assigned it may be copying it.
+4. It copies the published directory to `/srv/sbx/snapshots/.copy-<snapshot>`, and checks the
+   manifest's hash and the record's against the build id, and the record's schema, snapshot and
+   worker against the entry.
+5. It runs `microvm-worker -probe-restore` on it, which verifies every file in full and restores
+   one VM from it, runs `true` and destroys it. The probe runs in its own slice,
+   `sbx.slice/sbx-probe.slice`, and under `/srv/sbx/jail/probe/`, so it never touches a live
+   worker's jail, cgroup or egress binding; for that reason the worker id `probe` is reserved
+   (`install-host.sh` refuses it).
+6. It renames the directory to `/srv/sbx/snapshots/<snapshot>`, runs `-verify-snapshot` on it there
+   (which seeds the workers' verify cache), and writes the template record last. Only then does the
+   host hold the build, and its next inventory lists it. The agent logs `copied`.
+
+The agent creates `/srv/sbx/snapshots/` and `/srv/sbx/templates/` when they are missing, as on a host
+that has never built anything.
+
+A failure removes what the copy left and is reported `copy_failed` with a code:
+
+| Code            | What failed                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Retried             |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `incompatible`  | the snapshot's instance type is not this host's, as a cloud metadata service reports it (probe exit 3), the snapshot's load (Firecracker refusing it), its resume or its `true` failed twice in a row (probe exit 4, after an earlier 4 left `/srv/sbx/copy-probe-failed/<hex>`), or, with egress credentials on, the snapshot does not trust this host's egress CA (checked before the copy)                                                                  | never, on this host |
+| `hash_mismatch` | the copy does not verify against the build id (a record that is not the build's, a bad record name, or `-verify-snapshot` under the final name), or the probe exited 2 (unusable: see below)                                                                                                                                                                                                                                                                   | with backoff        |
+| `copy_failed`   | the copy itself, the template record that could not be written (the snapshot goes with it), the first probe exit 4, or the probe not able to run (exit 5: no jailer, Firecracker or `mkfs.ext4`, a `/dev/kvm` that does not open read-write, the restore's setup before the snapshot loads: its cgroup, jail, workspace image, jailer or API socket; a load Firecracker never answers (killed by the host); or the probe's 90 s deadline)                      | with backoff        |
+| `refused`       | what this host refuses until it or the build changes, before the copy can land: a snapshot directory or template record name taken on this host, a worker binary with no `-probe-restore`, this host's install bounds (below), an egress CA the agent cannot read, or another instance type read from the DMI product name (probe exit 6), which is what a cloud host reads when its metadata service does not answer in time. Never counted as a pending copy | with backoff        |
+| `disk`          | not enough free disk on this host above `SBX_DISK_FLOOR_GB` (listed again only once the copy fits by the control plane's rule)                                                                                                                                                                                                                                                                                                                                 | with backoff        |
+
+A copy is retried 600 s after its first failure, and the wait doubles with each failure in a row,
+to at most a day (1200 s after the second, 2400 s after the third), so a fault on the host that
+fails every copy does not re-read the whole snapshot from the shared filesystem every 10 minutes.
+The count starts again once the host holds the build. An `incompatible` build stays barred on that
+host; a rebuild is a new build, with new assignments.
+
+Before any bytes move (and again on the copied record), the agent applies what its own install
+would check for the build. A build that `SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS=0` or
+`SBX_AGENT_MAX_GUEST_MB` refuses on this host is `refused`, retried, as these settings can
+change; a `refused` copy is never counted as pending disk. With egress credentials on (`install-host.sh --egress`), a snapshot whose
+`egress_ca_sha256` is not this host's CA is `incompatible`: `install-host.sh` generates a CA per
+host, so an egress build runs only on hosts that share the CA it was built against. Failover for
+egress builds needs one egress CA across the deployment's hosts.
+
+Probe exit 2 (unusable) is not always bad bytes: the reason, the probe's last line, says which.
+
+- `the snapshot did not verify (above)`: a file does not match the manifest (or, in a hand run,
+  there is no snapshot directory: the line above it says which). Nothing to do: the copy is taken
+  again from the shared filesystem after the retry wait. If it keeps failing, the published copy
+  itself is bad: retire the build and rebuild it.
+- The worker's refusal of the VMM (`SH_VMM` not `firecracker`, `cloud-hypervisor` aside, which is
+  exit 5) or of `SH_GUEST_RAM_MB` (read only for a snapshot whose manifest records no guest size):
+  a setting in the host bundle's `worker-defaults.env`, which the probe runs with. Fix it there; the
+  copy is retried after the retry wait.
+- The workspace image check (the snapshot's workspace drive against its manifest): the build
+  itself; a rebuild is the fix.
+- A bad `SH_PARENT_CGROUP`: the agent always sets `sbx.slice/sbx-probe.slice`, so only a hand
+  run hits it.
+- A usage error: a flag the binary does not know prints Go's `flag provided but not defined: ...`
+  and `Usage of microvm-worker:` with its flags; neither or both of `-verify-snapshot` and
+  `-probe-restore`, or an extra argument, prints `usage: microvm-worker ...`. The agent always
+  passes one directory, so only a hand run hits it, or a worker binary whose flags differ: check
+  `SBX_WORKER_BIN`.
+
+A held copy is a standby. Placement keeps each build on its owner, the host its ownership record
+names (read with `SH_WORKER_TOKENS=1` only), else the host that built it; a copy's host runs the
+build only once a move names it. Until
+then it gets no worker token for the build (`403 this host does not own this build`).
+
+**Unpublishing.** Once a build is retired and every host has removed its local copy
+([Retired builds](#retired-builds)), the builder gets `unpublish`: the agent deletes
+`$SBX_SHARED/dist/<snapshot>/`, after checking its record is the named build's, and reports
+`unpublished`. It is not listed while a registered build shares the build id, or while a host
+assigned the copy may be copying it: its last inventory, at most 360 s old, lists the build in
+`copying`, or it has not reported in the 360 s since the control plane started. A host whose copy
+ended `incompatible` is not waited for, nor is one silent longer (gone, or renamed).
+
+**Seeing a copy's state.**
+
+- The agent's journal (`journalctl -u sbx-host-agent`): `published`, `copied`, `copy_failed` (with
+  its code and the probe's last line), `waiting`, `unpublished`, and error lines.
+- On the copying host, `/srv/sbx/copying/<hex>` (holding the snapshot name) while a copy runs, and
+  `/srv/sbx/copy-probe-failed/<hex>` after one probe exit 4.
+- The control plane's log: `copy not assigned: ...` for a host that has no room.
+- `GET /v1/templates/{id}/builds/{build}`'s `heldBy` lists each host that holds the build, a copy's
+  included. The assignments and their failures are the control plane's own records, on no read
+  route.
 
 ## Installing a registered build's worker by hand
 

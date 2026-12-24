@@ -20,11 +20,13 @@ import { MembersStore } from '../src/members.js';
 import { HostLimitsStore } from '../src/host-limits.js';
 import { buildSessionsKey, type CpRedisLike } from '../src/ownership.js';
 import {
+  holdPinnedWorker,
   HOST_STALE_S,
   HostRegistry,
   hostViewsOf,
   parseHostMemory,
   parseHostStart,
+  pinsOf,
   WANTED_RECHECK_MS,
   wantedVersion,
 } from '../src/host-handlers.js';
@@ -129,6 +131,26 @@ async function registered(
     );
   const c = (await HANDLERS.hostClaimBuilds!(asHost('host-1', {}, { max: 1 }), d)).body as Body;
   await reportBuilt(d, c.builds[0].build, id, h, worker, opts);
+}
+
+/**
+ * Drops the claim from template `id`'s builds: unpinned (pinsOf pins a build to its owner, else its
+ * builder), so placement picks among every host that holds it. For the tests of placement between
+ * several holders, which a claimed build no longer has.
+ */
+async function unclaim(d: TestDeps, id: string): Promise<void> {
+  await d.templates!.update!(id, async (cur) => ({
+    ...cur!,
+    builds: cur!.builds.map(({ claim: _, ...b }) => b),
+  }));
+}
+
+/** Sets the claim of template `id`'s builds to `host`: its builder, so its pin with no record. */
+async function claimTo(d: TestDeps, id: string, host: string): Promise<void> {
+  await d.templates!.update!(id, async (cur) => ({
+    ...cur!,
+    builds: cur!.builds.map((b) => ({ ...b, claim: { host, at: 0 } })),
+  }));
 }
 
 /** host-1's `built` report for its claimed build `build` of template `id` (manifest hash `h`). */
@@ -337,6 +359,31 @@ describe('activation (§6.2-§6.3)', () => {
     }
   });
 
+  it("takes a pinned build's default lease from its pin's idle limit, not a copy holder's (host failover §6.2)", async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    const idle = (host: string, idleLimitSeconds: number) =>
+      HANDLERS.hostInventory!(
+        asHost(
+          host,
+          {},
+          {
+            holds: [{ manifestHash: hash('1'), template: 't1' }],
+            limits: { activeLimit: 2, idleLimitSeconds },
+          },
+        ),
+        d,
+      );
+    const nowS = () => Math.floor(now / 1000);
+    // Pinned to its builder, host-1 (600 s); host-2 holds a copy with a longer limit.
+    await idle('host-1', 600);
+    await idle('host-2', 7200);
+    expect(((await activate(d, 't1')).body as Body).leaseUntil).toBe(nowS() + 600);
+    // Unpinned: the largest over every holder, as before.
+    await unclaim(d, 't1');
+    expect(((await activate(d, 't1')).body as Body).leaseUntil).toBe(nowS() + 7200);
+  });
+
   it('places by an admin-narrowed activeLimit and lease default, with no agent change (#1210)', async () => {
     const d = await setup();
     const dir = mkdtempSync(join(tmpdir(), 'cp-act-limits-'));
@@ -405,6 +452,7 @@ describe('activation (§6.2-§6.3)', () => {
     await registered(d, 't1', hash('1'), 'sbx_t1');
     await registered(d, 't2', hash('2'), 'sbx_t2');
     await registered(d, 't3', hash('3'), 'sbx_t3');
+    await unclaim(d, 't3');
     await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1);
     await inventory(d, 'host-2', { [hash('3')]: 't3' }, 1);
     // A lease ending soon on another host's build frees nothing for t2.
@@ -502,6 +550,19 @@ describe('activation (§6.2-§6.3)', () => {
     );
   });
 
+  it('judges the active limit of 0 by the host the build is pinned to, not a copy elsewhere (host failover §6.2)', async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    // Built on host-1 (its pin), whose limit is 0; host-2 holds a copy and has room.
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 0);
+    await inventory(d, 'host-2', { [hash('1')]: 't1' }, 4);
+    const e = await activate(d, 't1').catch((x) => x);
+    expect(e.code).toBe('no_active_slot');
+    expect(e.message).toBe(
+      'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it',
+    );
+  });
+
   it("caps a subject's active builds at quota.active", async () => {
     const d = await setup(1);
     await registered(d, 't1', hash('1'), 'sbx_t1');
@@ -589,6 +650,7 @@ describe('activation (§6.2-§6.3)', () => {
     await registered(d, 't1', hash('1'), 'sbx_t1');
     await registered(d, 't2', hash('2'), 'sbx_t2');
     await registered(d, 't3', hash('3'), 'sbx_t3');
+    for (const t of ['t1', 't2']) await unclaim(d, t);
     const both = { [hash('1')]: 't1', [hash('2')]: 't2' };
     await inventory(d, 'host-1', { ...both, [hash('3')]: 't3' }, 1);
     await inventory(d, 'host-2', both, 1);
@@ -673,6 +735,7 @@ describe('activation (§6.2-§6.3)', () => {
     attachedNow = [];
     await registered(d, 't1', hash('1'), 'sbx_t1');
     await registered(d, 't2', hash('2'), 'sbx_t2');
+    for (const t of ['t1', 't2']) await unclaim(d, t);
     const both = { [hash('1')]: 't1', [hash('2')]: 't2' };
     await inventory(d, 'host-1', both, 1);
     await inventory(d, 'host-2', both, 1);
@@ -1893,6 +1956,39 @@ describe('activation on first use (§6.4)', () => {
     expect(stopped(await wanted(9700))).toBe(true);
   });
 
+  it("holds a pinned session's worker for its pin's idle limit, not a copy holder's (host failover §6.2)", async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    const idle = (host: string, idleLimitSeconds: number) =>
+      HANDLERS.hostInventory!(
+        asHost(
+          host,
+          {},
+          {
+            holds: [{ manifestHash: hash('1'), template: 't1' }],
+            limits: { activeLimit: 2, idleLimitSeconds },
+          },
+        ),
+        d,
+      );
+    // Pinned to its builder, host-1 (600 s); host-2 holds a copy with a longer limit.
+    await idle('host-1', 600);
+    await idle('host-2', 7200);
+    const nowS = Math.floor(now / 1000);
+    const turn = () => holdPinnedWorker({ owner: alice.sub, sandboxBuildId: hash('1') }, d);
+    await turn();
+    expect(d.hosts!.sessionWorkers(nowS + 599)).toEqual(['sbx_t1']);
+    // A later turn of the hold (no catalog read) keeps the pin's limit.
+    await turn();
+    expect(d.hosts!.sessionWorkers(nowS + 599)).toEqual(['sbx_t1']);
+    expect(d.hosts!.sessionWorkers(nowS + 600)).toEqual([]);
+    // Unpinned: the largest over every holder, as before (the hold above ran out, so this turn
+    // reads the catalog again).
+    await unclaim(d, 't1');
+    await turn();
+    expect(d.hosts!.sessionWorkers(nowS + 7199)).toEqual(['sbx_t1']);
+  });
+
   it('keeps no worker for the turns of a subject not enrolled: it stops once the leases end', async () => {
     const d = await setup();
     d.config.routeProfile = 'combined';
@@ -2369,6 +2465,21 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       });
     }
     expect(await leasesOf(d)).toEqual(leases);
+    expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+  });
+
+  it('takes no lease for a build only a host it is not pinned to holds (a copy; host failover §6.2)', async () => {
+    const { d, id } = await stopped();
+    await HANDLERS.deactivateTemplate!(
+      ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+      d,
+    );
+    // Its builder (the pin) holds it no more; host-2 holds a copy placement never starts it on.
+    await inventory(d, 'host-1', {}, 2);
+    await inventory(d, 'host-2', { [hash('1')]: 't1' }, 2);
+    const chain = (await d.provenance!.chain('template/t1')).length;
+    expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+    expect((await leasesOf(d)).filter((l) => l.until > nowS())).toEqual([]);
     expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
   });
 
@@ -4694,6 +4805,187 @@ describe('place, alone', () => {
   });
 });
 
+describe("placement's owner pin (host failover §6.2)", () => {
+  const leased = (id: string, h: string, claim?: string): TemplateDoc => ({
+    schema: 'moca-template/1',
+    id,
+    owner: 'github:1',
+    visibility: 'deployment',
+    description: '',
+    tags: { default: h },
+    builds: [
+      {
+        buildId: h,
+        status: 'registered',
+        profile: 'base',
+        worker: `w_${id}`,
+        spec: { tools: [] },
+        createdAt: 0,
+        leases: [{ subject: 'github:1', until: 10_000, since: 1 }],
+        ...(claim ? { claim: { host: claim, at: 0 } } : {}),
+      },
+    ],
+    createdAt: 0,
+  });
+  // Both hold a; h2 also runs x, so it has more workers: the least-used holder is h1.
+  const hosts = (): HostView[] => [
+    { id: 'h1', holds: { [hash('a')]: 'a' }, activeLimit: 4 },
+    {
+      id: 'h2',
+      holds: { [hash('a')]: 'a', [hash('x')]: 'x' },
+      activeLimit: 4,
+      running: [hash('x')],
+    },
+  ];
+  const docs = () => [leased('a', hash('a')), leased('x', hash('x'))];
+
+  it('places a pinned build on its pin, though another holder has fewer workers', () => {
+    expect(place(docs(), hosts(), 0).placed.get(hash('a'))).toBe('h1');
+    const p = place(docs(), hosts(), 0, new Set(), new Map([[hash('a'), 'h2']]));
+    expect(p.placed.get(hash('a'))).toBe('h2');
+  });
+
+  it('leaves a build pinned to a host that does not hold it unplaced, not_held', () => {
+    const p = place(docs(), hosts(), 0, new Set(), new Map([[hash('a'), 'h3']]));
+    expect(p.placed.has(hash('a'))).toBe(false);
+    expect(p.unplaced.get(hash('a'))).toBe('not_held');
+  });
+
+  it('does not keep a pinned build on a holder that runs it but is not its pin', () => {
+    const h = hosts();
+    h[0] = { ...h[0]!, running: [hash('a')] };
+    const p = place(docs(), h, 0, new Set(), new Map([[hash('a'), 'h2']]));
+    expect(p.placed.get(hash('a'))).toBe('h2');
+  });
+
+  it('does not grace a pinned build on a holder that runs it but is not its pin', () => {
+    // a's lease ended at 50; at 100 h2, not its pin, holds a copy and still runs a's worker, with
+    // a grace of 300: the grace keeps a there no more than placement would place it there.
+    const ended = leased('a', hash('a'));
+    ended.builds[0]!.leases = [{ subject: 'github:1', until: 50, since: 1 }];
+    const h: HostView[] = [
+      { id: 'h1', holds: {}, activeLimit: 4 },
+      {
+        id: 'h2',
+        holds: { [hash('a')]: 'a' },
+        activeLimit: 4,
+        running: [hash('a')],
+        idleGraceSeconds: 300,
+      },
+    ];
+    const pinned = place([ended], h, 100, new Set(), new Map([[hash('a'), 'h1']]));
+    expect([...pinned.graced]).toEqual([]);
+    // Unpinned, or pinned to h2, it is graced there as before.
+    expect(place([ended], h, 100).graced.get(hash('a'))).toEqual({ host: 'h2', until: 350 });
+    const onPin = place([ended], h, 100, new Set(), new Map([[hash('a'), 'h2']]));
+    expect(onPin.graced.get(hash('a'))).toEqual({ host: 'h2', until: 350 });
+  });
+
+  it("with no pin (or an empty map), today's choice", () => {
+    expect(place(docs(), hosts(), 0, new Set(), new Map()).placed.get(hash('a'))).toBe('h1');
+    const p = place(docs(), hosts(), 0, new Set(), new Map([[hash('x'), 'h2']]));
+    expect(p.placed.get(hash('a'))).toBe('h1');
+  });
+
+  describe('pinsOf', () => {
+    const catalog = () => [
+      leased('a', hash('a'), 'h1'),
+      leased('b', hash('b'), 'h1'),
+      leased('c', hash('c')),
+    ];
+
+    it('pins a build to its owner, else its builder (claim.host); a build with no claim is unpinned', async () => {
+      const owners = new MemoryBuildOwners();
+      await owners.ensure(hash('a'), 'h1');
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      const d = makeDeps({ buildOwners: owners });
+      d.config.workerTokens = true;
+      const pins = await pinsOf(d, catalog());
+      expect([...pins].sort()).toEqual([
+        [hash('a'), 'h2'],
+        [hash('b'), 'h1'],
+      ]);
+    });
+
+    it('with worker tokens off, pins every build to its builder: the records are not read', async () => {
+      const owners = new MemoryBuildOwners();
+      await owners.ensure(hash('a'), 'h1');
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      const all = vi.spyOn(owners, 'all');
+      const pins = await pinsOf(makeDeps({ buildOwners: owners }), catalog());
+      expect([...pins].sort()).toEqual([
+        [hash('a'), 'h1'],
+        [hash('b'), 'h1'],
+      ]);
+      expect(all).not.toHaveBeenCalled();
+    });
+
+    it('pins every build to its builder with no ownership store, reading nothing', async () => {
+      const pins = await pinsOf(makeDeps(), catalog());
+      expect([...pins].sort()).toEqual([
+        [hash('a'), 'h1'],
+        [hash('b'), 'h1'],
+      ]);
+    });
+
+    it('falls back to the builders when the records cannot be read, logging once', async () => {
+      const owners = new MemoryBuildOwners();
+      await owners.ensure(hash('a'), 'h1');
+      expect(await owners.move(hash('a'), 0, 'h2', 1e15, 0)).toBe('moved');
+      vi.spyOn(owners, 'all').mockRejectedValue(new Error('redis down'));
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const d = makeDeps({ buildOwners: owners });
+      d.config.workerTokens = true;
+      try {
+        const pins = await pinsOf(d, catalog());
+        expect([...pins].sort()).toEqual([
+          [hash('a'), 'h1'],
+          [hash('b'), 'h1'],
+        ]);
+        expect(err).toHaveBeenCalledTimes(1);
+        expect(err).toHaveBeenCalledWith(
+          'build owner read failed: redis down; placing on builders',
+        );
+      } finally {
+        err.mockRestore();
+      }
+    });
+  });
+});
+
+describe("placement's owner pin through the routes (host failover §6.2)", () => {
+  it('refuses a lease on a build whose pin does not hold it, though another host does', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    await claimTo(d, 't1', 'host-2');
+    expect((await activate(d, 't1').catch((x) => x)).code).toBe('template_unavailable');
+  });
+
+  it('reads a leased build whose pin does not hold it as not placed, though another host holds it', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 2);
+    expect(((await activate(d, 't1')).body as Body).host).toBe('host-1');
+    expect(await readiness(d, 't1')).toBe('activating');
+    await claimTo(d, 't1', 'host-2');
+    expect(await readiness(d, 't1')).toBe('unavailable');
+  });
+
+  it('judges a new lease against the same pins before it as after: an unplaceable build displaces nothing', async () => {
+    const d = await setup();
+    attachedNow = [];
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await registered(d, 't2', hash('2'), 'sbx_t2');
+    await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 2);
+    expect(((await activate(d, 't1')).body as Body).host).toBe('host-1');
+    await claimTo(d, 't1', 'host-2');
+    expect(((await activate(d, 't2')).body as Body).host).toBe('host-1');
+  });
+});
+
 describe('memory-aware placement', () => {
   const G = 4096 + workerOverheadMib; // a 4 GiB guest's cost
   const doc = (
@@ -6675,8 +6967,38 @@ describe('system-wide first (self-serve templates §7)', () => {
     });
   });
 
+  it("preempts only on a pinned build's pin: a personal worker on another holder is not asked", async () => {
+    // t1 system-wide runs on host-1, its one slot; t2 (system-wide, built by host-1, so pinned
+    // there) is held on host-2 too, where personal t3 (unpinned) runs in host-2's one slot.
+    const d = await full({ t3: true, t1SystemWide: true });
+    await unclaim(d, 't3');
+    await inventory(d, 'host-2', { [hash('2')]: 't2', [hash('3')]: 't3' }, 1);
+    expect(((await activate(d, 't3')).body as Body).host).toBe('host-2');
+    await report(d, { buildId: hash('3'), event: 'attached' }, 'host-2');
+    await inventory(d, 'host-2', { [hash('2')]: 't2', [hash('3')]: 't3' }, 1, [hash('3')]);
+    attachedNow = ['sbx_t1', 'sbx_t3'];
+    // Stopping t3 would make room on host-2, where t2 may not run: refused, nothing kept.
+    expect(await refusal(() => activate(d, 't2'))).toMatchObject({ code: 'no_active_slot' });
+    expect(await leasesOf(d, 't2')).toEqual([]);
+    // A lease that stands (taken before), the same: not queued, and host-2 is asked nothing.
+    await d.templates!.update!('t2', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => ({
+        ...b,
+        leases: [{ subject: alice.sub, until: nowS() + 3600, since: nowS() }],
+      })),
+    }));
+    expect(await buildOf(d, 't2')).toMatchObject({
+      readiness: 'unavailable',
+      readinessReason: 'no_slot',
+    });
+    expect((await wanted(d, 'host-2')).preempt).toEqual([]);
+    expect((await wanted(d, 'host-1')).preempt).toEqual([]);
+  });
+
   it('a preempted build is placed again on another holder with room', async () => {
     const d = await full();
+    await unclaim(d, 't1');
     await inventory(d, 'host-2', { [hash('1')]: 't1' }, 1);
     await activate(d, 't2');
     expect(await buildOf(d, 't2')).toMatchObject({ readiness: 'activating', queued: true });

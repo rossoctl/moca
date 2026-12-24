@@ -1,9 +1,10 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.11 — December 23, 2026
+Version: 0.12 — December 23, 2026
 Status: Draft, for review. Plan 1 (the worker) is built and in review (rossoctl/moca#1443), and
-§9.3 measures it. Plan 2 (the ownership record and the relay's epoch check, §6.2) is built; nothing
-moves ownership yet.
+§9.3 measures it. Plan 2 (the ownership record and the relay's epoch check, §6.2) is built. Plan 3
+(the distribution copy, the probe restore, tokens for assigned holders and placement's pin to the
+owner, §5, §6.2) is built; nothing moves ownership yet.
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
 when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s since v0.10); and an fsync that
@@ -41,6 +42,14 @@ token's, and clears only the live marker it wrote (`liveEpoch`); the wanted-stat
 backfill, with no separate boot step; the worker-token route writes and checks the record (§6.2); a
 worker that is not serving yet refuses an Exec as `worker_starting:`, retryable (§6.3); the liveness
 frame is plan 4's (§6.4); placement's pin to the owner comes with copies, plan 3 (§10 item 3).
+v0.12, from building the distribution copy (plan 3): §5 as built: the distribution route and the
+wanted answer's `publish`, `copy` and `unpublish`; `microvm-worker -probe-restore` and its exit
+codes, a second probe failure in a row making a host `incompatible`; `COPY_RETRY_S`; the disk rule
+counts the copies pending on the host; `unpublish` waits for the inventories' `copying`, for at
+most `HOST_STALE_S` (360 s) per host; a token for
+the builder or an assigned host holding the build, never after `incompatible`, and the assignee
+never writes the ownership record. §6.2: placement pins a build to its owner (with worker tokens
+on), else its builder, and preemption follows the pin. §10 item 3 built.
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -174,39 +183,141 @@ Two roots per host instead of one:
 
 **Rule.** A build is built and sealed on one host, as today. The building host also publishes the
 sealed snapshot directory to `$SBX_SHARED/dist/<snapshot name>/`. Every other eligible host's agent
-copies it to its local `snapshots/<snapshot name>/`, checks it against the build's manifest hash, and
-only then reports the build as **held** on that host. Same bytes, so the same build id and worker
-id on every host: the sandbox record, the token and the relay don't change on a move.
+copies it to its local `snapshots/<snapshot name>/`, checks it against the build's manifest hash,
+proves it restores (below), and only then reports the build as **held** on that host. Same bytes,
+so the same build id and worker id on every host: the sandbox record, the token and the relay don't
+change on a move.
 
-- **Worker tokens**: the control plane issues a token for a build to any host that holds it, not
-  only the builder. This changes self-serve spec §3.2's "not the building host" refusal and
-  ADR-0051's "issued only to the host that built the build". ADR-0051 keyed the token to the
-  control plane's own claim record, not to a host's inventory, so a host can't get a token by
-  claiming a build. That principle stays: the control plane records which hosts it **told** to copy
-  a build (the copy assignment, its own record, like the claim), and issues a token only to a host
-  in that set that also reports the build held. The held report alone, being self-reported, is
-  necessary but never sufficient. The token stays bound to one host and one build; the relay still
-  checks it at attach.
-- **Placement**: unchanged in spirit. A build still runs on one host at a time; `place()` may choose
-  any host that holds it. Held-but-not-running costs disk, not memory.
-- **When to copy**: eagerly, when the build is registered, to every eligible host (calls, §13). Lazy
-  copying would put a multi-GiB copy (the `memfile` is the guest's RAM) inside the takeover window.
+**As built (plan 3).** The control plane keeps two internal fields on the build
+(`template-catalog.ts`, never on the wire): `dist`, the published copy as its builder reported it
+(snapshot name, size, time), and `copies`, host → the copy assignment (when it was assigned, and
+that host's last failure). The rules are `packages/control-plane/src/distribution.ts`; the agent's
+side is `deploy/sbx/host-agent.sh`'s `distribution()`.
+
+- **A shared host.** The agent reports `limits.shared: true` when its `SBX_SHARED` is set (checked
+  as `install-host.sh` checks it: an existing directory, neither `SBX_SRV`, inside it nor
+  containing it). `publish` and `copy` go only to such a host; its assignments are kept while it
+  says otherwise.
+- **The wanted lists.** The wanted answer (`GET /v1/hosts/{host}/wanted`) carries three, each only
+  when it has an entry, and each in the long-poll `version` when present:
+  - `publish` `{template, buildId, worker}`, to the builder (`claim.host`): its registered,
+    host-managed builds that it holds with no `dist` yet. The agent finds the snapshot from its own
+    template record of that build and worker, as removal does; the control plane sends no name.
+  - `copy` `{template, buildId, worker, snapshot, sizeBytes}`, to a shared host that is not the
+    builder, does not hold the build and is fresh (one placement reads): each registered,
+    host-managed build with a `dist`. An existing assignment is listed again unless it failed
+    `incompatible` (never again) or failed otherwise less than its wait ago: `COPY_RETRY_S` (600 s),
+    doubled per failure in a row (the failure's `count`) to at most a day, so a host-side fault does
+    not re-read the whole snapshot from shared storage every 600 s. The wanted pass clears a failure
+    other than `incompatible` once the host holds the build. A new assignment is written
+    (`copies[host] = {at}`) before it is listed, under the activation lock, only if the build read
+    again there is still registered, published and unassigned to the host, and only if the disk rule
+    below holds. A retired build is never listed.
+  - `unpublish` `{buildId, snapshot}`, to the builder: a retired, host-managed build with a `dist`
+    that no host holds (every host's last inventory, stale ones included), that no registered
+    build shares the build id of (a rebuild of the same bytes, which the copy still serves), and
+    that no assigned host may be copying: its inventory's top-level `copying` lists the build and
+    is at most `HOST_STALE_S` (360 s) old, or it has not reported since the control plane started,
+    less than `HOST_STALE_S` ago; an assignment that ended `incompatible` is not waited for. So a
+    dist copy is not deleted under a running copy, and a host gone or renamed does not keep it for
+    good. A straggler's copy (a host partitioned past `HOST_STALE_S`) loses its source at worst,
+    never its integrity: the agent compares the manifest after the copy, and the probe hashes every
+    file.
+- **The route.** `POST /v1/hosts/{host}/distribution`, the host's bearer, one event per report:
+  `published` (`snapshot`, `sizeBytes`) and `unpublished` from the builder only, `copy_failed`
+  (`code`: `incompatible`, `hash_mismatch`, `copy_failed`, `disk` or `refused`; `reason`, cut to
+  1024 characters; `inPlace` for a snapshot probed in place) from an assigned host only (`403 forbidden` otherwise; `404 unknown_build` for no such
+  build). Each is a catalog update under the activation lock, as the assignment is, so an assignment
+  and its failure never cross. The snapshot name is matched against nothing: the copying host
+  verifies the copy against the build id, so a wrong name can only fail a copy.
+- **Publishing.** The agent copies the sealed directory and, beside its files, the build's template
+  record (`template-record.json`) and that record's file name (`template-record.name`) into
+  `dist/.tmp/<host id>/`, syncs, and renames it into place, so a dist copy is whole or absent.
+  `sizeBytes` is the sum of the local snapshot's regular files and the two record files.
+- **Copying, and the probe restore.** One copy per `--once` run, under `$SBX_SRV/.dist.lock`, never
+  in the `--wanted-only` unit. A marker, `$SBX_SRV/copying/<hex>`, puts the build in every
+  inventory's `copying` from before the copy until its record is written or its failure reported.
+  The copy goes to `snapshots/.copy-<snapshot>`; its manifest's hash and its record's
+  `manifest_hash` must be the build id and the record's schema, snapshot and worker the entry's, and
+  the record name a plain `.json` name, checked before any use of it. Then `microvm-worker
+-probe-restore DIR`: it verifies every file in full (no verify cache), checks the instance type as
+  the worker does, and restores one VM in a one-VM pool of its own, runs `true` and destroys it,
+  isolated from live workers by construction (a run directory under `<SH_CHROOT_BASE>/probe`, a run
+  cgroup under a sibling probe slice, `sbx.slice/sbx-probe.slice` for Moca Sandbox, so the worker id
+  `probe` is reserved; no egress registration; unshared workspaces). Its exit codes: 0 restored; 2
+  unusable (usage, or a snapshot that fails verification), reported `hash_mismatch`; 3 another
+  instance type, this host's from a cloud metadata service, `incompatible`; 4 the snapshot's load
+  (Firecracker refusing it with a `fault_message`), its resume or its `true` failed within the
+  probe's deadline (vmpool's `ErrProbeSnapshot`), `copy_failed` the first time and `incompatible`
+  the second time in a row (a marker, `$SBX_SRV/copy-probe-failed/<hex>`, between them); 5 the probe
+  could not run on this host (a missing jailer, Firecracker or `mkfs.ext4`, a `/dev/kvm` that does
+  not open read-write, the restore's setup before the load: its cgroup, jail, workspace image,
+  jailer or API socket; a load Firecracker never answers (a VMM the host killed); the probe's 90 s
+  deadline, a signal, the Cloud Hypervisor VMM), `copy_failed`; 6 another instance type read from
+  the DMI fallback, which a cloud host also reads when its metadata service is slow (not proven),
+  `refused`. Only after exit 0 is the directory renamed to its final name (a directory already there
+  with the dist copy's manifest and no record is probed in place instead, read-only: a failure
+  leaves it as it is, and its copying marker says `in-place`, so the sweep of a dead run's leftovers
+  leaves it too), verified there again (`-verify-snapshot`, which seeds the workers' cache; a
+  failure is `hash_mismatch`), and the record written last, byte for byte under its own name: only
+  then is the build held (a record that cannot be written takes the snapshot with it, `copy_failed`;
+  `snapshots/` and `templates/` are created when missing, as on a host that never built). A worker
+  binary without `-probe-restore` fails the copy as `refused` before any bytes move, as does a
+  snapshot directory or template record name taken on this host. So does a build this host's install
+  would refuse (`copy_guard`, before the copy and again on the copied record): the agent's bounds
+  (`SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS`, `SBX_AGENT_MAX_GUEST_MB`) and an egress CA it
+  cannot read are `refused` (retried, never counted as a pending copy: they recur until the host or
+  the build changes), and with egress credentials on, a snapshot whose `egress_ca_sha256` is not
+  this host's CA is `incompatible` (`install-host.sh`'s `check_snapshot_ca`, which the probe, run
+  with no egress, never meets).
+- **Worker tokens**: the control plane issues a build's token to its builder, or to a host in its
+  copy assignment whose copy has not failed `incompatible` (a failure of another code does not
+  refuse; the wanted pass clears it once the host holds the build), and only while that host's last inventory
+  holds it (the builder's `built` report after that inventory also counts; an assignee's does not).
+  This changes self-serve spec §3.2's "not the building host" refusal and ADR-0051's "issued only to
+  the host that built the build". ADR-0051 keyed the token to the control plane's own claim record,
+  not to a host's inventory, so a host can't get a token by claiming a build. That principle stays:
+  the assignment is the control plane's own record, like the claim, and the held report alone,
+  being self-reported, is necessary but never sufficient. Any other host is refused `403 forbidden`
+  "this host did not build this build and was not assigned a copy". The ownership record then
+  decides (§6.2): the builder's first issue writes `{host, 0}`; an assignee's never writes one, so
+  it is refused "this host does not own this build" until a move names it. The token stays bound to
+  one host and one build; the relay still checks it at attach.
+- **Placement**: a build still runs on one host at a time, pinned to its owner (§6.2). A copy is a
+  standby: held-but-not-running costs disk, not memory, and placement uses it only once a move makes
+  its host the owner. Whether a pinned build is held (a create's reuse, a rebuild's supersede, a
+  first-use lease, Retry-After) is judged by its pin too, never by a copy elsewhere.
+- **When to copy**: eagerly, when the build is registered (published), to every eligible host
+  (calls, §13). Lazy copying would put a multi-GiB copy (the `memfile` is the guest's RAM) inside the
+  takeover window.
 - **Restore compatibility**: a snapshot restores only on a host with the same CPU model, KVM and
-  Firecracker/CH version. The copying host proves it by restoring the copy once (a probe restore, as
-  the build's own smoke check does) before reporting it held. A host that fails reports the build
-  `incompatible`, and placement never moves it there.
-- **Disk**: a host is eligible for a copy only if `diskFreeGb − size − SH_COPY_DISK_MARGIN_GB ≥
-diskFloorGb`, both from that host's reported limits (`diskFloorGb` is the agent's
-  `SBX_DISK_FLOOR_GB`, `deploy/sbx/host-agent.sh:197`, reported at `:704-705`). The size is the
-  sealed snapshot directory's on-disk size, which the building host's agent measures and reports
-  with the held build. `vmpool.Manifest` has no size field (`snapshot.go:46`), and a measured size
-  covers snapshots sealed before this feature too. Otherwise the control
-  plane doesn't assign the copy, logs it, and shows the build's failover hosts as fewer than its
-  eligible hosts: that host simply gets no failover for the build. It never evicts another build to
-  make room, since a full snapshot disk would stop VMs already running there. The assignment is
-  retried on the next wanted-state pass, so a host that frees space picks the copy up.
+  Firecracker/CH version. The probe restore above proves it on the copying host before the build is
+  held there. A host whose probe says `incompatible` is never assigned that build's copy again and
+  never issued its token, so placement never moves the build there. Failover for egress builds
+  needs one egress CA across the deployment's hosts: each host otherwise has its own
+  (`install-host.sh` generates one per host), and every copy of an egress build is `incompatible`.
+- **Disk**: a host is assigned a copy only if
+  `diskFreeGb − pending − ceil(sizeBytes / 2^30) − SH_COPY_DISK_MARGIN_GB ≥ diskFloorGb`, both
+  figures from that host's last inventory (`diskFloorGb` is the agent's `SBX_DISK_FLOOR_GB`).
+  `pending` is the GiB of the copies already assigned to the host that have not landed and will
+  land once listed, now or after their backoff (no failure, or a `copy_failed` or `hash_mismatch`
+  not reported `inPlace`), a `disk` failure once it is listed again (only while the host is
+  eligible for it by this rule), plus those assigned earlier in the same pass; never a `refused`
+  one (the host's install bounds or egress CA, a name taken there, a worker without
+  `-probe-restore`, probe exit 6), which the host refuses again before any bytes move, so counting
+  it would starve the host of every other copy, which the reported free disk does not count
+  yet, so several copies judged against one reported figure never overcommit it. The size is the
+  one the builder measured and sent with `published`: `vmpool.Manifest` has no size field
+  (`snapshot.go:46`), and a measured size covers snapshots sealed before this feature too. A host
+  that does not fit is not assigned the copy, and the control plane logs
+  `copy not assigned: build <id> to host <host>: ...` with the figures, the same line at most
+  hourly: that host simply gets no failover for the build. It never evicts another build to make
+  room, since a full snapshot disk would stop VMs already running there. The assignment is retried
+  on the next wanted-state pass, so a host that frees space picks the copy up. The agent checks its
+  own disk again before it copies (free less the copy's size below its floor is `disk`).
 - **Removal**: retiring a build removes the distribution copy after every host has removed its local
-  copy (existing removal step, per host).
+  copy (existing removal step, per host) and no assigned host may still be copying it (`unpublish`
+  above).
 - **Default template**: becomes N ordinary builds (N = the number of hosts it spreads over today),
   each copied everywhere and each with its own host-independent worker id, in place of the per-host
   `<default>_1`/`<default>_2`. Placement keeps them on different hosts while it can; create assigns a
@@ -230,6 +341,20 @@ placement, not beside it: `place()` keeps a build on its owner while the owner i
 stickiness), and the epoch goes up only when the owning host **changes**, not on every stop and
 start. Idle-grace stops, displacement, preemption and drains are clean stops reported by the host
 agent; they release or keep ownership as placement decides, and none of them is an orphan (§6.4).
+
+**Placement's pin, as built (plan 3).** Every placement (the wanted pass, readiness and a lease's
+admission; `pinsOf` in `host-handlers.ts`) reads the records and pins each registered, host-managed
+build to one host: the owner its record names, else its builder (`claim.host`); a build with
+neither is unpinned and placed on any holder, as before. The records are read only with worker
+tokens on (`SH_WORKER_TOKENS`): only a token carries the epoch that fences a move, so with tokens off
+nothing moves a record, and the heal's `{builder, 0}` would go stale when a rebuild of the same
+inputs on another host supersedes its twin under the same build id. With tokens off every build is
+pinned to its builder. A pinned build's only candidate is its pin,
+when that host holds it, even if another holder runs it: a build whose pin does not hold it (or is
+not fresh) is `not_held`. Preemption follows the pin, so room is made only on the pinned host
+(`planPreemption`). A failed read of the records pins every build to its builder, logged, and the
+next pass reads them again. So a copy (§5) adds a holder that placement does not use until a move
+names it.
 
 The epoch goes into the worker token as a new claim, `epoch`, added to the self-serve spec §3.1's
 list (`iss, aud, sub, host, bld, iat, exp, jti`). The relay refuses an attach whose epoch is lower
@@ -293,7 +418,8 @@ separate boot-time backfill: the wanted-state pass's heal is the backfill. That 
 15 s), and it writes `{host, epoch: 0}` for every build it keeps on that host (placed or graced
 there) that lacks a record; a store error there is logged and the answer stands. It writes only
 for a build that host built (its `claim.host`, the worker-token route's own rule), never for one
-another host built or one with no claim; plan 3 widens this to the build's copies. So within one pass
+another host built or one with no claim. Copies do not widen it (plan 3): a host holding a copy
+never writes a record, here or at the token route; only a move (plan 4) names it. So within one pass
 of the upgrade every placed build has a record, and by the time anyone turns failover on, all of
 them do. The same heal covers a record that goes missing later: a build placed by an older control
 plane during the rolling restart, or a Redis restore to a snapshot from before the feature. The
@@ -301,9 +427,10 @@ owner comes from the host whose inventory shows the worker running, else placeme
 then, that build's attaches are refused as retryable, so the gap is a transient 503 of at most one
 pass, never a sandbox that can't attach again. A record rewritten at epoch 0 admits nothing extra,
 because the token's host must also be the record's owner. The worker-token route writes the record
-too: it writes `{host, epoch: 0}` for a build that has none (its first issue), puts the record's
-epoch in the token, and refuses a host the record does not name, `403 forbidden` "this host does
-not own this build".
+too: for the builder it writes `{host, epoch: 0}` when the build has none (its first issue); for a
+host assigned the build's copy (§5) it only reads it. It puts the record's epoch in the token, and
+refuses a host the record does not name, or an assigned host when there is no record,
+`403 forbidden` "this host does not own this build".
 
 **How the relay knows failover is on**: from its own `SH_FAILOVER`, not from a record's presence.
 Reading "no record, no check" would reopen the fail-open this section closes. With its flag on, the
@@ -521,18 +648,18 @@ and the message must not promise more.
 
 ## 8. Settings
 
-| Setting                        | Where                   | Default             | Meaning                                                                                                                                                                                                      |
-| ------------------------------ | ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SBX_SHARED`                   | host bundle             | unset (feature off) | Shared root for workspaces and the distribution copy                                                                                                                                                         |
-| `SH_FAILOVER`                  | control plane and relay | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2), and only then send `welcome` with `epoch_checked: true` (§10 item 4)                |
-| `SH_OWNER_LIVE_SECONDS`        | control plane           | 90                  | How long a relay's live marker (`liveAt`) on the ownership record holds a move off after its last refresh (§6.2). Read by the move (plan 4); the relay only writes the marker                                |
-| `SH_WELCOME_SECONDS`           | worker                  | 10                  | No `welcome` with `epoch_checked: true` this long after the Hello: end the stream and re-dial (§10 item 4)                                                                                                   |
-| `SH_COPY_DISK_MARGIN_GB`       | control plane           | 10                  | Free disk kept above a host's `diskFloorGb` after a copy, or the copy isn't assigned (§5)                                                                                                                    |
-| `SH_FAILOVER_MARGIN_SECONDS`   | control plane           | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
-| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)       | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                           |
-| `T_detect`                     | worker (constant)       | 40                  | How long after the relay the worker can notice its stream is dead: its gRPC keepalive, 30 s + 10 s (`remote-worker/internal/session/dial.go`). Not a setting (§6.4)                                          |
-| `T_flush`                      | worker (constant)       | 60                  | How long the fence can still write once it starts: the pool close and the `syncfs`, 30 s each (`fenceCloseBound`). Not a setting (§6.4)                                                                      |
-| `SH_EXEC_FSYNC_SECONDS`        | worker (`T_fsync`)      | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and the control plane gives no failover to a host whose bound is not below it |
+| Setting                        | Where                                            | Default             | Meaning                                                                                                                                                                                                      |
+| ------------------------------ | ------------------------------------------------ | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SBX_SHARED`                   | host (`host-agent.env`, and each worker install) | unset (feature off) | Shared root for workspaces and the distribution copy. On the host agent it turns on publishing and copying (§5): the inventory says `limits.shared: true`                                                    |
+| `SH_FAILOVER`                  | control plane and relay                          | off                 | Control plane: allow ownership moves of orphaned builds. Relay: enforce the epoch check on signed-token attaches (§6.2), and only then send `welcome` with `epoch_checked: true` (§10 item 4)                |
+| `SH_OWNER_LIVE_SECONDS`        | control plane                                    | 90                  | How long a relay's live marker (`liveAt`) on the ownership record holds a move off after its last refresh (§6.2). Read by the move (plan 4); the relay only writes the marker                                |
+| `SH_WELCOME_SECONDS`           | worker                                           | 10                  | No `welcome` with `epoch_checked: true` this long after the Hello: end the stream and re-dial (§10 item 4)                                                                                                   |
+| `SH_COPY_DISK_MARGIN_GB`       | control plane                                    | 10                  | Free disk kept above a host's `diskFloorGb` after a copy and the copies pending there, or the copy isn't assigned (§5)                                                                                       |
+| `SH_FAILOVER_MARGIN_SECONDS`   | control plane                                    | 30                  | Added to the largest reported fence time                                                                                                                                                                     |
+| `SH_WORKER_SELF_FENCE_SECONDS` | worker (`T_self`)                                | 60                  | No relay for this long: kill VMs, close workspaces                                                                                                                                                           |
+| `T_detect`                     | worker (constant)                                | 40                  | How long after the relay the worker can notice its stream is dead: its gRPC keepalive, 30 s + 10 s (`remote-worker/internal/session/dial.go`). Not a setting (§6.4)                                          |
+| `T_flush`                      | worker (constant)                                | 60                  | How long the fence can still write once it starts: the pool close and the `syncfs`, 30 s each (`fenceCloseBound`). Not a setting (§6.4)                                                                      |
+| `SH_EXEC_FSYNC_SECONDS`        | worker (`T_fsync`)                               | 30                  | Bound on the end-of-exec fsync report (§6.7). **Must stay below the reported `session_timeout`**: the host agent reports both, and the control plane gives no failover to a host whose bound is not below it |
 
 Names are suggestions; the builder may fold them into existing groups. `T_detect` and `T_flush`
 are constants of the worker build. The host agent reports them with `T_self` and the Ceph settings,
@@ -685,9 +812,9 @@ predicted.
    and epoch (maintained with failover off too: the wanted-state pass writes `{host, epoch: 0}` for
    any placed build without a record, which is also the backfill for builds already placed, §6.2),
    relay epoch check behind the relay's `SH_FAILOVER`. Plan 2 built the record, the epoch claim and
-   the relay's check. Placement's pin to the owner, and clean ownership moves, come with copies
-   (plan 3): until a build is copied to a second host only its builder holds it, so placement has no
-   other host to choose.
+   the relay's check. **Built (plan 3):** the distribution copy, the probe restore, tokens for
+   assigned holders and placement's pin to the owner, else the builder (§5, §6.2). Clean ownership
+   moves are plan 4's (item 4): until one, a copy is a standby that placement does not use.
 4. Failover: orphan detection, `T_fence`, `503 host_unavailable`, `host_moved` lease end, drain.
    **Upgrade order: the relay first, enforced by the worker.** In a mixed fleet an old relay would
    ignore the epoch and admit a stale attach. A gate that counts relays can't see an old one: an

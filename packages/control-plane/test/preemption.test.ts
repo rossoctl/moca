@@ -111,6 +111,24 @@ describe('planPreemption', () => {
     expect(p.preempt.size).toBe(0);
   });
 
+  it("asks only on a pinned build's pin: room made on another holder could not place it", () => {
+    // h1 and h2 both hold s, both full of one idle personal worker each; s is pinned to h2.
+    const p1 = doc('p1', 4096, 1);
+    const p2 = doc('p2', 4096, 2);
+    const s = sys('s', 4096, 3);
+    const docs = [p1, p2, s];
+    const hosts = [host('h1', [p1, s], [p1], 0), host('h2', [p2, s], [p2], 0)];
+    const free = plan(docs, hosts);
+    expect(free.waiting.has(hash('s'))).toBe(true);
+    expect(asked(free, 'h1')).toEqual([['w_p1', hash('s')]]);
+    const pins = new Map([[hash('s'), 'h2']]);
+    const p = place(docs, hosts, NOW, new Set(), pins);
+    planPreemption(docs, hosts, p, NOW, inputs(), pins);
+    expect(p.waiting.has(hash('s'))).toBe(true);
+    expect(asked(p, 'h1')).toEqual([]);
+    expect(asked(p, 'h2')).toEqual([['w_p2', hash('s')]]);
+  });
+
   it('asks for the fewest workers', () => {
     // Two candidates of 4224 MiB and one of 8448; the system-wide build needs 8000.
     const p1 = doc('p1', 4096, 1);

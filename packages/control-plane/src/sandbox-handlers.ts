@@ -53,11 +53,13 @@ import {
   busyWorkers,
   type BuildWaitReason,
   freshHosts,
+  heldBy,
   heldFresh,
   HOST_STALE_S,
   hostViewsOf,
   liveSnapshots,
   ownRegistryHashes,
+  pinsOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { SubjectQueue } from './subject-document.js';
@@ -823,6 +825,8 @@ interface ReadinessFacts {
   queue: StartQueue | null;
   /** The hosts as last reported (empty without host agents): a start line's Retry-After reads them. */
   hosts: HostView[];
+  /** Placement's pins (pinsOf), when any host agent has reported. */
+  pins: Map<string, string> | undefined;
   /**
    * Every host as last reported, stale ones too, for each build's `heldBy`: it is the snapshot
    * inventory, not placement, and a silent host still holds what it last reported (it is told to
@@ -854,9 +858,10 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   // Every template, not only those the caller sees: sharing is judged across the catalog.
   const all = docs ?? (await catalog(deps).list());
   const shared = liveSnapshots(all);
-  const placement = hosts.length > 0 ? place(all, hosts, nowS, busy) : null;
+  const pins = hosts.length > 0 ? await pinsOf(deps, all) : undefined;
+  const placement = hosts.length > 0 ? place(all, hosts, nowS, busy, pins) : null;
   const preempt = placement ? deps.hosts!.preemptInputs(nowS) : undefined;
-  if (placement) planPreemption(all, hosts, placement, nowS, preempt!);
+  if (placement) planPreemption(all, hosts, placement, nowS, preempt!, pins);
   // Fresh hosts only for placement (HOST_STALE_S); every reported host for `heldBy`.
   const holders = viewsOrNull(
     deps,
@@ -887,6 +892,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       preempt,
       queue,
       hosts,
+      pins,
       holders,
       shared,
       nowS,
@@ -910,6 +916,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     preempt,
     queue,
     hosts,
+    pins,
     holders,
     shared,
     nowS,
@@ -1513,15 +1520,17 @@ async function admitBuild(
           // is answered instead of a second build (two creates would otherwise queue two builds
           // that register under one manifest hash). A registered one counts only while a host
           // holds its snapshot (stillHeld).
+          const pins = await pinsOf(deps, cur ? [cur] : []);
           reused = cur?.builds.find(
-            (x) => REUSABLE.has(x.status) && buildReuseKey(x) === want && stillHeld(deps, x),
+            (x) => REUSABLE.has(x.status) && buildReuseKey(x) === want && stillHeld(deps, x, pins),
           );
           if (reused) return cur!;
           // The registered build of the same inputs that was skipped because no fresh host holds
           // its snapshot: this build rebuilds it, and only such a rebuild may supersede it at
           // registration (host-handlers.ts, rule T.unique).
           const rebuilds = cur?.builds.find(
-            (x) => x.status === 'registered' && buildReuseKey(x) === want && !stillHeld(deps, x),
+            (x) =>
+              x.status === 'registered' && buildReuseKey(x) === want && !stillHeld(deps, x, pins),
           );
           const u = await usage(cat, charged);
           // A template takes a slot when it holds none yet: a new id, or one whose builds all
@@ -1711,14 +1720,16 @@ function reuseKey(
  * silent), holding is unknown and the build is reused as before. A build on its way has no snapshot
  * yet and is reused as before. A create admitted because fresh hosts hold nothing of it is its
  * rebuild (rebuildOf), which may supersede it at registration (host-handlers.ts, rule T.unique).
+ * Held as placement judges it (heldFresh): by the build's pin (`pins`, pinsOf) when it has one, so a
+ * copy on another host does not keep a build reused that placement would never start.
  */
-function stillHeld(deps: CpDeps, x: TemplateBuild): boolean {
+function stillHeld(deps: CpDeps, x: TemplateBuild, pins: ReadonlyMap<string, string>): boolean {
   if (x.status !== 'registered' || !deps.hosts) return true;
   // No fresh host reports at all (a control-plane restart, the only host silent): whether the
   // snapshot is held is unknown, so the build is reused as before. Only hosts that report and
   // hold nothing of it say it is gone.
   if (freshHosts(deps).length === 0) return true;
-  return heldFresh(deps, x.buildId);
+  return heldFresh(deps, x.buildId, pins.get(x.buildId));
 }
 
 /** A stored build's reuse key; none for an imported build (it has no request). */
@@ -1887,8 +1898,8 @@ const leasedBy = (
 
 /**
  * Activate (§6.3): take or renew this subject's lease on a registered build, by `tag` (default
- * `default`) or `build` (its handle or build id), `leaseSeconds` long (default the largest idle limit of the hosts that hold it, clamped
- * to 60-86400, else 3600; at most a day per grant, renewals unlimited). Refused with template_unavailable when no
+ * `default`) or `build` (its handle or build id), `leaseSeconds` long (default the largest idle limit of the hosts that hold it as
+ * placement judges it, heldBy: its pin's alone when pinned; clamped to 60-86400, else 3600; at most a day per grant, renewals unlimited). Refused with template_unavailable when no
  * registered build or no host holds it, no_active_slot (Retry-After) when every holder is full,
  * quota_exceeded over the subject's active quota; on a refusal no lease is kept.
  */
@@ -1990,9 +2001,11 @@ async function takeLeaseLocked(
   const DAY = 86_400;
   const hosts = hostViewsOf(deps);
   // An explicit leaseSeconds is the client's, range-checked. The default is the largest idle limit
-  // of the hosts that hold this build (3600 when none reports one), clamped into the range: a
-  // host's SBX_IDLE_LIMIT_S outside it never refuses a request that named no lease.
-  let want: number;
+  // of the hosts that hold this build as placement judges it (heldBy: its pin alone when it has
+  // one, so not a host holding a copy it is never placed on; any holder when unpinned), 3600 when
+  // none reports one, clamped into the range: a host's SBX_IDLE_LIMIT_S outside it never refuses a
+  // request that named no lease. Set below, once the pins are read.
+  let want: number | undefined;
   if (leaseSeconds !== undefined && leaseSeconds !== null) {
     if (
       typeof leaseSeconds !== 'number' ||
@@ -2003,14 +2016,19 @@ async function takeLeaseLocked(
       throw new CpError('invalid_request', 'leaseSeconds must be 60-86400 (renew to hold longer)');
     }
     want = leaseSeconds;
-  } else {
-    const idle = hosts
-      .filter((h) => h.holds[target.buildId] !== undefined)
-      .map((h) => deps.hosts!.get(h.id)!.limits.idleLimitSeconds);
-    want = Math.min(DAY, Math.max(60, Math.max(0, ...idle) || 3600));
   }
   const { policy: pol } = await policy.current();
   const docs = await cat.list();
+  // Placement's pins, read once: the default lease's holders, and both placements below (the trial
+  // adds a lease, which moves no owner).
+  const pins = await pinsOf(deps, docs);
+  if (want === undefined) {
+    const idle = heldBy(hosts, target.buildId, pins.get(target.buildId)).map(
+      (h) => deps.hosts!.get(h.id)!.limits.idleLimitSeconds,
+    );
+    want = Math.min(DAY, Math.max(60, Math.max(0, ...idle) || 3600));
+  }
+  const leaseS = want;
   // `target` was resolved before the lock; a retire, and an admin's reject after the fact, take the
   // lock too, so this read is current. A build retired or rejected since is refused here (retired:
   // template_retired; rejected, as any build no longer registered: template_unavailable), so no
@@ -2094,7 +2112,7 @@ async function takeLeaseLocked(
         ...others,
         {
           subject: p.sub,
-          until: nowS + want,
+          until: nowS + leaseS,
           since: mine?.since ?? nowS,
           ...(record ? { record } : {}),
         },
@@ -2105,11 +2123,12 @@ async function takeLeaseLocked(
   const trial = docs.map((d) =>
     d.id !== d0.id ? d : { ...d, builds: d.builds.map((x) => (x === fresh ? withLease(x) : x)) },
   );
-  const pl = place(trial, hosts, nowS, busy);
+  // Both judged on the same pins (read above).
+  const pl = place(trial, hosts, nowS, busy, pins);
   // A held build is never evicted to make room (§6.3): placement breaks a tie of equal `since` (whole
   // seconds) by buildId, so a lease taken in the same second as a placed one could otherwise sort
   // ahead of it and push it off its host. Such a lease waits, as one that does not fit.
-  const before = place(docs, hosts, nowS, busy);
+  const before = place(docs, hosts, nowS, busy, pins);
   // A system-wide lease (self-serve templates §7.1) takes a placed personal build's place, which
   // only a personal build not started yet can lose (a running one is sticky), and is kept when it
   // doesn't fit while preemption can make room for it. A personal lease never displaces anything.
@@ -2129,7 +2148,9 @@ async function takeLeaseLocked(
     // (every wanted-state run, 15 s), so it is a wait, not a refusal, and `activate --wait` retries
     // it. No lease is kept. Bounded by HOST_STALE_S from the registration: a snapshot still not
     // listed by then is refused as below.
-    const builder = fresh?.claim ? hosts.find((h) => h.id === fresh.claim!.host) : undefined;
+    // The host it is pinned to (pinsOf: its owner, else its builder) is the one to list it.
+    const pin = pins.get(target.buildId) ?? fresh?.claim?.host;
+    const builder = pin !== undefined ? hosts.find((h) => h.id === pin) : undefined;
     if (
       !displaces &&
       builder !== undefined &&
@@ -2161,7 +2182,7 @@ async function takeLeaseLocked(
   // workers on its holders would let fit (planPreemption's `waiting`). Placed later, by itself.
   let queued = false;
   if (systemWide && !displaces && (why === 'no_slot' || why === 'memory')) {
-    planPreemption(trial, hosts, pl, nowS, deps.hosts!.preemptInputs(nowS));
+    planPreemption(trial, hosts, pl, nowS, deps.hosts!.preemptInputs(nowS), pins);
     queued = pl.waiting.has(target.buildId);
   }
   if (!queued && (why === 'no_slot' || why === 'memory' || displaces)) {
@@ -2169,8 +2190,9 @@ async function takeLeaseLocked(
     // is the soonest another build placed on one of them loses its last live lease. Other hosts'
     // builds, and other subjects' leases on a build that stays leased, free nothing here. 60 s when
     // no leased build holds those slots (draining workers, whose end no lease tells).
+    // Held as placement judges it: by the build's pin, when it has one (heldBy).
     const holders = new Set(
-      hosts.filter((h) => h.holds[target.buildId] !== undefined).map((h) => h.id),
+      heldBy(hosts, target.buildId, pins.get(target.buildId)).map((h) => h.id),
     );
     const free = Math.min(
       ...trial
@@ -2204,8 +2226,8 @@ async function takeLeaseLocked(
     subject: p.sub,
     body: {
       buildId: target.buildId,
-      leaseSeconds: want,
-      until: nowS + want,
+      leaseSeconds: leaseS,
+      until: nowS + leaseS,
       ...(host ? { host } : {}),
       ...(reason === 'first_use' ? { reason } : {}),
     },
@@ -2218,7 +2240,7 @@ async function takeLeaseLocked(
       builds: cur!.builds.map((x) => (x === into ? withLease(x, rec.digest) : x)),
     };
   });
-  return { until: nowS + want, host, ...(queued ? { queued: true as const } : {}) };
+  return { until: nowS + leaseS, host, ...(queued ? { queued: true as const } : {}) };
 }
 
 /**
@@ -2779,8 +2801,10 @@ async function waitForWorker(
   if (now === 'active' || now === 'unknown') return;
   const leased = liveLeases(t.build, nowS).some((l) => l.subject === p.sub);
   // No fresh host holds its snapshot (placement's `not_held`, whether or not it is wanted).
+  // Held as placement judges it: by the build's pin, when it has one (heldBy).
   const notHeld =
-    facts.placement !== null && !facts.hosts.some((h) => h.holds[t.build.buildId] !== undefined);
+    facts.placement !== null &&
+    heldBy(facts.hosts, t.build.buildId, facts.pins?.get(t.build.buildId)).length === 0;
   let started = false;
   if (!leased && !notHeld) {
     await takeLease(deps, p, t.doc, t.build, undefined, 'first_use');

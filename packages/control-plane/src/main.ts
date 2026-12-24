@@ -3,6 +3,7 @@ import { FilePolicyStore } from './template-policy-store.js';
 import { HostRegistry } from './host-handlers.js';
 import { RedisBuildOwners, type OwnerRedisLike } from './build-owner.js';
 import { templateHostsFromEnv, workerTokensFromEnv } from './host-config.js';
+import { DEFAULT_COPY_DISK_MARGIN_GB } from './distribution.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
 import { HostLimitsStore } from './host-limits.js';
@@ -162,6 +163,16 @@ function turnRecordTtlFromEnv(env: NodeJS.ProcessEnv): number {
  */
 function trustedProxyHopsFromEnv(env: NodeJS.ProcessEnv): number {
   return countEnv(env, 'SH_TRUSTED_PROXY_HOPS', 0);
+}
+
+/**
+ * `SH_COPY_DISK_MARGIN_GB` (host failover §5): the free disk, whole GiB, a host keeps above its
+ * floor after a copy, or the copy is not assigned. A malformed value refuses to boot.
+ */
+function copyDiskMarginFromEnv(env: NodeJS.ProcessEnv): { copyDiskMarginGb: number } {
+  return {
+    copyDiskMarginGb: countEnv(env, 'SH_COPY_DISK_MARGIN_GB', DEFAULT_COPY_DISK_MARGIN_GB),
+  };
 }
 
 /**
@@ -439,6 +450,7 @@ function profileConfigFromEnv(env: NodeJS.ProcessEnv): CpConfig {
     trustedProxyHops: trustedProxyHopsFromEnv(env),
     templateHosts: templateHostsFromEnv(env, [env.SH_EXCHANGE_TOKEN ?? ''].filter(Boolean)),
     ...workerTokensFromEnv(env),
+    ...copyDiskMarginFromEnv(env),
     ...grantTtlsFromEnv(env),
     exchangeToken: required(env, 'SH_EXCHANGE_TOKEN'),
     defaultInferenceEndpoint: env.SH_DEFAULT_INFERENCE_ENDPOINT || undefined,
@@ -519,6 +531,7 @@ function combinedProfileConfig(env: NodeJS.ProcessEnv, harness: CpConfig): CpCon
       ...(sandbox.egress?.hosts.map((h) => h.token) ?? []),
     ]),
     ...workerTokensFromEnv(env),
+    ...copyDiskMarginFromEnv(env),
   };
 }
 
@@ -585,6 +598,7 @@ function sandboxProfileConfig(env: NodeJS.ProcessEnv): CpConfig {
       ...(sandbox.egress?.hosts.map((h) => h.token) ?? []),
     ]),
     ...workerTokensFromEnv(env),
+    ...copyDiskMarginFromEnv(env),
     ...tokenTtlsFromEnv(env),
     ...grantTtlsFromEnv(env),
     // The sandbox profile serves the login routes too, so its login starts are bounded per source.
@@ -1020,7 +1034,8 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     buildOwners: new RedisBuildOwners(client as unknown as OwnerRedisLike),
     ...stores,
     // Each host's narrowing (#1210) applies from its first inventory after the start.
-    hosts: new HostRegistry(stores.hostLimits?.all()),
+    // Its start time bounds how long an unseen host may be copying (mayBeCopying).
+    hosts: new HostRegistry(stores.hostLimits?.all(), Math.floor(Date.now() / 1000)),
     // github or oidc, per SH_IDENTITY_PROVIDER (identityProviderFromEnv above); the oidc
     // provider additionally carries the browser-callback half the seam defines.
     identity: identityProviderFromEnv(env),

@@ -128,7 +128,8 @@ template's registered default build and every build of the owner's personal temp
 | POST   | `/v1/templates/{id}/deactivate` | lease holder; owner or admin with `all` | release your leases (`{stopNow?, all?}`); the owner's or an admin's `{all: true}` releases every subject's          | `templates deactivate ID [--all]` |
 
 - **The lease** is 60 to 86400 s (`leaseSeconds`). Without it, it is the largest
-  `idleLimitSeconds` of the hosts that hold the build, clamped to that range, else 3600 s.
+  `idleLimitSeconds` of the hosts that hold the build (for a build pinned to one host, that host's
+  alone), clamped to that range, else 3600 s.
   Activate again to renew it, without limit; a renewal does not count against your `active`
   quota again, nor against the owner's memory allowance.
 - **The answer** is `200 {templateId, buildId, leaseUntil, host}`; `host` is null while no host
