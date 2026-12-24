@@ -280,7 +280,7 @@ describe('the checked attach (host failover §6.2)', () => {
       t.lives[0]!.resolve('ok');
       await until(() => s.written.length > 0);
       expect(t.relay.parked()).toEqual([ID]);
-      expect(s.written).toEqual([{ welcome: { epochChecked: true } }]);
+      expect(s.written).toEqual([{ welcome: { epochChecked: true, livenessIntervalMs: 0 } }]);
       expect(s.ended).toBe(false);
       // The first presence attempt writes the marker again, then puts.
       await t.liveArrives();
@@ -355,7 +355,7 @@ describe('the checked attach (host failover §6.2)', () => {
     s.emitData(hello(ID, ['python3', WELCOME]));
     // Synchronous, as before failover.
     expect(t.relay.parked()).toEqual([ID]);
-    expect(s.written).toEqual([{ welcome: { epochChecked: false } }]);
+    expect(s.written).toEqual([{ welcome: { epochChecked: false, livenessIntervalMs: 0 } }]);
   });
 
   it('a static-token Hello is never checked', () => {
@@ -366,7 +366,7 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(t.relay.parked()).toEqual([ID]);
     expect(t.owners.get).not.toHaveBeenCalled();
     expect(t.owners.live).not.toHaveBeenCalled();
-    expect(s.written).toEqual([{ welcome: { epochChecked: false } }]);
+    expect(s.written).toEqual([{ welcome: { epochChecked: false, livenessIntervalMs: 0 } }]);
   });
 
   it('a stream that ends during the check parks nothing', async () => {
@@ -451,7 +451,7 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(t.owners.live).toHaveBeenCalledTimes(2);
     expect(t.relay.parked()).toEqual([ID]);
     expect(t.store.put).toHaveBeenCalledTimes(1);
-    expect(s.written).toEqual([{ welcome: { epochChecked: true } }]);
+    expect(s.written).toEqual([{ welcome: { epochChecked: true, livenessIntervalMs: 0 } }]);
   });
 
   it('a higher epoch displaces a lower one', async () => {
@@ -468,7 +468,7 @@ describe('the checked attach (host failover §6.2)', () => {
     expect(a.ended).toBe(true);
     expect(b.ended).toBe(false);
     expect(t.relay.parked()).toEqual([ID]);
-    expect(b.written).toEqual([{ welcome: { epochChecked: true } }]);
+    expect(b.written).toEqual([{ welcome: { epochChecked: true, livenessIntervalMs: 0 } }]);
     // The remaining session is B's: A's late end, guarded by identity, does not tear it down.
     a.emit('end');
     expect(t.relay.parked()).toEqual([ID]);

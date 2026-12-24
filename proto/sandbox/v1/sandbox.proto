@@ -63,8 +63,15 @@ message ServerFrame {
     ReleaseFrame        release       = 5;   // the workspace's session or sandbox has ended; answered by release_result
     LeaseHintFrame      hint          = 6;   // a session's turn fact for a lease; no answer; only to a worker with sbx:lease-hints-v1
     Welcome             welcome       = 7;   // sent once on an accepted Hello; no answer; only to a worker with sbx:welcome-v1
+    RelayLiveness       liveness      = 8;   // every Welcome.liveness_interval_ms; no answer; only to a worker with sbx:relay-liveness-v1
   }
 }
+
+// Proof the relay is alive and still holds this worker's session (host failover §6.4). Sent on
+// Welcome.liveness_interval_ms, from the welcome until the session's teardown, and only to a worker
+// whose Hello lists both sbx:welcome-v1 and sbx:relay-liveness-v1 (a worker from before it would
+// drop the frame unread). A worker that goes long enough without any ServerFrame ends its attach.
+message RelayLiveness {}
 
 // The relay's answer to an accepted Hello, sent once and only to a worker whose Hello lists
 // sbx:welcome-v1 (a worker from before it would drop the frame unread). A refused Hello gets none.
@@ -72,6 +79,9 @@ message Welcome {
   // Whether this relay enforces the workspace ownership-epoch check on the worker's behalf.
   // Always false until the relay's epoch check exists.
   bool epoch_checked = 1;
+  // How often this relay sends a RelayLiveness frame on this stream, ms. 0: it sends none, because
+  // the Hello did not list sbx:relay-liveness-v1 or the relay predates the frame.
+  uint32 liveness_interval_ms = 2;
 }
 
 message Hello {

@@ -52,7 +52,7 @@ describe('relay welcome frame', () => {
     const s = fakeAttach('good');
     relay.onAttach(s as never);
     s.emitData(hello('sbx-1', ['python3', 'sbx:welcome-v1']));
-    expect(s.written).toEqual([{ welcome: { epochChecked: false } }]);
+    expect(s.written).toEqual([{ welcome: { epochChecked: false, livenessIntervalMs: 0 } }]);
   });
 
   it('sends no welcome to a worker without the capability', () => {

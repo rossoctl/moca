@@ -401,7 +401,20 @@ export interface ServerFrame {
     | LeaseHintFrame
     | undefined;
   /** sent once on an accepted Hello; no answer; only to a worker with sbx:welcome-v1 */
-  welcome?: Welcome | undefined;
+  welcome?:
+    | Welcome
+    | undefined;
+  /** every Welcome.liveness_interval_ms; no answer; only to a worker with sbx:relay-liveness-v1 */
+  liveness?: RelayLiveness | undefined;
+}
+
+/**
+ * Proof the relay is alive and still holds this worker's session (host failover §6.4). Sent on
+ * Welcome.liveness_interval_ms, from the welcome until the session's teardown, and only to a worker
+ * whose Hello lists both sbx:welcome-v1 and sbx:relay-liveness-v1 (a worker from before it would
+ * drop the frame unread). A worker that goes long enough without any ServerFrame ends its attach.
+ */
+export interface RelayLiveness {
 }
 
 /**
@@ -414,6 +427,11 @@ export interface Welcome {
    * Always false until the relay's epoch check exists.
    */
   epochChecked: boolean;
+  /**
+   * How often this relay sends a RelayLiveness frame on this stream, ms. 0: it sends none, because
+   * the Hello did not list sbx:relay-liveness-v1 or the relay predates the frame.
+   */
+  livenessIntervalMs: number;
 }
 
 export interface Hello {
@@ -1038,6 +1056,7 @@ function createBaseServerFrame(): ServerFrame {
     release: undefined,
     hint: undefined,
     welcome: undefined,
+    liveness: undefined,
   };
 }
 
@@ -1063,6 +1082,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     }
     if (message.welcome !== undefined) {
       Welcome.encode(message.welcome, writer.uint32(58).fork()).join();
+    }
+    if (message.liveness !== undefined) {
+      RelayLiveness.encode(message.liveness, writer.uint32(66).fork()).join();
     }
     return writer;
   },
@@ -1130,6 +1152,14 @@ export const ServerFrame: MessageFns<ServerFrame> = {
           message.welcome = Welcome.decode(reader, reader.uint32());
           continue;
         }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.liveness = RelayLiveness.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1148,6 +1178,7 @@ export const ServerFrame: MessageFns<ServerFrame> = {
       release: isSet(object.release) ? ReleaseFrame.fromJSON(object.release) : undefined,
       hint: isSet(object.hint) ? LeaseHintFrame.fromJSON(object.hint) : undefined,
       welcome: isSet(object.welcome) ? Welcome.fromJSON(object.welcome) : undefined,
+      liveness: isSet(object.liveness) ? RelayLiveness.fromJSON(object.liveness) : undefined,
     };
   },
 
@@ -1174,6 +1205,9 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     if (message.welcome !== undefined) {
       obj.welcome = Welcome.toJSON(message.welcome);
     }
+    if (message.liveness !== undefined) {
+      obj.liveness = RelayLiveness.toJSON(message.liveness);
+    }
     return obj;
   },
 
@@ -1199,18 +1233,67 @@ export const ServerFrame: MessageFns<ServerFrame> = {
     message.welcome = (object.welcome !== undefined && object.welcome !== null)
       ? Welcome.fromPartial(object.welcome)
       : undefined;
+    message.liveness = (object.liveness !== undefined && object.liveness !== null)
+      ? RelayLiveness.fromPartial(object.liveness)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseRelayLiveness(): RelayLiveness {
+  return {};
+}
+
+export const RelayLiveness: MessageFns<RelayLiveness> = {
+  encode(_: RelayLiveness, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): RelayLiveness {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseRelayLiveness();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(_: any): RelayLiveness {
+    return {};
+  },
+
+  toJSON(_: RelayLiveness): unknown {
+    const obj: any = {};
+    return obj;
+  },
+
+  create(base?: DeepPartial<RelayLiveness>): RelayLiveness {
+    return RelayLiveness.fromPartial(base ?? {});
+  },
+  fromPartial(_: DeepPartial<RelayLiveness>): RelayLiveness {
+    const message = createBaseRelayLiveness();
     return message;
   },
 };
 
 function createBaseWelcome(): Welcome {
-  return { epochChecked: false };
+  return { epochChecked: false, livenessIntervalMs: 0 };
 }
 
 export const Welcome: MessageFns<Welcome> = {
   encode(message: Welcome, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.epochChecked !== false) {
       writer.uint32(8).bool(message.epochChecked);
+    }
+    if (message.livenessIntervalMs !== 0) {
+      writer.uint32(16).uint32(message.livenessIntervalMs);
     }
     return writer;
   },
@@ -1230,6 +1313,14 @@ export const Welcome: MessageFns<Welcome> = {
           message.epochChecked = reader.bool();
           continue;
         }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.livenessIntervalMs = reader.uint32();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1240,13 +1331,19 @@ export const Welcome: MessageFns<Welcome> = {
   },
 
   fromJSON(object: any): Welcome {
-    return { epochChecked: isSet(object.epochChecked) ? globalThis.Boolean(object.epochChecked) : false };
+    return {
+      epochChecked: isSet(object.epochChecked) ? globalThis.Boolean(object.epochChecked) : false,
+      livenessIntervalMs: isSet(object.livenessIntervalMs) ? globalThis.Number(object.livenessIntervalMs) : 0,
+    };
   },
 
   toJSON(message: Welcome): unknown {
     const obj: any = {};
     if (message.epochChecked !== false) {
       obj.epochChecked = message.epochChecked;
+    }
+    if (message.livenessIntervalMs !== 0) {
+      obj.livenessIntervalMs = Math.round(message.livenessIntervalMs);
     }
     return obj;
   },
@@ -1257,6 +1354,7 @@ export const Welcome: MessageFns<Welcome> = {
   fromPartial(object: DeepPartial<Welcome>): Welcome {
     const message = createBaseWelcome();
     message.epochChecked = object.epochChecked ?? false;
+    message.livenessIntervalMs = object.livenessIntervalMs ?? 0;
     return message;
   },
 };
