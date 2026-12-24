@@ -3146,6 +3146,16 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       expect(await leasesOf(d)).toEqual(leases);
     });
 
+    it('answers 503 redis_unavailable, not a 500, when the fence reports cannot be read (#1453)', async () => {
+      const { d, id } = await orphaned();
+      const leases = await leasesOf(d);
+      vi.spyOn(d.hostFence!, 'all').mockRejectedValue(new Error('ECONNRESET'));
+      expect((await refusal(() => mint(d, id))).code).toBe('redis_unavailable');
+      expect((await refusal(() => create(d))).code).toBe('redis_unavailable');
+      expect(writeOf(await mint(d, id).catch((x) => x)).status).toBe(503);
+      expect(await leasesOf(d)).toEqual(leases);
+    });
+
     it('with no fence store and no sweep state, a mark reads stuck: no_report', async () => {
       const { d, id } = await orphaned();
       d.hostFence = undefined;

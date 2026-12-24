@@ -63,7 +63,7 @@ import {
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import { DEFAULT_FAILOVER_MARGIN_S, type FailoverState } from './failover.js';
-import { fenceOf } from './host-fence.js';
+import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
 import { runtimeRead } from './runtime-read.js';
 import { effectiveSettings, SETTINGS_SCHEMA } from './settings.js';
@@ -2821,7 +2821,8 @@ async function unattachedBuild(
  * no state, the takeover time is orphanAt plus T_fence over the persisted fence reports, or the
  * fence's refusal is the stuck reason. That fallback checks the fence only: a build with no move
  * target reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
- * read is `503 redis_unavailable`: going on could take the lease this check exists to prevent.
+ * read, the ownership record or the fence reports, is `503 redis_unavailable`: going on could
+ * take the lease this check exists to prevent.
  */
 async function orphanRefusal(
   deps: CpDeps,
@@ -2840,12 +2841,16 @@ async function orphanRefusal(
   }
   if (orphanAt === undefined) return null;
   if (!state) {
-    const fence = deps.hostFence
-      ? fenceOf(
-          await deps.hostFence.all(),
-          deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
-        )
-      : ({ ok: false, reason: 'no_report' } as const);
+    let fence: Fence = { ok: false, reason: 'no_report' };
+    if (deps.hostFence) {
+      let records: HostRecords;
+      try {
+        records = await deps.hostFence.all();
+      } catch {
+        throw new CpError('redis_unavailable', 'redis is not answering');
+      }
+      fence = fenceOf(records, deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S);
+    }
     state = fence.ok
       ? { kind: 'wait', until: orphanAt + fence.fenceS * 1000 }
       : { kind: 'stuck', reason: fence.reason };
