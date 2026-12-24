@@ -4,8 +4,8 @@
  * attach from a host the build moved away from. `liveAt`: epoch ms of a relay's last live write,
  * the attach marker a move must wait out. `liveEpoch`: the token epoch that write carried, set and
  * removed together with liveAt, so only the session that wrote the marker can clear it. `orphanAt`
- * (§6.4): epoch ms the build was first seen with its owner gone, at this epoch; a live write or a
- * move removes it.
+ * (§6.4): epoch ms the build was first seen with its owner gone, at this epoch; a live write, a
+ * move or clearOrphan removes it.
  */
 export interface BuildOwner {
   host: string;
@@ -17,9 +17,9 @@ export interface BuildOwner {
 
 export type LiveResult = 'ok' | 'stale' | 'missing';
 export type MoveResult = 'moved' | 'live' | 'stale' | 'missing';
-export type OrphanResult = 'marked' | 'already' | 'stale' | 'missing';
+export type OrphanResult = 'marked' | 'already' | 'live' | 'stale' | 'missing';
 
-/** Every record that parses, and the build ids of those that do not: one bad field costs only itself. */
+/** Every record that parses, and the ids of those that do not: one bad field costs only itself. */
 export interface AllOwners {
   owners: Map<string, BuildOwner>;
   malformed: string[];
@@ -43,11 +43,13 @@ export interface BuildOwners {
    */
   live(buildId: string, host: string, epoch: number, atMs: number): Promise<LiveResult>;
   /**
-   * Sets orphanAt = atMs iff the record's epoch is `epoch` and it has no orphanAt: the first sighting
-   * stands. Checks in order: no record 'missing'; epoch differs 'stale'; orphanAt set 'already'; else
-   * 'marked'.
+   * Sets orphanAt = atMs iff the record's epoch is `epoch`, liveAt is absent or atMs - liveAt >=
+   * liveMs, and it has no orphanAt: the first sighting stands. The live guard is move's, in the
+   * same step as the write: a sweep deciding on a read from before the owner's live write cannot
+   * then mark the build its owner just re-attached. Checks in order: no record 'missing'; epoch
+   * differs 'stale'; marker fresh 'live'; orphanAt set 'already'; else 'marked'.
    */
-  markOrphan(buildId: string, epoch: number, atMs: number): Promise<OrphanResult>;
+  markOrphan(buildId: string, epoch: number, atMs: number, liveMs: number): Promise<OrphanResult>;
   /** Deletes orphanAt iff the record's epoch is `epoch`. Any other state is left alone. */
   clearOrphan(buildId: string, epoch: number): Promise<void>;
   /**
@@ -112,10 +114,16 @@ export class MemoryBuildOwners implements BuildOwners {
     return 'ok';
   }
 
-  async markOrphan(buildId: string, epoch: number, atMs: number): Promise<OrphanResult> {
+  async markOrphan(
+    buildId: string,
+    epoch: number,
+    atMs: number,
+    liveMs: number,
+  ): Promise<OrphanResult> {
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
     if (r.epoch !== epoch) return 'stale';
+    if (r.liveAt !== undefined && atMs - r.liveAt < liveMs) return 'live';
     if (r.orphanAt !== undefined) return 'already';
     r.orphanAt = atMs;
     return 'marked';
@@ -201,13 +209,15 @@ redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
 return 'ok'
 `;
 
-// KEYS: hash. ARGV: build id, epoch, atMs. The first sighting stands: a set orphanAt is 'already'.
+// KEYS: hash. ARGV: build id, epoch, atMs, liveMs. A fresh marker is 'live', as for MOVE; the first
+// sighting stands: a set orphanAt is 'already'.
 const MARK_ORPHAN = `${DECODE}
 local v = redis.call('HGET', KEYS[1], ARGV[1])
 if not v then return 'missing' end
 local o = dec(v)
 if not o then return 'malformed' end
 if o.epoch ~= tonumber(ARGV[2]) then return 'stale' end
+if o.liveAt ~= nil and tonumber(ARGV[3]) - o.liveAt < tonumber(ARGV[4]) then return 'live' end
 if o.orphanAt ~= nil then return 'already' end
 o.orphanAt = tonumber(ARGV[3])
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
@@ -307,10 +317,16 @@ export class RedisBuildOwners implements BuildOwners {
     await this.verdict(buildId, CLEAR_LIVE, [host, String(epoch)]);
   }
 
-  async markOrphan(buildId: string, epoch: number, atMs: number): Promise<OrphanResult> {
+  async markOrphan(
+    buildId: string,
+    epoch: number,
+    atMs: number,
+    liveMs: number,
+  ): Promise<OrphanResult> {
     return (await this.verdict(buildId, MARK_ORPHAN, [
       String(epoch),
       String(atMs),
+      String(liveMs),
     ])) as OrphanResult;
   }
 
