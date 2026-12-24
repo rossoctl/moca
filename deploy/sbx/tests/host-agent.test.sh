@@ -1818,9 +1818,17 @@ cpwo || fail 'the removal run failed'
 # record with egress false passes through and is held.
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
 mkdir -p "$(dirname "$DROPIN")" "$TMP/egress"; : >"$DROPIN"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=t \
-  -keyout "$TMP/egress/ca.key" -out "$TMP/egress/ca.crt" >/dev/null 2>&1 || fail 'cannot make a test CA'
-FP="sha256:$(openssl x509 -in "$TMP/egress/ca.crt" -outform DER | sha256sum | cut -d' ' -f1)"
+# The reason the agent reports is redacted, and redact masks a run of 12 digits, which a random
+# fingerprint's hex holds now and then: the test CA is made again until its
+# fingerprint holds none, so the reason below is reported whole.
+FP=''
+for _ in {1..20}; do
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=t \
+    -keyout "$TMP/egress/ca.key" -out "$TMP/egress/ca.crt" >/dev/null 2>&1 || fail 'cannot make a test CA'
+  FP="sha256:$(openssl x509 -in "$TMP/egress/ca.crt" -outform DER | sha256sum | cut -d' ' -f1)"
+  ! grep -Eq '[0-9]{12}' <<<"$FP" && break
+done
+! grep -Eq '[0-9]{12}' <<<"$FP" || fail "no test CA in 20 whose fingerprint redact leaves whole: $FP"
 dist_ca() { # dist_ca CA|'' [RECORD-JQ]: the dist copy of cpy-1 with that egress_ca_sha256, its record edited
   dist_make cpy-1 "$HC1"
   [[ -z "$1" ]] || { jq --arg c "$1" '.egress_ca_sha256 = $c' "$D1/manifest.json" >"$TMP/m.x" && mv "$TMP/m.x" "$D1/manifest.json"; }
