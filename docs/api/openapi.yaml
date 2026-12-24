@@ -5544,8 +5544,10 @@ paths:
                       1.64.0 (host failover design §5), to the builder: the retired, host-managed
                       builds with a published copy that no host holds (by every host's last
                       inventory, a stale one included), that no registered build shares the build
-                      id of, and that no host assigned the copy may be copying (its last inventory's
-                      `copying` lists it, or it has sent none since the control plane started). The
+                      id of, and that no host assigned the copy may be copying (its last inventory,
+                      at most 360 s old, lists it in `copying`, or it has sent none in the 360 s
+                      since the control plane started; a host whose copy ended `incompatible` is not
+                      waited for). The
                       agent deletes the copy, after checking its template record is the named
                       build's, and reports `unpublished`. Absent when empty
         '400':

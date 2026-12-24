@@ -277,7 +277,9 @@ export function copiesFor(
  * `holders` (every host's last inventory, stale ones included), with no registered build of the
  * same build id (a rebuild of the same bytes, whose copies the dist copy still serves), and copied
  * by no assigned host (`copies`) for which `copying` says it may be (its inventory's `copying`, a
- * retry of a failed copy included), so the dist copy is never deleted under a running copy.
+ * retry of a failed copy included), so the dist copy is not deleted under a running copy. An
+ * assignment that ended `incompatible` is never listed again, so it copies nothing and waits for
+ * nothing.
  */
 export function unpublishFor(
   docs: readonly TemplateDoc[],
@@ -299,7 +301,9 @@ export function unpublishFor(
         b.claim?.host === host &&
         !live.has(b.buildId) &&
         !held.has(b.buildId) &&
-        !Object.keys(b.copies ?? {}).some((h) => copying(h, b.buildId))
+        !Object.entries(b.copies ?? {}).some(
+          ([h, a]) => a.failed?.code !== 'incompatible' && copying(h, b.buildId),
+        )
       )
         out.set(`${b.buildId} ${b.dist.snapshot}`, {
           buildId: b.buildId,

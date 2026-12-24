@@ -672,7 +672,9 @@ then it gets no worker token for the build (`403 this host does not own this bui
 ([Retired builds](#retired-builds)), the builder gets `unpublish`: the agent deletes
 `$SBX_SHARED/dist/<snapshot>/`, after checking its record is the named build's, and reports
 `unpublished`. It is not listed while a registered build shares the build id, or while a host
-assigned the copy may be copying it.
+assigned the copy may be copying it: its last inventory, at most 360 s old, lists the build in
+`copying`, or it has not reported in the 360 s since the control plane started. A host whose copy
+ended `incompatible` is not waited for, nor is one silent longer (gone, or renamed).
 
 **Seeing a copy's state.**
 

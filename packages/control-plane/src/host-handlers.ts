@@ -278,7 +278,15 @@ export class HostRegistry {
   private readonly hosts = new Map<string, HostState>();
   /** host id -> the admin's narrowing (host-limits.ts), as the hosts store holds it. */
   private readonly narrowed = new Map<string, HostLimits>();
-  constructor(narrowings: Iterable<[string, HostLimits]> = []) {
+  /**
+   * `startedAtS`: when this control plane started (epoch s), from which an unseen host may be
+   * copying for HOST_STALE_S (mayBeCopying); absent, the first mayBeCopying call's time, which is no
+   * earlier, so the window only grows.
+   */
+  constructor(
+    narrowings: Iterable<[string, HostLimits]> = [],
+    private startedAtS?: number,
+  ) {
     for (const [id, n] of narrowings) this.narrowed.set(id, limitsOf(n));
   }
   /**
@@ -290,13 +298,19 @@ export class HostRegistry {
   /** `${host} ${buildId}` -> the last `copy not assigned` line logged, and when (logCopyRefusal). */
   private readonly copyRefusals = new Map<string, { line: string; at: number }>();
   /**
-   * Whether the host may be copying the build (unpublishFor): its last inventory lists the build in
-   * `copying`, or it has not reported since this control plane started (in memory, as all host
-   * state: a host copying across a restart says so in its first inventory).
+   * Whether the host may be copying the build (unpublishFor), for HOST_STALE_S at most: its last
+   * inventory, at most HOST_STALE_S old, lists the build in `copying`; or it has not reported since
+   * this control plane started (in memory, as all host state: a host copying across a restart says
+   * so in its first inventory), less than HOST_STALE_S ago. A live agent reports far more often than
+   * that, mid-copy too, so a host silent longer (gone, decommissioned, renamed) no longer holds a
+   * retired build's dist copy for good. A dist copy deleted under a straggler's copy costs that copy,
+   * never its integrity: the agent compares the dist copy's manifest after copying, and the probe
+   * restore hashes every file.
    */
-  mayBeCopying(host: string, buildId: string): boolean {
+  mayBeCopying(host: string, buildId: string, nowS: number): boolean {
     const st = this.hosts.get(host);
-    return st === undefined || (st.copying ?? []).includes(buildId);
+    if (st === undefined) return nowS - (this.startedAtS ??= nowS) < HOST_STALE_S;
+    return nowS - st.at <= HOST_STALE_S && (st.copying ?? []).includes(buildId);
   }
   /**
    * Whether to log this `copy not assigned` line: when it differs from the last one logged for its
@@ -2266,7 +2280,7 @@ async function distributionOf(
     docs,
     host,
     (deps.hosts?.all() ?? []).map(([, h]) => h.holds),
-    (h, id) => deps.hosts?.mayBeCopying(h, id) ?? true,
+    (h, id) => deps.hosts?.mayBeCopying(h, id, nowS) ?? true,
   );
   const copy: CopyEntry[] = [];
   if (!views.some((v) => v.id === host)) return { publish, copy, unpublish };

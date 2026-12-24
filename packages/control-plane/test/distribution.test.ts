@@ -729,6 +729,16 @@ describe('unpublishFor (host failover §5)', () => {
     expect(unpublishFor([docOf(retired)], 'host-a', [{}], copying)).toHaveLength(1);
   });
 
+  it('waits for no host whose assignment ended incompatible: it is never listed the copy again', () => {
+    const copies = {
+      'host-b': { at: NOW_S, failed: { code: 'incompatible' as const, reason: 'r', at: NOW_S } },
+    };
+    const copying = (h: string) => h === 'host-b';
+    expect(unpublishFor([docOf({ ...retired, copies })], 'host-a', [{}], copying)).toEqual([
+      { buildId: BUILD, snapshot: 'snap-1' },
+    ]);
+  });
+
   it('lists no registered build and no build without a dist copy', () => {
     expect(unpublishFor([docOf({ dist: DIST })], 'host-a', [{}])).toEqual([]);
     expect(unpublishFor([docOf({ status: 'retired' })], 'host-a', [{}])).toEqual([]);
@@ -995,6 +1005,39 @@ describe('the wanted answer: publish, copy and unpublish (host failover §5)', (
     expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
     await inventory(d, 'host-b', []);
     expect((await wanted(d, 'host-a')).unpublish).toHaveLength(1);
+  });
+
+  it('waits for an unseen assigned host only HOST_STALE_S after the start (a host gone or renamed)', async () => {
+    const { d, cat, advance } = setup();
+    d.hosts = new HostRegistry([], NOW_S);
+    await seed(cat, {
+      status: 'retired',
+      dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      copies: { 'host-gone': { at: NOW_S - 86400 } },
+    });
+    advance(HOST_STALE_S - 1);
+    await inventory(d, 'host-a', []);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
+    advance(1);
+    await inventory(d, 'host-a', []);
+    expect((await wanted(d, 'host-a')).unpublish).toEqual([{ buildId: BUILD, snapshot: 'snap-1' }]);
+  });
+
+  it('waits for a copy a host reported in progress only while that inventory is at most HOST_STALE_S old', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, {
+      status: 'retired',
+      dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S } },
+    });
+    await inventory(d, 'host-b', [], {}, [BUILD]);
+    advance(HOST_STALE_S);
+    await inventory(d, 'host-a', []);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('unpublish');
+    // host-b went silent mid-copy: past HOST_STALE_S it no longer holds the dist copy.
+    advance(1);
+    await inventory(d, 'host-a', []);
+    expect((await wanted(d, 'host-a')).unpublish).toEqual([{ buildId: BUILD, snapshot: 'snap-1' }]);
   });
 
   it('changes the wanted version when a copy is listed', async () => {

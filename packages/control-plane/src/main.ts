@@ -1034,7 +1034,8 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
     buildOwners: new RedisBuildOwners(client as unknown as OwnerRedisLike),
     ...stores,
     // Each host's narrowing (#1210) applies from its first inventory after the start.
-    hosts: new HostRegistry(stores.hostLimits?.all()),
+    // Its start time bounds how long an unseen host may be copying (mayBeCopying).
+    hosts: new HostRegistry(stores.hostLimits?.all(), Math.floor(Date.now() / 1000)),
     // github or oidc, per SH_IDENTITY_PROVIDER (identityProviderFromEnv above); the oidc
     // provider additionally carries the browser-callback half the seam defines.
     identity: identityProviderFromEnv(env),

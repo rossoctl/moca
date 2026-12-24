@@ -215,9 +215,13 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   - `unpublish` `{buildId, snapshot}`, to the builder: a retired, host-managed build with a `dist`
     that no host holds (every host's last inventory, stale ones included), that no registered
     build shares the build id of (a rebuild of the same bytes, which the copy still serves), and
-    that no assigned host may be copying: its inventory's top-level `copying` lists the build, or
-    it has not reported since the control plane started. So a dist copy is never deleted under a
-    running copy.
+    that no assigned host may be copying: its inventory's top-level `copying` lists the build and
+    is at most `HOST_STALE_S` (360 s) old, or it has not reported since the control plane started,
+    less than `HOST_STALE_S` ago; an assignment that ended `incompatible` is not waited for. So a
+    dist copy is not deleted under a running copy, and a host gone or renamed does not keep it for
+    good. A straggler's copy (a host partitioned past `HOST_STALE_S`) loses its source at worst,
+    never its integrity: the agent compares the manifest after the copy, and the probe hashes every
+    file.
 - **The route.** `POST /v1/hosts/{host}/distribution`, the host's bearer, one event per report:
   `published` (`snapshot`, `sizeBytes`) and `unpublished` from the builder only, `copy_failed`
   (`code`: `incompatible`, `hash_mismatch`, `copy_failed` or `disk`; `reason`, cut to 1024

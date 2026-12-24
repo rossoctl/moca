@@ -41,7 +41,9 @@ standby until a move names its host. Additive:
   never. A long-poll `version` covers the three lists when present.
 - `POST /v1/hosts/{host}/inventory` takes `limits.shared` (the host mounts the shared filesystem:
   only such a host is told to publish or copy) and a top-level `copying` (the build ids whose copy
-  is in progress there: a published copy is not unpublished under a running copy).
+  is in progress there: a published copy is not unpublished under a running copy, while that
+  inventory is at most 360 s old; a host that has not reported since the control plane started is
+  waited for 360 s).
 - Placement pins each registered store build to one host: with worker tokens on, the owner its
   ownership record names, else the host that built it; with them off, the host that built it (the
   records, which only a token's epoch can fence, are not read). It is placed only there, and
