@@ -878,6 +878,37 @@ describe('the wanted answer: publish, copy and unpublish (host failover §5)', (
     expect((await stored(cat)).copies).toEqual({ 'host-b': { at: NOW_S - 7, failed } });
   });
 
+  it.each([
+    ['disk', 'is not listed', undefined],
+    ['copy_failed', 'is listed', 1],
+  ] as const)(
+    'under the lock, an assignment another pass wrote with a %s failure past its backoff %s (its room waits for the next pass)',
+    async (code, _what, listed) => {
+      const { d, cat } = setup();
+      await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
+      await inventory(d, 'host-b', []);
+      const lock = activationLock(cat);
+      const watched = lockOn('activation', lock);
+      let release: (() => void) | undefined;
+      const held = lock.run('activation', () => new Promise<void>((r) => (release = r)));
+      await until(() => release !== undefined);
+      const w = wanted(d, 'host-b');
+      await until(() => watched.held() === 1);
+      // Written while this pass waited for the lock: its room is judged by the next pass, not here.
+      const failed = { code, reason: 'r', at: NOW_S - COPY_RETRY_S, count: 1 };
+      await cat.update('t1', async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((b) => ({
+          ...b,
+          copies: { 'host-b': { at: NOW_S - COPY_RETRY_S - 7, failed } },
+        })),
+      }));
+      release!();
+      await held;
+      expect((await w).copy?.length).toBe(listed);
+    },
+  );
+
   it('logs and assigns nothing when the host has no room, and assigns once it has', async () => {
     const { d, cat } = setup();
     await seed(cat, { dist: { snapshot: 'snap-1', sizeBytes: GiB, at: NOW_S } });
