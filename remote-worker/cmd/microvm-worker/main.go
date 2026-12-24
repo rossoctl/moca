@@ -623,16 +623,25 @@ const metadataTimeout = 300 * time.Millisecond
 // back to a stable, non-cloud host identity when none answer, so bare-metal and
 // other-hypervisor hosts still get a real check instead of none.
 func detectHostInstanceType(ctx context.Context) string {
+	t, _ := hostInstanceType(ctx)
+	return t
+}
+
+// hostInstanceType is detectHostInstanceType, and whether the answer came from a cloud
+// metadata service (false: the DMI fallback, stableHostIdentity). The fallback is also what a
+// cloud host reads when its metadata service is slower than metadataTimeout, so a mismatch
+// read from it may be no mismatch at all; -probe-restore does not bar a build on one.
+func hostInstanceType(ctx context.Context) (string, bool) {
 	if t := ec2InstanceType(ctx); t != "" {
-		return t
+		return t, true
 	}
 	if t := gcpMachineType(ctx); t != "" {
-		return t
+		return t, true
 	}
 	if t := azureVMSize(ctx); t != "" {
-		return t
+		return t, true
 	}
-	return stableHostIdentity()
+	return stableHostIdentity(), false
 }
 
 func metadataGET(ctx context.Context, url string, headers map[string]string) string {

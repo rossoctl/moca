@@ -26,7 +26,7 @@ import (
 const (
 	probeOK           = 0
 	probeUnusable     = 2 // usage, or a snapshot that fails verification or its own workspace check
-	probeOtherType    = 3 // the manifest's instance_type is not this host's
+	probeOtherType    = 3 // the manifest's instance_type is not this host's, read from a metadata service
 	probeIncompatible = 4 // the snapshot's load, resume or `true` failed
 	probeHostFailed   = 5 // the probe could not run on this host
 )
@@ -54,7 +54,9 @@ type probePool interface {
 type probeHost struct {
 	newLauncher func(get func(string) string, snapDir string, perVMBytes int64) (vmpool.Launcher, error)
 	newPool     func(cfg vmpool.Config, lc vmpool.Launcher) (probePool, error)
-	detect      func(context.Context) string
+	// detect is this host's instance type, and whether a metadata service gave it
+	// (hostInstanceType).
+	detect func(context.Context) (string, bool)
 	// preflight checks the host has what a restore runs (probeTools); nil checks nothing.
 	preflight  func(get func(string) string) error
 	cgroupRoot string           // the cgroup2 mount; "" = vmpool.Cgroup2Root
@@ -74,7 +76,7 @@ func productionProbeHost(stderr io.Writer) probeHost {
 			}
 			return p, nil
 		},
-		detect:    detectHostInstanceType,
+		detect:    hostInstanceType,
 		preflight: probeTools,
 		stderr:    stderr,
 	}
@@ -173,12 +175,15 @@ func probeSliceFor(parent string) string {
 // SIGTERM cancel the probe, whose VM is then destroyed and its run removed before exit.
 //
 // Exit 0 (probeOK): verified, restored, `true` ran and the VM was destroyed. 2: usage, or a
-// snapshot that fails verification. 3: another instance type. 4: the snapshot's load, its
+// snapshot that fails verification. 3: another instance type, this host's read from a
+// metadata service. 4: the snapshot's load, its
 // resume or its `true` failed, within the probe's deadline (vmpool.ErrProbeSnapshot). 5: the
 // probe could not run on this host (a missing jailer, Firecracker or mkfs.ext4, a /dev/kvm
 // that does not open read-write, the restore's setup before the load: its cgroup, jail,
 // workspace image, jailer or API socket; the probe's deadline, the launcher, the pool, a
-// failed close, a signal). The last stderr line names the outcome. Firecracker only: the Cloud Hypervisor arm's systemd scopes and
+// failed close, a signal), or another instance type read from the DMI fallback
+// (hostInstanceType), which a cloud host with a slow metadata service also reads. The last
+// stderr line names the outcome. Firecracker only: the Cloud Hypervisor arm's systemd scopes and
 // run directory are not per-run, so it exits 5.
 func probeRestore(dir string, get func(string) string, h probeHost) int {
 	logger := log.New(h.stderr, "", log.LstdFlags)
@@ -205,7 +210,18 @@ func runProbe(dir string, get func(string) string, h probeHost, logger *log.Logg
 	if code != 0 {
 		return probeUnusable, "the snapshot did not verify (above)"
 	}
-	if err := verifyInstanceType(iso, man.InstanceType, h.detect); err != nil {
+	// Exit 3 bars the build from this host for good, so only a type a metadata service gave: the
+	// DMI fallback is also what a cloud host reads when its metadata service is slow, a mismatch
+	// that the next probe may not see. One read from the fallback is exit 5, retried.
+	fromMetadata := false
+	if err := verifyInstanceType(iso, man.InstanceType, func(ctx context.Context) string {
+		t, m := h.detect(ctx)
+		fromMetadata = m
+		return t
+	}); err != nil {
+		if !fromMetadata {
+			return probeHostFailed, err.Error() + "; this host's type is its DMI product name, read when no metadata service answered, so the build is not barred on it"
+		}
 		return probeOtherType, err.Error()
 	}
 	switch kind := vmpool.VMMKind(env(iso, "SH_VMM", string(vmpool.Firecracker))); kind {

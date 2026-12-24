@@ -1753,7 +1753,8 @@ unpublish() {
 #      (kept in step with it by hand), SH_PARENT_CGROUP sbx.slice/sbx-probe.slice (so no worker may be
 #      named `probe`: WORKER_RE) and the workers' jail base, SH_CHROOT_BASE=$SBX_SRV/jail (the probe
 #      works in its own probe/ under it), with fd 7 (the lock) closed. Its exit: 0 held; 2
-#      hash_mismatch; 3 incompatible; 4 copy_failed the first time, with
+#      hash_mismatch; 3 (another instance type, from a metadata service) incompatible; 4 (the
+#      snapshot's load, resume or `true` failed) copy_failed the first time, with
 #      $SBX_SRV/copy-probe-failed/<hex>, and incompatible the second time in a row (the marker there);
 #      5, or anything else, copy_failed. Any exit but 4 removes the marker. The reason is the probe's
 #      last stderr line, redacted.

@@ -84,6 +84,7 @@ func (p fakeProbePool) Close() error                { return p.closeErr }
 // snapshot built on example.metal, a host that reports example.metal, the counting fake.
 type probeCase struct {
 	hostType string
+	fromDMI  bool // the host type came from the DMI fallback, not a metadata service
 	lc       *probeLauncher
 	env      map[string]string // over SH_CHROOT_BASE and SH_PARENT_CGROUP
 	man      func(*vmpool.Manifest)
@@ -184,7 +185,7 @@ func runProbeCase(t *testing.T, c probeCase) probeRun {
 			}
 			return p, nil
 		},
-		detect:     func(context.Context) string { return c.hostType },
+		detect:     func(context.Context) (string, bool) { return c.hostType, !c.fromDMI },
 		preflight:  func(func(string) string) error { return c.tools },
 		cgroupRoot: r.cgRoot,
 		signals:    c.signals,
@@ -330,6 +331,19 @@ func TestProbeRestoreRefusesOtherInstanceType(t *testing.T) {
 		t.Errorf("restores=%d, last line %q; want none and both types named", r.lc.restores, lastLine(r.stderr))
 	}
 	r = runProbeCase(t, probeCase{hostType: "other.metal", env: map[string]string{instanceTypeCheckOverrideEnv: "true"}})
+	wantCode(t, r, probeOK, "restored")
+}
+
+// A type read from the DMI fallback is what a cloud host reads when its metadata service is
+// slower than metadataTimeout: a mismatch on it is exit 5, retried, never 3 (barred for good).
+func TestProbeRestoreDoesNotBarABuildOnTheDMIFallback(t *testing.T) {
+	r := runProbeCase(t, probeCase{hostType: "Google Compute Engine", fromDMI: true})
+	wantCode(t, r, probeHostFailed, "DMI product name")
+	if !strings.Contains(lastLine(r.stderr), "example.metal") || r.lc.restores != 0 {
+		t.Errorf("restores=%d, last line %q; want none and both types named", r.lc.restores, lastLine(r.stderr))
+	}
+	// A match read from the fallback (a bare-metal host, built on its like) restores as before.
+	r = runProbeCase(t, probeCase{hostType: "example.metal", fromDMI: true})
 	wantCode(t, r, probeOK, "restored")
 }
 
