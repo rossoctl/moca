@@ -248,11 +248,12 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   verification), reported `hash_mismatch`; 3 another instance type, this host's from a cloud
   metadata service, `incompatible` (one from the DMI fallback, which a cloud host also reads when its
   metadata service is slow, is 5); 4 the
-  snapshot's load, its resume or its `true` failed within the probe's deadline (vmpool's
-  `ErrProbeSnapshot`), `copy_failed` the first time and `incompatible` the second time in a row (a
+  snapshot's load (Firecracker refusing it with a `fault_message`), its resume or its `true` failed
+  within the probe's deadline (vmpool's `ErrProbeSnapshot`), `copy_failed` the first time and `incompatible` the second time in a row (a
   marker, `$SBX_SRV/copy-probe-failed/<hex>`, between them); 5 the probe could not run on this host
   (a missing jailer, Firecracker or `mkfs.ext4`, a `/dev/kvm` that does not open read-write, the
-  restore's setup before the load: its cgroup, jail, workspace image, jailer or API socket; the
+  restore's setup before the load: its cgroup, jail, workspace image, jailer or API socket; a load
+  Firecracker never answers (a VMM the host killed); the
   probe's 90 s deadline, a signal, the Cloud Hypervisor VMM, another instance type read from the DMI
   fallback), `copy_failed`. Only after exit 0 is the directory
   renamed to its final name (a directory already there with the dist copy's manifest and no

@@ -72,21 +72,34 @@ func TestFirecrackerRestoreMarksOnlyTheSnapshotLoad(t *testing.T) {
 		err := loadMarkRestore(t, true, func(sock string) bool {
 			// The API socket comes up, as Firecracker's does, and refuses the load.
 			once.Do(func() {
-				ln, err := net.Listen("unix", sock)
-				if err != nil {
-					t.Fatalf("listen on %s: %v", sock, err)
-				}
-				srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = w.Write([]byte(`{"fault_message":"Load snapshot error: Snapshot file is invalid"}`))
-				})}
-				go func() { _ = srv.Serve(ln) }()
-				t.Cleanup(func() { _ = srv.Close() })
+				serveLoad(t, sock, []byte(`{"fault_message":"Load snapshot error: Snapshot file is invalid"}`))
 			})
 			return true
 		})
 		if !errors.Is(err, ErrSnapshotLoad) || !strings.Contains(err.Error(), "Snapshot file is invalid") {
 			t.Fatalf("Restore = %v, want ErrSnapshotLoad with the fault message", err)
+		}
+	})
+	t.Run("no answer to the load", func(t *testing.T) {
+		// A VMM the host killed (a cgroup or OOM kill) after its socket came up answers nothing:
+		// a transport error, the host's, not the snapshot's.
+		var once sync.Once
+		err := loadMarkRestore(t, true, func(sock string) bool {
+			once.Do(func() { serveLoad(t, sock, nil) })
+			return true
+		})
+		if !strings.Contains(err.Error(), "load snapshot") || errors.Is(err, ErrSnapshotLoad) {
+			t.Fatalf("Restore = %v, want an unmarked load failure", err)
+		}
+	})
+	t.Run("a refusal with no fault message", func(t *testing.T) {
+		var once sync.Once
+		err := loadMarkRestore(t, true, func(sock string) bool {
+			once.Do(func() { serveLoad(t, sock, []byte("Internal Server Error")) })
+			return true
+		})
+		if !strings.Contains(err.Error(), "status 500") || errors.Is(err, ErrSnapshotLoad) {
+			t.Fatalf("Restore = %v, want an unmarked load failure", err)
 		}
 	})
 	t.Run("API socket never appears", func(t *testing.T) {
@@ -101,4 +114,32 @@ func TestFirecrackerRestoreMarksOnlyTheSnapshotLoad(t *testing.T) {
 			t.Fatalf("Restore = %v, want an unmarked hardlink failure", err)
 		}
 	})
+}
+
+// serveLoad stands in for Firecracker's API socket at sock: every request is answered with body
+// (a 400 when it is a fault_message, else a 500), or, with body nil, its connection is closed
+// unanswered, as by a VMM killed mid-request.
+func serveLoad(t *testing.T, sock string, body []byte) {
+	t.Helper()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen on %s: %v", sock, err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body == nil {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		status := http.StatusInternalServerError
+		if strings.Contains(string(body), "fault_message") {
+			status = http.StatusBadRequest
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
 }

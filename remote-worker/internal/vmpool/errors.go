@@ -29,9 +29,10 @@ var ErrWorkspaceSync = errors.New("workspace sync failed")
 // ErrClosed means the pool is shutting down.
 var ErrClosed = errors.New("vmpool: closed")
 
-// ErrSnapshotLoad marks a Restore failure in the snapshot's own load (Firecracker's
-// LoadSnapshot), as against one in the host's setup before it: the VM's cgroup, its jail,
-// the workspace image, the jailer and its API socket. A launcher marks its load failure
+// ErrSnapshotLoad marks a Restore failure in the snapshot's own load: Firecracker refusing
+// LoadSnapshot with a fault_message. Not a failure in the host's setup before it (the VM's
+// cgroup, its jail, the workspace image, the jailer and its API socket), nor a load with no
+// answer (a VMM the host killed mid-load). A launcher marks its load failure
 // with MarkSnapshotLoad; errors.Is matches the mark. Probe reads it (ErrProbeSnapshot).
 var ErrSnapshotLoad = errors.New("vmpool: snapshot load failed")
 

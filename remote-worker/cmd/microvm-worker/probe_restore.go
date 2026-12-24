@@ -176,11 +176,11 @@ func probeSliceFor(parent string) string {
 //
 // Exit 0 (probeOK): verified, restored, `true` ran and the VM was destroyed. 2: usage, or a
 // snapshot that fails verification. 3: another instance type, this host's read from a
-// metadata service. 4: the snapshot's load, its
-// resume or its `true` failed, within the probe's deadline (vmpool.ErrProbeSnapshot). 5: the
-// probe could not run on this host (a missing jailer, Firecracker or mkfs.ext4, a /dev/kvm
-// that does not open read-write, the restore's setup before the load: its cgroup, jail,
-// workspace image, jailer or API socket; the probe's deadline, the launcher, the pool, a
+// metadata service. 4: the snapshot's load (Firecracker refusing it), its resume or its
+// `true` failed, within the probe's deadline (vmpool.ErrProbeSnapshot). 5: the probe could not
+// run on this host (a missing jailer, Firecracker or mkfs.ext4, a /dev/kvm that does not open
+// read-write, the restore's setup before the load: its cgroup, jail, workspace image, jailer
+// or API socket; a load Firecracker never answers; the probe's deadline, the launcher, the pool, a
 // failed close, a signal), or another instance type read from the DMI fallback
 // (hostInstanceType), which a cloud host with a slow metadata service also reads. The last
 // stderr line names the outcome. Firecracker only: the Cloud Hypervisor arm's systemd scopes and

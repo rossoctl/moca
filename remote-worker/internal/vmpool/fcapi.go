@@ -114,6 +114,18 @@ type fcFault struct {
 	FaultMessage string `json:"fault_message"`
 }
 
+// fcRefusal is Firecracker's own refusal of a request: an answer with a status of 300 or more and
+// a fault_message. Unlike a transport error (no answer: a VMM the host killed, or that crashed), it
+// is the VMM saying why, which is what Restore marks as the snapshot's (ErrSnapshotLoad).
+type fcRefusal struct {
+	method, path, fault string
+	status              int
+}
+
+func (e *fcRefusal) Error() string {
+	return fmt.Sprintf("fcapi: %s %s: %s (status %d)", e.method, e.path, e.fault, e.status)
+}
+
 func (c *fcClient) do(ctx context.Context, method, path string, body any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -138,7 +150,7 @@ func (c *fcClient) do(ctx context.Context, method, path string, body any) error 
 		// decision that needs the VMM's own stated reason, not just an HTTP code.
 		var fault fcFault
 		if err := json.Unmarshal(respBody, &fault); err == nil && fault.FaultMessage != "" {
-			return fmt.Errorf("fcapi: %s %s: %s (status %d)", method, path, fault.FaultMessage, resp.StatusCode)
+			return &fcRefusal{method: method, path: path, fault: fault.FaultMessage, status: resp.StatusCode}
 		}
 		return fmt.Errorf("fcapi: %s %s: status %d: %s", method, path, resp.StatusCode, string(respBody))
 	}
