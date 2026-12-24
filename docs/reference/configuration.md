@@ -457,7 +457,9 @@ constant: 40) and `flushS` (the fence's two storage steps, the pool close and th
 worker reads it. A value the worker would refuse is logged on stderr, exit 2. The host agent runs
 it once with the bundle's `worker-defaults.env` and once per installed worker, each run given only
 the unit's VMM lines and the two term lines of the worker's env file (never its token), and reports
-the largest of each term. An older binary without the flag reports none, which turns failover off for
+the largest of each term. A worker reads the two only from its `/etc/sbx/workers/<id>.env`, which
+`install-host.sh` writes them into, when set, from the worker bundle's `worker.env` or, for an agent
+install, the host bundle's `worker-defaults.env`; a value that is not a whole number of seconds from 1 (no sign or leading zero) fails the install. An older binary without the flag reports none, which turns failover off for
 the whole deployment (the takeover wait is the largest over every host's report): after upgrading `microvm-worker`, restart the workers before relying on failover, since
 the agent reports the binary on disk, not the one each worker runs.
 

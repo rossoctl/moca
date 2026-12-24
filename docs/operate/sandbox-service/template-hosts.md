@@ -734,12 +734,28 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    (the safety argument rests on Ceph blocklisting a timed-out client), and so does a worker's
    `SH_EXEC_FSYNC_SECONDS` that is not below `session_timeout`.
 
-4. **Upgraded workers, restarted.** The agent reports the worker's terms from
-   `microvm-worker -fence-times` on the binary on disk, with each installed worker's settings. A
-   worker still running an older binary, or settings older than its env file, is not what the
-   report describes: after upgrading `microvm-worker`, or editing a worker's env file
-   (`worker-defaults.env` or a worker's `<id>.env`), restart the workers before relying on
-   failover.
+4. **Upgraded workers, restarted, with their terms in their env files.** The agent reports the
+   worker's terms from `microvm-worker -fence-times` on the binary on disk, with the host bundle's
+   `worker-defaults.env` and each installed worker's `/etc/sbx/workers/<id>.env`. A worker reads
+   `SH_WORKER_SELF_FENCE_SECONDS` and `SH_EXEC_FSYNC_SECONDS` (unset: 60 and 30) only from its
+   `<id>.env`, so set them where that file is written from:
+   - **Agent-installed workers:** in `/etc/sbx/host-agent/worker-defaults.env`.
+     `install-host.sh --agent` checks each (a whole number of seconds from 1, no sign or leading
+     zero; anything else fails the install) and writes it into each worker's `<id>.env`. The edit
+     changes the file's sha256, so with `SBX_AGENT_INSTALL=1` the agent reinstalls each
+     agent-installed worker, which restarts it: a running one once it is idle
+     ([A changed `worker-defaults.env`](#a-changed-worker-defaultsenv)). `setup.sh` does not write
+     the two lines, and `install-host.sh --host-agent` replaces the file with the bundle's: add
+     them again after copying a new host bundle.
+   - **Operator-installed workers:** in the worker bundle's `worker.env` before `install-host.sh`,
+     which checks them the same way and writes them into `<id>.env`. A hand edit of `<id>.env`
+     works until the next install, which rewrites the file from the bundle; restart the worker
+     after one.
+
+   A worker still running an older binary, or settings older than its `<id>.env`, is not what
+   the report describes: after upgrading `microvm-worker`, or editing an `<id>.env` by hand,
+   restart the workers before relying on failover.
+
 5. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
    Upgrade the relay to this release first: only it drops a checked session whose live writes stop
    landing (the `attach for <id> closed: ...` line under [Reading the logs](#reading-the-logs)),
@@ -1323,8 +1339,9 @@ install-host.sh --agent DIR --token-file /etc/sbx/workers/<worker>.token --snaps
 - **`DIR`** is the host bundle (the agent passes `SBX_AGENT_BUNDLE`, `/etc/sbx/host-agent`). Its
   `worker-defaults.env` holds exactly `RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`,
   `SH_WORKSPACE_IMAGE_MB`, `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S`,
-  `SH_LEASE_CACHE_DROP_CEILING_S`, `SH_LEASE_FPR_ORDER` and, when set, `SH_LEASE_HINTS` and
-  `SH_LEASE_TIMING`, checked as a worker bundle's are. Any other key, `SANDBOX_TOKEN` and
+  `SH_LEASE_CACHE_DROP_CEILING_S`, `SH_LEASE_FPR_ORDER` and, when set, `SH_LEASE_HINTS`,
+  `SH_LEASE_TIMING`, `SH_WORKER_SELF_FENCE_SECONDS` and `SH_EXEC_FSYNC_SECONDS`, checked as a worker
+  bundle's are. Any other key, `SANDBOX_TOKEN` and
   `SANDBOX_ID` included, is refused. It may also hold a `relay-ca.crt`. The worker id is the
   template record's `worker`, which must be a template worker's (`sbx_<template>_<12 hex>`).
 - **`--token-file`** names the worker token the agent wrote. It must be exactly
