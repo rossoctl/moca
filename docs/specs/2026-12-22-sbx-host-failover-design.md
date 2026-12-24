@@ -205,10 +205,13 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   - `copy` `{template, buildId, worker, snapshot, sizeBytes}`, to a shared host that is not the
     builder, does not hold the build and is fresh (one placement reads): each registered,
     host-managed build with a `dist`. An existing assignment is listed again unless it failed
-    `incompatible` (never again) or failed otherwise less than `COPY_RETRY_S` (600 s) ago. A new one
-    is written (`copies[host] = {at}`) before it is listed, under the activation lock, only if the
-    build read again there is still registered, published and unassigned to the host, and only if
-    the disk rule below holds. A retired build is never listed.
+    `incompatible` (never again) or failed otherwise less than its wait ago: `COPY_RETRY_S` (600 s),
+    doubled per failure in a row (the failure's `count`) to at most a day, so a host-side fault does
+    not re-read the whole snapshot from shared storage every 600 s. The wanted pass clears a failure
+    other than `incompatible` once the host holds the build. A new assignment is written
+    (`copies[host] = {at}`) before it is listed, under the activation lock, only if the build read
+    again there is still registered, published and unassigned to the host, and only if the disk rule
+    below holds. A retired build is never listed.
   - `unpublish` `{buildId, snapshot}`, to the builder: a retired, host-managed build with a `dist`
     that no host holds (every host's last inventory, stale ones included), that no registered
     build shares the build id of (a rebuild of the same bytes, which the copy still serves), and
@@ -246,10 +249,15 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   record is probed in place instead), verified there again (`-verify-snapshot`, which seeds the workers'
   cache; a failure is `hash_mismatch`), and the record written last, byte for byte under its own
   name: only then is the build held. A worker binary without `-probe-restore` fails the copy as
-  `copy_failed` before any bytes move.
+  `copy_failed` before any bytes move. So does a build this host's install would refuse
+  (`copy_guard`, before the copy and again on the copied record): the agent's bounds
+  (`SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS`, `SBX_AGENT_MAX_GUEST_MB`) are `copy_failed`, and
+  with egress credentials on, a snapshot whose `egress_ca_sha256` is not this host's CA is
+  `incompatible` (`install-host.sh`'s `check_snapshot_ca`, which the probe, run with no egress,
+  never meets).
 - **Worker tokens**: the control plane issues a build's token to its builder, or to a host in its
-  copy assignment whose copy has not failed `incompatible` (an earlier failure of another code is
-  kept after a retry that succeeds and does not refuse), and only while that host's last inventory
+  copy assignment whose copy has not failed `incompatible` (a failure of another code does not
+  refuse; the wanted pass clears it once the host holds the build), and only while that host's last inventory
   holds it (the builder's `built` report after that inventory also counts; an assignee's does not).
   This changes self-serve spec §3.2's "not the building host" refusal and ADR-0051's "issued only to
   the host that built the build". ADR-0051 keyed the token to the control plane's own claim record,
@@ -262,14 +270,17 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   one host and one build; the relay still checks it at attach.
 - **Placement**: a build still runs on one host at a time, pinned to its owner (§6.2). A copy is a
   standby: held-but-not-running costs disk, not memory, and placement uses it only once a move makes
-  its host the owner.
+  its host the owner. Whether a pinned build is held (a create's reuse, a rebuild's supersede, a
+  first-use lease, Retry-After) is judged by its pin too, never by a copy elsewhere.
 - **When to copy**: eagerly, when the build is registered (published), to every eligible host
   (calls, §13). Lazy copying would put a multi-GiB copy (the `memfile` is the guest's RAM) inside the
   takeover window.
 - **Restore compatibility**: a snapshot restores only on a host with the same CPU model, KVM and
   Firecracker/CH version. The probe restore above proves it on the copying host before the build is
   held there. A host whose probe says `incompatible` is never assigned that build's copy again and
-  never issued its token, so placement never moves the build there.
+  never issued its token, so placement never moves the build there. Failover for egress builds
+  needs one egress CA across the deployment's hosts: each host otherwise has its own
+  (`install-host.sh` generates one per host), and every copy of an egress build is `incompatible`.
 - **Disk**: a host is assigned a copy only if
   `diskFreeGb − pending − ceil(sizeBytes / 2^30) − SH_COPY_DISK_MARGIN_GB ≥ diskFloorGb`, both
   figures from that host's last inventory (`diskFloorGb` is the agent's `SBX_DISK_FLOOR_GB`).

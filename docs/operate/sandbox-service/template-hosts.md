@@ -614,29 +614,46 @@ probe-restored:
 
 A failure removes what the copy left and is reported `copy_failed` with a code:
 
-| Code            | What failed                                                                                                                                                                                  | Retried             |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `incompatible`  | the snapshot's instance type is not this host's (probe exit 3), or the restore or `true` failed twice in a row (probe exit 4, after an earlier 4 left `/srv/sbx/copy-probe-failed/<hex>`)    | never, on this host |
-| `hash_mismatch` | the copy does not verify against the build id (a record that is not the build's, a bad record name, or `-verify-snapshot` under the final name), or the probe exited 2 (unusable: see below) | after 600 s         |
-| `copy_failed`   | the copy itself, a name taken on this host, a worker binary with no `-probe-restore`, the first probe exit 4, or the probe not able to run (exit 5)                                          | after 600 s         |
-| `disk`          | not enough free disk on this host above `SBX_DISK_FLOOR_GB`                                                                                                                                  | after 600 s         |
+| Code            | What failed                                                                                                                                                                                                                                                                                         | Retried             |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `incompatible`  | the snapshot's instance type is not this host's (probe exit 3), the restore or `true` failed twice in a row (probe exit 4, after an earlier 4 left `/srv/sbx/copy-probe-failed/<hex>`), or, with egress credentials on, the snapshot does not trust this host's egress CA (checked before the copy) | never, on this host |
+| `hash_mismatch` | the copy does not verify against the build id (a record that is not the build's, a bad record name, or `-verify-snapshot` under the final name), or the probe exited 2 (unusable: see below)                                                                                                        | with backoff        |
+| `copy_failed`   | the copy itself, a name taken on this host, a worker binary with no `-probe-restore`, this host's install bounds (below), an egress CA the agent cannot read, the first probe exit 4, or the probe not able to run (exit 5)                                                                         | with backoff        |
+| `disk`          | not enough free disk on this host above `SBX_DISK_FLOOR_GB`                                                                                                                                                                                                                                         | with backoff        |
+
+A copy is retried 600 s after its first failure, and the wait doubles with each failure in a row,
+to at most a day (1200 s after the second, 2400 s after the third), so a fault on the host that
+fails every copy does not re-read the whole snapshot from the shared filesystem every 10 minutes.
+The count starts again once the host holds the build. An `incompatible` build stays barred on that
+host; a rebuild is a new build, with new assignments.
+
+Before any bytes move (and again on the copied record), the agent applies what its own install
+would check for the build. A build that `SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS=0` or
+`SBX_AGENT_MAX_GUEST_MB` refuses on this host is `copy_failed`, retried, as these settings can
+change. With egress credentials on (`install-host.sh --egress`), a snapshot whose
+`egress_ca_sha256` is not this host's CA is `incompatible`: `install-host.sh` generates a CA per
+host, so an egress build runs only on hosts that share the CA it was built against. Failover for
+egress builds needs one egress CA across the deployment's hosts.
 
 Probe exit 2 (unusable) is not always bad bytes: the reason, the probe's last line, says which.
 
-- `the snapshot did not verify (above)`: a file does not match the manifest. Nothing to do: the
-  copy is taken again from the shared filesystem after 600 s. If it keeps failing, the published
-  copy itself is bad: retire the build and rebuild it.
+- `the snapshot did not verify (above)`: a file does not match the manifest (or, in a hand run,
+  there is no snapshot directory: the line above it says which). Nothing to do: the copy is taken
+  again from the shared filesystem after the retry wait. If it keeps failing, the published copy
+  itself is bad: retire the build and rebuild it.
 - The worker's refusal of the VMM (`SH_VMM` not `firecracker`, `cloud-hypervisor` aside, which is
-  exit 5), of `SH_GUEST_RAM_MB` (read only for a snapshot whose manifest records no guest size) or
-  of a pool setting the worker would also refuse (its memory and standby settings): a setting in the host bundle's `worker-defaults.env`, which the
-  probe runs with. Fix it there; the copy is retried after 600 s.
+  exit 5) or of `SH_GUEST_RAM_MB` (read only for a snapshot whose manifest records no guest size):
+  a setting in the host bundle's `worker-defaults.env`, which the probe runs with. Fix it there; the
+  copy is retried after the retry wait.
 - The workspace image check (the snapshot's workspace drive against its manifest): the build
   itself; a rebuild is the fix.
 - A bad `SH_PARENT_CGROUP`: the agent always sets `sbx.slice/sbx-probe.slice`, so only a hand
   run hits it.
-- A usage error (a bad flag, or no snapshot directory, printed as `usage: microvm-worker ...`): the
-  agent always passes one directory, so only a hand run hits it, or a worker binary whose flags
-  differ: check `SBX_WORKER_BIN`.
+- A usage error: a flag the binary does not know prints Go's `flag provided but not defined: ...`
+  and `Usage of microvm-worker:` with its flags; neither or both of `-verify-snapshot` and
+  `-probe-restore`, or an extra argument, prints `usage: microvm-worker ...`. The agent always
+  passes one directory, so only a hand run hits it, or a worker binary whose flags differ: check
+  `SBX_WORKER_BIN`.
 
 A held copy is a standby. Placement keeps each build on its owner, the host its ownership record
 names, else the host that built it; a copy's host runs the build only once a move names it. Until
