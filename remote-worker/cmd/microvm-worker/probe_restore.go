@@ -218,7 +218,7 @@ func runProbe(dir string, get func(string) string, h probeHost, logger *log.Logg
 	}
 	// Exit 3 bars the build from this host for good, so only a type a metadata service gave: the
 	// DMI fallback is also what a cloud host reads when its metadata service is slow, a mismatch
-	// that the next probe may not see. One read from the fallback is exit 5, retried.
+	// that the next probe may not see. A mismatch read from the fallback is exit 6 (refused), retried.
 	fromMetadata := false
 	if err := verifyInstanceType(iso, man.InstanceType, func(ctx context.Context) string {
 		t, m := h.detect(ctx)

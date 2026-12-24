@@ -640,8 +640,8 @@ host; a rebuild is a new build, with new assignments.
 
 Before any bytes move (and again on the copied record), the agent applies what its own install
 would check for the build. A build that `SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS=0` or
-`SBX_AGENT_MAX_GUEST_MB` refuses on this host is `copy_failed`, retried, as these settings can
-change. With egress credentials on (`install-host.sh --egress`), a snapshot whose
+`SBX_AGENT_MAX_GUEST_MB` refuses on this host is `refused`, retried, as these settings can
+change; a `refused` copy is never counted as pending disk. With egress credentials on (`install-host.sh --egress`), a snapshot whose
 `egress_ca_sha256` is not this host's CA is `incompatible`: `install-host.sh` generates a CA per
 host, so an egress build runs only on hosts that share the CA it was built against. Failover for
 egress builds needs one egress CA across the deployment's hosts.
