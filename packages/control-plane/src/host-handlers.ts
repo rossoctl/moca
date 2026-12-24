@@ -93,7 +93,7 @@ import {
  *                                            that built it and still holds it; SH_WORKER_TOKENS=1
  *   POST /v1/hosts/{host}/distribution       {buildId, event: published (snapshot, sizeBytes) |
  *                                            unpublished, from its builder | copy_failed (code,
- *                                            reason), from a host assigned its copy} (host
+ *                                            reason, inPlace?), from a host assigned its copy} (host
  *                                            failover §5)
  *
  * `active` is never taken from a report: it is the relay's attached record (§3.3). A `refused`
@@ -1287,8 +1287,12 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       if (typeof b.reason !== 'string' || b.reason === '')
         throw new CpError('invalid_request', 'a copy_failed report carries a reason');
       const reason = b.reason.slice(0, 1024);
+      if (b.inPlace !== undefined && typeof b.inPlace !== 'boolean')
+        throw new CpError('invalid_request', 'inPlace must be a boolean');
+      const inPlace = b.inPlace === true ? { inPlace: true as const } : {};
       // `count`: the failures in a row (copyRetryS doubles the wait per one); the wanted pass
-      // clears the failure once the host holds the build (copiesToClear).
+      // clears the failure once the host holds the build (copiesToClear). `inPlace`: the host
+      // probed a snapshot directory already there, so its retry moves no bytes (copiesFor).
       patch = (y, nowS) => {
         const a = y.copies![host]!;
         const count = (a.failed ? (a.failed.count ?? 1) : 0) + 1;
@@ -1296,7 +1300,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
           ...y,
           copies: {
             ...y.copies,
-            [host]: { ...a, failed: { code: code as CopyFailure, reason, at: nowS, count } },
+            [host]: {
+              ...a,
+              failed: { code: code as CopyFailure, reason, at: nowS, count, ...inPlace },
+            },
           },
         };
       };

@@ -1739,11 +1739,12 @@ unpublish() {
 #      is a repeat: nothing done. A snapshot directory already there with the dist copy's manifest
 #      and no record (an operator's copy, say) is probed and verified in place (below) rather than
 #      copied again, read-only: a failure leaves it as it is, and says so in its reason; one with
-#      another manifest is copy_failed.
-#   2. A microvm-worker (SBX_WORKER_BIN) without -probe-restore, as an older build has, is copy_failed
+#      another manifest is refused.
+#   2. A microvm-worker (SBX_WORKER_BIN) without -probe-restore, as an older build has, is refused
 #      before anything is copied (upgrade the host). So is a build this host's install would refuse
-#      (copy_guard, on the dist copy's record and manifest): copy_failed for this host's bounds,
-#      incompatible for a snapshot that does not trust this host's egress CA. Free disk less the
+#      (copy_guard, on the dist copy's record and manifest): refused for this host's bounds (or an
+#      egress CA it cannot read), incompatible for a snapshot that does not trust this host's egress
+#      CA. Free disk less the
 #      copy's size (GiB, rounded up) below SBX_DISK_FLOOR_GB: `disk`, and the step ends.
 #   3. $SBX_SRV/copying/<hex> (holding the snapshot name, and `in-place` on a second line for a
 #      snapshot probed in place, which the sweep then leaves) is written, so every inventory (either
@@ -1763,7 +1764,8 @@ unpublish() {
 #      hash_mismatch; 3 (another instance type, from a metadata service) incompatible; 4 (the
 #      snapshot's load, resume or `true` failed) copy_failed the first time, with
 #      $SBX_SRV/copy-probe-failed/<hex>, and incompatible the second time in a row (the marker there);
-#      5, or anything else, copy_failed. Any exit but 4 removes the marker. The reason is the probe's
+#      6 (another instance type, read from the DMI fallback: not proven) refused; 5, or anything
+#      else, copy_failed. Any exit but 4 removes the marker. The reason is the probe's
 #      last stderr line, redacted.
 #   6. The .copy- dir is renamed onto snapshots/<snapshot> (mv -T) and synced (sync -f where it has
 #      it). -verify-snapshot then runs on it under its final name, seeding the workers' verify cache
@@ -1775,7 +1777,10 @@ unpublish() {
 # snapshots/ and templates/ are made with copying/ when missing: only template-build.sh makes them, and
 # a host that never built anything is the usual copy target.
 # A failure removes the .copy- dir (never a snapshot probed in place) and the marker, and is reported
-# copy_failed {code, reason}; a 404 answer (the build retired or unknown) is
+# copy_failed {code, reason, inPlace when probed in place}. `refused` is a refusal that moves no bytes
+# or always recurs (this host's install bounds or egress CA, a name taken on this host, a worker binary
+# without -probe-restore, probe exit 6): retried after its backoff, never counted as pending disk;
+# `copy_failed` a failure once bytes moved. A 404 answer (the build retired or unknown) is
 # final, a note; any other failed report an error line (the control plane lists the copy again).
 # Without SBX_SHARED each entry is an error line. A marker left by a run that died is swept with the
 # snapshot directory it names, if no record holds it (distribution()).
@@ -1784,10 +1789,13 @@ COPY_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 # copy_report BUILD CODE REASON: the copy_failed report (REASON redacted, at most 500 characters),
 # through api_status so a 404 is told apart. True once the control plane has it, or answered 404 (the
 # build retired or unknown: final, nothing to retry); false, with an error line, for any other answer.
+# `inPlace: true` when the copy was of a snapshot probed in place (copy_builds' local `inplace`, read
+# through bash's dynamic scope), which moves no bytes: the control plane counts no disk for its retry.
 copy_report() {
   local st why
   why="$(printf '%s' "$3" | redact | cut -c1-500)"
-  printf '%s' "$(jq -cn --arg b "$1" --arg c "$2" --arg r "$why" '{event: "copy_failed", buildId: $b, code: $c, reason: $r}')" >"$WORK/distribution.json"
+  printf '%s' "$(jq -cn --arg b "$1" --arg c "$2" --arg r "$why" --argjson p "$((${inplace:-0} == 1))" \
+    '{event: "copy_failed", buildId: $b, code: $c, reason: $r} + (if $p == 1 then {inPlace: true} else {} end)')" >"$WORK/distribution.json"
   st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/distribution" "$WORK/distribution.json" "$WORK/distribution.answer")"
   case "$st" in
   2[0-9][0-9]) say "{\"agent\":\"copy_failed\",\"buildId\":\"$1\",\"code\":\"$2\",\"why\":$(jq -Rn --arg w "$why" '$w')}" ;;
@@ -1859,20 +1867,21 @@ ca_fingerprint() {
 # as "CODE<tab>REASON", nothing when it would install it; checked before a copy moves any bytes, so a
 # copy is held only where its worker can run. install-host.sh cannot be sourced (it runs on load), so
 # its check_snapshot_ca is mirrored here, kept in step by hand:
-# - this host's bounds (agent_guard): copy_failed, as a setting can change;
+# - this host's bounds (agent_guard): refused (retried, as a setting can change, but never counted
+#   as pending disk: no bytes move for it);
 # - with egress credentials on (the drop-in) and a record whose egress is not false (install-host.sh
 #   is run without --no-egress), the manifest's egress_ca_sha256 must be this host's CA's: each host
 #   generates its own, so a build of another host's CA is incompatible (it cannot run here until it
-#   is rebuilt against a CA the hosts share). No CA to read (or no openssl): copy_failed.
+#   is rebuilt against a CA the hosts share). No CA to read (or no openssl): refused.
 copy_guard() {
   local why want got crt
   why="$(agent_guard "$1")"
-  [[ -z "$why" ]] || { printf 'copy_failed\t%s' "$why"; return 0; }
+  [[ -z "$why" ]] || { printf 'refused\t%s' "$why"; return 0; }
   [[ -f "$(egress_dropin)" && "$(jq -r '.egress' "$1" 2>/dev/null)" != false ]] || return 0
   crt="$(egress_ca)"
   want="$([[ -f "$crt" ]] && ca_fingerprint "$crt")" || want=''
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] ||
-    { printf 'copy_failed\tegress credentials are on but the host CA %s cannot be read' "$crt"; return 0; }
+    { printf 'refused\tegress credentials are on but the host CA %s cannot be read' "$crt"; return 0; }
   got="$(jq -r '.egress_ca_sha256 | strings' "$2" 2>/dev/null)" || got=''
   [[ "$got" == "sha256:$want" ]] ||
     printf "incompatible\tthe snapshot does not trust this host's egress CA (its egress_ca_sha256 %s, this host's sha256:%s): it runs here only once rebuilt against an egress CA the hosts share" "${got:-none}" "$want"
@@ -1898,7 +1907,7 @@ copy_builds() {
         error "copy of $snap: $dest is there with no record, and there is no dist copy to compare it with"
         continue
       elif ! { [[ -f "$dest/manifest.json" ]] && cmp -s -- "$dest/manifest.json" "$dist/manifest.json"; }; then
-        copy_report "$b" copy_failed "snapshot directory $snap is taken on this host by another manifest" || :
+        copy_report "$b" refused "snapshot directory $snap is taken on this host by another manifest" || :
         continue
       fi
       inplace=1
@@ -1908,10 +1917,10 @@ copy_builds() {
       continue
     fi
     copied=1
-    [[ -x "$bin" ]] || { copy_report "$b" copy_failed "no worker binary at $bin (SBX_WORKER_BIN) to probe the copy with" || :; continue; }
+    [[ -x "$bin" ]] || { copy_report "$b" refused "no worker binary at $bin (SBX_WORKER_BIN) to probe the copy with" || :; continue; }
     # An older build's flag parse would exit 2, read as hash_mismatch: tell it by the flag's name in
     # the binary (as install-host.sh tells SH_LEASE_TIMING support), before a multi-GiB copy.
-    grep -qa -- '-probe-restore' "$bin" || { copy_report "$b" copy_failed 'microvm-worker has no -probe-restore (upgrade the host)' || :; continue; }
+    grep -qa -- '-probe-restore' "$bin" || { copy_report "$b" refused 'microvm-worker has no -probe-restore (upgrade the host)' || :; continue; }
     # What this host's install would refuse, before a multi-GiB copy (the dist copy's record and
     # manifest; checked again on the copied ones below). One not there fails the copy below.
     if [[ -f "$dist/template-record.json" && -f "$dist/manifest.json" ]]; then
@@ -1967,7 +1976,7 @@ copy_builds() {
       continue
     fi
     if [[ -e "$SBX_SRV/templates/$name" ]]; then
-      copy_fail "$b" "$snap" copy_failed "template record $name is taken on this host by another build" || :
+      copy_fail "$b" "$snap" refused "template record $name is taken on this host by another build" || :
       continue
     fi
     probe_env
@@ -1983,6 +1992,7 @@ copy_builds() {
     0) ;;
     2) copy_fail "$b" "$snap" hash_mismatch "$why" || :; continue ;;
     3) copy_fail "$b" "$snap" incompatible "$why" || :; continue ;;
+    6) copy_fail "$b" "$snap" refused "$why" || :; continue ;;
     4)
       if [[ -f "$SBX_SRV/copy-probe-failed/$hex" ]]; then
         # Final once reported: the control plane lists it no more. A report that failed keeps the

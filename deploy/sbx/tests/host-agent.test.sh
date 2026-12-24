@@ -1683,7 +1683,7 @@ for e in 'probe-rc 2 hash_mismatch' 'probe-rc 5 copy_failed' 'verify-rc 1 hash_m
   cpo || fail "the in-place run with $f $v failed"
   rm -f "$TMP/state/$f"
   # The path in the reason is matched loosely: redact may mask part of the random $TMP.
-  jq -e --arg c "$c" '.code == $c and (.reason | test("^probed in place, left as it is \\(remove .*/snapshots/cpy-1 for a fresh copy\\): "))' \
+  jq -e --arg c "$c" '.code == $c and .inPlace == true and (.reason | test("^probed in place, left as it is \\(remove .*/snapshots/cpy-1 for a fresh copy\\): "))' \
     "$TMP/state/dist-reports" >/dev/null || fail "an in-place $f $v is not $c saying it was left: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
   [[ -f "$S1/manifest.json" && -f "$S1/memfile" && ! -e "$R1" ]] && no_leftovers ||
     fail "a snapshot in place that failed ($f $v) was held, or not left as it is"
@@ -1707,11 +1707,11 @@ pass 'a copy is probed in .copy-<snap> (the lock fd closed) while every inventor
 # Each probe exit's report; nothing left. 4 once is copy_failed (and marked), 4 again incompatible.
 rm -rf "$S1" "$R1"
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
-for e in '2 hash_mismatch' '3 incompatible' '4 copy_failed' '5 copy_failed' '4 copy_failed' '4 incompatible' '7 copy_failed'; do
+for e in '2 hash_mismatch' '3 incompatible' '4 copy_failed' '5 copy_failed' '4 copy_failed' '4 incompatible' '6 refused' '7 copy_failed'; do
   echo "${e% *}" >"$TMP/state/probe-rc"
   cpo || fail "the copy run with probe exit ${e% *} failed"
   jq -e --arg h "$HC1" --arg c "${e#* }" '.event == "copy_failed" and .buildId == $h and .code == $c and
-    (.reason | test("outcome [0-9] pulling <registry>/img$"))' "$TMP/state/dist-reports" >/dev/null ||
+    (has("inPlace") | not) and (.reason | test("outcome [0-9] pulling <registry>/img$"))' "$TMP/state/dist-reports" >/dev/null ||
     fail "probe exit ${e% *}: want ${e#* }: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
   [[ "$(wc -l <"$TMP/state/dist-reports")" -eq 1 ]] || fail 'a failed copy was reported more than once'
   [[ ! -e "$S1" && ! -e "$R1" ]] && no_leftovers || fail "probe exit ${e% *} left a snapshot, a record, a .copy- dir or a marker"
@@ -1782,12 +1782,12 @@ cpo || fail 'the in-place run with a bad record name failed'
 jq -e '.code == "hash_mismatch"' "$TMP/state/dist-reports" >/dev/null && [[ -e "$TMP/victim.tmp" && "$(probe_calls)" == 0 ]] || fail 'a bad record name in place is not hash_mismatch, or touched its path'
 rm -rf "$S1" "$TMP/victim.tmp"
 dist_make cpy-1 "$HC1"
-# A microvm-worker from before -probe-restore: copy_failed naming the upgrade, nothing copied.
+# A microvm-worker from before -probe-restore: refused naming the upgrade, nothing copied.
 printf '#!/usr/bin/env bash\necho "flag provided but not defined: -x" >&2\nexit 2\n' >"$TMP/old-worker"; chmod +x "$TMP/old-worker"
 : >"$MOCK_LOG"; rm -f "$TMP/state/dist-reports"
 PATH="$TMP/dfbin:$PATH" SBX_SHARED="$SH" SBX_WORKER_BIN="$TMP/old-worker" bash "$A" --once >"$TMP/out" 2>&1 || fail 'the copy run with an old worker failed'
-jq -e '.code == "copy_failed" and .reason == "microvm-worker has no -probe-restore (upgrade the host)"' "$TMP/state/dist-reports" >/dev/null && [[ ! -e "$S1" ]] && no_leftovers ||
-  fail "an old microvm-worker is not copy_failed naming the upgrade: $(cat "$TMP/state/dist-reports")"
+jq -e '.code == "refused" and .reason == "microvm-worker has no -probe-restore (upgrade the host)"' "$TMP/state/dist-reports" >/dev/null && [[ ! -e "$S1" ]] && no_leftovers ||
+  fail "an old microvm-worker is not refused naming the upgrade: $(cat "$TMP/state/dist-reports")"
 # The worker id `probe` is refused: its slice is the probe's.
 jq -n --arg h "$HC1" '{run: [{worker: "probe", buildId: $h}], stop: []}' >"$TMP/state/wanted-answer"
 cpwo || fail 'the run naming worker probe failed'
@@ -1823,8 +1823,8 @@ cpwo || fail 'the removal run failed'
   fail 'removal left a copy leftover of the build'
 # What this host's install would refuse is not copied (copy_guard), nothing probed or left: with
 # egress credentials on, a snapshot that does not trust this host's CA (none recorded, or another
-# host's) is incompatible, and a CA the host cannot read copy_failed; this host's bounds
-# (SBX_AGENT_MAX_GUEST_MB, SBX_AGENT_EGRESS=0) copy_failed. The host's own CA, credentials off, or a
+# host's) is incompatible, and a CA the host cannot read refused; this host's bounds
+# (SBX_AGENT_MAX_GUEST_MB, SBX_AGENT_EGRESS=0) refused (retried, never counted as pending disk). The host's own CA, credentials off, or a
 # record with egress false passes through and is held.
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
 mkdir -p "$(dirname "$DROPIN")" "$TMP/egress"; : >"$DROPIN"
@@ -1872,16 +1872,16 @@ dist_ca '' '.egress = false'
 held_ok 'a record with egress false'
 mv "$TMP/egress/ca.crt" "$TMP/egress/ca.away"
 dist_ca "$FP"
-refused copy_failed '^egress credentials are on but the host CA .* cannot be read'
+refused refused '^egress credentials are on but the host CA .* cannot be read'
 mv "$TMP/egress/ca.away" "$TMP/egress/ca.crt"
 rm -f "$DROPIN"
 dist_ca ''
 held_ok 'credentials off'
 dist_ca '' '.guest_ram_mb = 4096'
-refused copy_failed '^template cpy guest_ram_mb 4096 is over SBX_AGENT_MAX_GUEST_MB 2048 on this host$' SBX_AGENT_MAX_GUEST_MB=2048
+refused refused '^template cpy guest_ram_mb 4096 is over SBX_AGENT_MAX_GUEST_MB 2048 on this host$' SBX_AGENT_MAX_GUEST_MB=2048
 held_ok 'guest within SBX_AGENT_MAX_GUEST_MB' SBX_AGENT_MAX_GUEST_MB=4096
 dist_ca ''
-refused copy_failed 'asks for egress and this host installs none' SBX_AGENT_EGRESS=0
+refused refused 'asks for egress and this host installs none' SBX_AGENT_EGRESS=0
 # Checked again on the copied record: one that the copy changes (here, its guest) is refused after
 # the copy, before the probe, the .copy- dir gone.
 mkdir -p "$TMP/cpedit"
@@ -1893,10 +1893,10 @@ if [[ "$d" == */.copy-* ]]; then jq '.guest_ram_mb = 4096' "$d/template-record.j
 MOCK
 chmod +x "$TMP/cpedit/cp"
 dist_ca '' '.guest_ram_mb = 1024'
-refused copy_failed 'is over SBX_AGENT_MAX_GUEST_MB 2048' SBX_AGENT_MAX_GUEST_MB=2048 PATH="$TMP/cpedit:$PATH"
+refused refused 'is over SBX_AGENT_MAX_GUEST_MB 2048' SBX_AGENT_MAX_GUEST_MB=2048 PATH="$TMP/cpedit:$PATH"
 rm -rf "$TMP/units" "$TMP/egress" "$S1" "$R1"
 dist_make cpy-1 "$HC1"
-pass "a copy this host's install would refuse is not copied: another host's egress CA (or none) with credentials on is incompatible, an unreadable host CA and this host's bounds copy_failed, checked again on the copied record; the host's CA, egress false and credentials off are held"
+pass "a copy this host's install would refuse is not copied: another host's egress CA (or none) with credentials on is incompatible, an unreadable host CA and this host's bounds refused, checked again on the copied record; the host's CA, egress false and credentials off are held"
 
 # A host that never built anything has no snapshots/ and no templates/ (template-build.sh makes
 # them): the copy makes both, and holds the build.
@@ -1920,6 +1920,21 @@ jq -e --arg h "$HC1" '.event == "copy_failed" and .buildId == $h and .code == "c
   "$TMP/state/dist-reports" >/dev/null || fail "a failed record write is not reported copy_failed: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
 [[ ! -e "$S1" && ! -e "$R1" ]] && no_leftovers && [[ -z "$(ls "$TMP/srv/templates")" ]] || fail 'a failed record write left the snapshot, the record or a leftover'
 pass 'a copy on a host with no snapshots/ or templates/ makes them and is held; a record that cannot be written takes the snapshot and is reported copy_failed'
+
+# A name taken on this host, the snapshot directory (by another manifest) or the template record (by
+# another build): refused, retried after its backoff but never counted as pending disk; nothing
+# left, the taker untouched.
+mkdir -p "$S1"; echo '{"other":true}' >"$S1/manifest.json"
+cpo || fail 'the copy run over a taken snapshot directory failed'
+jq -e '.code == "refused" and (.reason | test("^snapshot directory cpy-1 is taken on this host by another manifest$"))' "$TMP/state/dist-reports" >/dev/null &&
+  [[ "$(<"$S1/manifest.json")" == '{"other":true}' && "$(probe_calls)" == 0 ]] || fail "a taken snapshot directory is not refused: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+rm -rf "$S1"
+echo '{"taker":true}' >"$R1"
+cpo || fail 'the copy run over a taken record name failed'
+jq -e '.code == "refused" and (.reason | test("^template record .* is taken on this host by another build$"))' "$TMP/state/dist-reports" >/dev/null &&
+  [[ "$(<"$R1")" == '{"taker":true}' && ! -e "$S1" ]] && no_leftovers || fail "a taken record name is not refused: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+rm -f "$R1"
+pass 'a snapshot directory or a template record name taken on this host is refused, the taker left as it is'
 
 # A leftover that cannot be removed (an NFS .nfsXXXX silly-rename file, EIO) is an error line, never
 # the end of the run (errexit): this host's temp copy in the dist, a stale .copy- dir, a stale
@@ -1948,7 +1963,7 @@ grep -q 'SBX_SHARED is not set' "$TMP/out" && [[ "$(probe_calls)" == 0 ]] || fai
 rm -rf "$SH" "$TMP/srv/templates" "$TMP/srv/snapshots" "$TMP/srv/copying" "$TMP/srv/copy-probe-failed" "$TMP/state/dist-reports"
 mkdir -p "$TMP/srv/templates" "$TMP/srv/snapshots"
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
-pass 'a copy_failed 404 is final; a record of another build, or a record name that is not a plain .json name, is hash_mismatch; an old microvm-worker is copy_failed; the worker id probe is refused; the disk floor is kept; stale leftovers are swept under the lock; one copy per run; removal takes copy leftovers'
+pass 'a copy_failed 404 is final; a record of another build, or a record name that is not a plain .json name, is hash_mismatch; an old microvm-worker is refused; the worker id probe is refused; the disk floor is kept; stale leftovers are swept under the lock; one copy per run; removal takes copy leftovers'
 
 # 28. Template auto-install (self-serve templates §3.3, §8.1): SBX_AGENT_INSTALL (0 or 1, default 0) and
 #     SBX_AGENT_BUNDLE (default $SBX_ENV_DIR/host-agent). With 1, a build gets --build-tag (the first 12

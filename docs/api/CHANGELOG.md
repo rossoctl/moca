@@ -30,8 +30,10 @@ standby until a move names its host. Additive:
 
 - New `POST /v1/hosts/{host}/distribution` (`hostDistributionReport`), for host agents: `published`
   (`snapshot`, `sizeBytes`) and `unpublished` from a build's builder, `copy_failed` (`code`:
-  `incompatible`, `hash_mismatch`, `copy_failed` or `disk`; `reason`, kept to 1024 characters) from
-  a host assigned its copy. `403 forbidden` from any other host, `404 unknown_build` for no such
+  `incompatible`, `hash_mismatch`, `copy_failed`, `disk` or `refused`; `reason`, kept to 1024
+  characters; optional `inPlace`) from a host assigned its copy. `refused` is a refusal before the
+  copy can land that recurs until the host or the build changes; it and a failure `inPlace` are
+  never counted as a pending copy on the host's disk. `403 forbidden` from any other host, `404 unknown_build` for no such
   build.
 - `GET /v1/hosts/{host}/wanted` gains three optional lists, each present only when it has an
   entry: `publish` (`{template, buildId, worker}`) and `unpublish` (`{buildId, snapshot}`) to a

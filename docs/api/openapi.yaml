@@ -5518,10 +5518,12 @@ paths:
                       not hold them, and whose inventory is fresh. A build with no assignment for
                       the host is assigned (the control plane's own record, written before it is
                       listed) only when the copy fits: `diskFreeGb` less its pending copies (the
-                      registered builds assigned to it that it does not hold yet and that are
-                      listed now or will be once their retry wait is over: no failure recorded, or
-                      one other than `incompatible` and `disk`; a `disk` failure once it is listed
-                      again; plus those assigned to it earlier in the same answer),
+                      registered builds assigned to it that it does not hold yet and that will
+                      land on disk once listed, now or after their retry wait: no failure recorded,
+                      or a `copy_failed` or `hash_mismatch` not reported `inPlace`; a `disk`
+                      failure once it is listed again; plus those assigned to it earlier in the
+                      same answer; never a `refused` one, which the host refuses again before any
+                      bytes move),
                       less the build's size in GiB (rounded up), less
                       SH_COPY_DISK_MARGIN_GB (default 10), is at least its `diskFloorGb`, both from
                       its last inventory. A copy never evicts anything: one that does not fit is not
@@ -5783,8 +5785,9 @@ paths:
         - `unpublished`, from the build's builder, for a registered or retired build with a
           published copy: the copy is forgotten. When a retired build and its registered rebuild
           share the build id, it acts on the retired one.
-        - `copy_failed` (`code`, `reason`), from a host the control plane assigned the build's
-          copy, for a registered build: stored on that host's assignment. `incompatible` (the
+        - `copy_failed` (`code`, `reason`, optional `inPlace`), from a host the control plane
+          assigned the build's copy, for a registered build: stored on that host's assignment.
+          `refused` and a failure `inPlace` are not counted as a pending copy on its disk. `incompatible` (the
           probe restore failed on this host's CPU, KVM or VMM) is final: the copy is never listed
           to that host again, and that host is never issued the build's worker token. Any other
           code is listed again after a retry wait: 600 s after the first failure, doubling with
@@ -5829,11 +5832,22 @@ paths:
                     buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
                     code:
                       type: string
-                      enum: [incompatible, hash_mismatch, copy_failed, disk]
+                      enum: [incompatible, hash_mismatch, copy_failed, disk, refused]
                       description: |
                         `incompatible`: the probe restore failed on this host (final);
                         `hash_mismatch`: the copy does not verify against the build id;
-                        `copy_failed`: the copy itself, or a host problem; `disk`: no room
+                        `copy_failed`: the copy itself, or a host problem, once bytes moved;
+                        `disk`: no room; `refused`: this host refuses the build before it can
+                        land, and will until the host or the build changes (its install bounds
+                        or egress CA, a name taken there, a worker without `-probe-restore`, an
+                        instance type it cannot prove). Retried, but never counted as a pending
+                        copy on the host's disk
+                    inPlace:
+                      type: boolean
+                      description: |
+                        true when the host probed a snapshot directory already there rather than
+                        copying it: its retry moves no bytes, so it is not a pending copy. Absent
+                        is false
                     reason:
                       type: string
                       minLength: 1
@@ -5857,7 +5871,8 @@ paths:
           description: |
             `invalid_request`: an unknown event, or a field the event needs missing or malformed
             (`buildId` not `sha256:<64 hex>`; `snapshot` not one directory name; `sizeBytes` not a
-            positive whole number; `code` not one of the four; an empty `reason`)
+            positive whole number; `code` not one of the five; an empty `reason`; `inPlace` not a
+            boolean)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

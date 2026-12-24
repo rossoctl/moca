@@ -29,6 +29,11 @@ const (
 	probeOtherType    = 3 // the manifest's instance_type is not this host's, read from a metadata service
 	probeIncompatible = 4 // the snapshot's load, resume or `true` failed
 	probeHostFailed   = 5 // the probe could not run on this host
+	// probeTypeUnproven: another instance type, but this host's read from the DMI fallback, which a
+	// cloud host with a slow metadata service also reads. Not proven, so never a bar (3), and not a
+	// failure of this run (5) either: the host agent reports it `refused`, which no host's pending
+	// disk counts while it waits to be retried.
+	probeTypeUnproven = 6
 )
 
 // kvmDevice is the device a Firecracker restore opens; a variable so a test can point the
@@ -181,7 +186,7 @@ func probeSliceFor(parent string) string {
 // run on this host (a missing jailer, Firecracker or mkfs.ext4, a /dev/kvm that does not open
 // read-write, the restore's setup before the load: its cgroup, jail, workspace image, jailer
 // or API socket; a load Firecracker never answers; the probe's deadline, the launcher, the pool, a
-// failed close, a signal), or another instance type read from the DMI fallback
+// failed close, a signal). 6: another instance type read from the DMI fallback
 // (hostInstanceType), which a cloud host with a slow metadata service also reads. The last
 // stderr line names the outcome. Firecracker only: the Cloud Hypervisor arm's systemd scopes and
 // run directory are not per-run, so it exits 5.
@@ -220,7 +225,7 @@ func runProbe(dir string, get func(string) string, h probeHost, logger *log.Logg
 		return t
 	}); err != nil {
 		if !fromMetadata {
-			return probeHostFailed, err.Error() + "; this host's type is its DMI product name, read when no metadata service answered, so the build is not barred on it"
+			return probeTypeUnproven, err.Error() + "; this host's type is its DMI product name, read when no metadata service answered, so the build is not barred on it"
 		}
 		return probeOtherType, err.Error()
 	}

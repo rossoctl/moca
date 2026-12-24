@@ -16,14 +16,19 @@ import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 /**
  * Why a host could not take its copy: `incompatible` (the probe restore failed on this host's
  * CPU, KVM or VMM: never assigned again), `hash_mismatch` (the copy does not verify against the
- * manifest hash), `copy_failed` (the copy itself, or a host problem), `disk` (no room).
+ * manifest hash), `copy_failed` (the copy itself, or a host problem, once bytes moved), `disk` (no
+ * room), `refused` (the host refuses it before it can land, and will again until the host or the
+ * build changes: its install bounds or egress CA, a name taken there, a worker without
+ * -probe-restore, an instance type it cannot prove). Each but `incompatible` is listed again after
+ * its backoff; only `copy_failed` and `hash_mismatch` count as pending disk meanwhile (copiesFor).
  */
-export type CopyFailure = 'incompatible' | 'hash_mismatch' | 'copy_failed' | 'disk';
+export type CopyFailure = 'incompatible' | 'hash_mismatch' | 'copy_failed' | 'disk' | 'refused';
 export const COPY_FAILURES: readonly CopyFailure[] = [
   'incompatible',
   'hash_mismatch',
   'copy_failed',
   'disk',
+  'refused',
 ];
 
 /** The published copy of a build: its snapshot directory's name and on-disk size, and when. */
@@ -36,12 +41,14 @@ export interface DistCopy {
 
 /**
  * One host's copy assignment: when it was assigned (epoch seconds), and its last failure, with
- * `count`, the failures in a row (absent, from an older control plane: one). The wanted pass
- * clears a failure other than `incompatible` once the host holds the build (copiesToClear).
+ * `count`, the failures in a row (absent, from an older control plane: one), and `inPlace` when the
+ * host probed a snapshot directory already there (no bytes moved, nor will a retry move any). The
+ * wanted pass clears a failure other than `incompatible` once the host holds the build
+ * (copiesToClear).
  */
 export interface CopyAssignment {
   at: number;
-  failed?: { code: CopyFailure; reason: string; at: number; count?: number };
+  failed?: { code: CopyFailure; reason: string; at: number; count?: number; inPlace?: true };
 }
 
 /**
@@ -198,10 +205,14 @@ export interface NotAssigned {
  *   assignment, then lists it;
  * - `notAssigned`: it has none and the host is not eligible: one log line each, retried next pass.
  * Eligibility counts the copies pending on the host, which the reported free disk does not count
- * yet: every assignment of a build it does not hold that is listed now or will be once its backoff
- * passes (no failure, or one other than `incompatible` and `disk`), a `disk` failure once it is
- * listed again, and those assigned earlier in this pass. So several copies judged against one
- * reported free figure never overcommit the disk together, a failed copy's retry included.
+ * yet: every assignment of a build it does not hold that will land on disk once listed, now or once
+ * its backoff passes (no failure; or `copy_failed` or `hash_mismatch`, failures after bytes moved,
+ * not in place), a `disk` failure once it is listed again, and those assigned earlier in this pass.
+ * Not `incompatible` (never listed again), `refused` (refused again before any bytes move until the
+ * host or the build changes, so counting it would starve the host of every other copy for good),
+ * nor a failure in place (a retry probes the directory there, copying nothing). So several copies
+ * judged against one reported free figure never overcommit the disk together, a failed copy's
+ * retry included.
  * Existing assignments are judged before new ones. A retired build gets nothing (an assignment
  * made before it retired is not copied), and a host that is not `shared` gets nothing, though its
  * assignments are kept.
@@ -239,10 +250,12 @@ export function copiesFor(
       });
     }
   }
-  // Listed again on its backoff alone, so it lands on disk as a new copy does: no failure, or one
-  // that is neither `incompatible` (never listed again) nor `disk` (counted once listed, below).
+  // Lands on disk once listed (now, or on its backoff alone): no failure, or a failure after bytes
+  // moved, not in place. A `disk` failure is counted once listed, below.
   const pendingOf = (a: CopyAssignment) =>
-    a.failed === undefined || (a.failed.code !== 'incompatible' && a.failed.code !== 'disk');
+    a.failed === undefined ||
+    ((a.failed.code === 'copy_failed' || a.failed.code === 'hash_mismatch') &&
+      a.failed.inPlace !== true);
   let pendingGb = 0;
   for (const { entry, a } of candidates)
     if (a && pendingOf(a)) pendingGb += sizeGbOf(entry.sizeBytes);

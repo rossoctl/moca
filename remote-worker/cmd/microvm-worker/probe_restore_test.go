@@ -335,10 +335,11 @@ func TestProbeRestoreRefusesOtherInstanceType(t *testing.T) {
 }
 
 // A type read from the DMI fallback is what a cloud host reads when its metadata service is
-// slower than metadataTimeout: a mismatch on it is exit 5, retried, never 3 (barred for good).
+// slower than metadataTimeout: a mismatch on it is exit 6 (refused, retried), never 3 (barred for
+// good).
 func TestProbeRestoreDoesNotBarABuildOnTheDMIFallback(t *testing.T) {
 	r := runProbeCase(t, probeCase{hostType: "Google Compute Engine", fromDMI: true})
-	wantCode(t, r, probeHostFailed, "DMI product name")
+	wantCode(t, r, probeTypeUnproven, "DMI product name")
 	if !strings.Contains(lastLine(r.stderr), "example.metal") || r.lc.restores != 0 {
 		t.Errorf("restores=%d, last line %q; want none and both types named", r.lc.restores, lastLine(r.stderr))
 	}

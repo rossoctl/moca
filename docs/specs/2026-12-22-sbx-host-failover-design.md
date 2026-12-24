@@ -224,8 +224,8 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
     file.
 - **The route.** `POST /v1/hosts/{host}/distribution`, the host's bearer, one event per report:
   `published` (`snapshot`, `sizeBytes`) and `unpublished` from the builder only, `copy_failed`
-  (`code`: `incompatible`, `hash_mismatch`, `copy_failed` or `disk`; `reason`, cut to 1024
-  characters) from an assigned host only (`403 forbidden` otherwise; `404 unknown_build` for no such
+  (`code`: `incompatible`, `hash_mismatch`, `copy_failed`, `disk` or `refused`; `reason`, cut to
+  1024 characters; `inPlace` for a snapshot probed in place) from an assigned host only (`403 forbidden` otherwise; `404 unknown_build` for no such
   build). Each is a catalog update under the activation lock, as the assignment is, so an assignment
   and its failure never cross. The snapshot name is matched against nothing: the copying host
   verifies the copy against the build id, so a wrong name can only fail a copy.
@@ -233,42 +233,42 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   record (`template-record.json`) and that record's file name (`template-record.name`) into
   `dist/.tmp/<host id>/`, syncs, and renames it into place, so a dist copy is whole or absent.
   `sizeBytes` is the sum of the local snapshot's regular files and the two record files.
-- **Copying, and the probe restore.** One copy per `--once` run, under `$SBX_SRV/.dist.lock`,
-  never in the `--wanted-only` unit. A marker, `$SBX_SRV/copying/<hex>`, puts the build in every
+- **Copying, and the probe restore.** One copy per `--once` run, under `$SBX_SRV/.dist.lock`, never
+  in the `--wanted-only` unit. A marker, `$SBX_SRV/copying/<hex>`, puts the build in every
   inventory's `copying` from before the copy until its record is written or its failure reported.
   The copy goes to `snapshots/.copy-<snapshot>`; its manifest's hash and its record's
-  `manifest_hash` must be the build id and the record's schema, snapshot and worker the entry's,
-  and the record name a plain `.json` name, checked before any use of it. Then
-  `microvm-worker -probe-restore DIR`: it verifies every file in full (no verify cache), checks the
-  instance type as the worker does, and restores one VM in a one-VM pool of its own, runs `true` and
-  destroys it, isolated from live workers by construction (a run directory under
-  `<SH_CHROOT_BASE>/probe`, a run cgroup under a sibling probe slice, `sbx.slice/sbx-probe.slice`
-  for Moca Sandbox, so the worker id `probe` is reserved; no egress registration; unshared
-  workspaces). Its exit codes: 0 restored; 2 unusable (usage, or a snapshot that fails
-  verification), reported `hash_mismatch`; 3 another instance type, this host's from a cloud
-  metadata service, `incompatible` (one from the DMI fallback, which a cloud host also reads when its
-  metadata service is slow, is 5); 4 the
-  snapshot's load (Firecracker refusing it with a `fault_message`), its resume or its `true` failed
-  within the probe's deadline (vmpool's `ErrProbeSnapshot`), `copy_failed` the first time and `incompatible` the second time in a row (a
-  marker, `$SBX_SRV/copy-probe-failed/<hex>`, between them); 5 the probe could not run on this host
-  (a missing jailer, Firecracker or `mkfs.ext4`, a `/dev/kvm` that does not open read-write, the
-  restore's setup before the load: its cgroup, jail, workspace image, jailer or API socket; a load
-  Firecracker never answers (a VMM the host killed); the
-  probe's 90 s deadline, a signal, the Cloud Hypervisor VMM, another instance type read from the DMI
-  fallback), `copy_failed`. Only after exit 0 is the directory
-  renamed to its final name (a directory already there with the dist copy's manifest and no
-  record is probed in place instead, read-only: a failure leaves it as it is, and its copying
-  marker says `in-place`, so the sweep of a dead run's leftovers leaves it too), verified there again (`-verify-snapshot`, which seeds the workers'
-  cache; a failure is `hash_mismatch`), and the record written last, byte for byte under its own
-  name: only then is the build held (a record that cannot be written takes the snapshot with it,
-  `copy_failed`; `snapshots/` and `templates/` are created when missing, as on a host that never
-  built). A worker binary without `-probe-restore` fails the copy as
-  `copy_failed` before any bytes move. So does a build this host's install would refuse
-  (`copy_guard`, before the copy and again on the copied record): the agent's bounds
-  (`SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS`, `SBX_AGENT_MAX_GUEST_MB`) are `copy_failed`, and
-  with egress credentials on, a snapshot whose `egress_ca_sha256` is not this host's CA is
-  `incompatible` (`install-host.sh`'s `check_snapshot_ca`, which the probe, run with no egress,
-  never meets).
+  `manifest_hash` must be the build id and the record's schema, snapshot and worker the entry's, and
+  the record name a plain `.json` name, checked before any use of it. Then `microvm-worker
+-probe-restore DIR`: it verifies every file in full (no verify cache), checks the instance type as
+  the worker does, and restores one VM in a one-VM pool of its own, runs `true` and destroys it,
+  isolated from live workers by construction (a run directory under `<SH_CHROOT_BASE>/probe`, a run
+  cgroup under a sibling probe slice, `sbx.slice/sbx-probe.slice` for Moca Sandbox, so the worker id
+  `probe` is reserved; no egress registration; unshared workspaces). Its exit codes: 0 restored; 2
+  unusable (usage, or a snapshot that fails verification), reported `hash_mismatch`; 3 another
+  instance type, this host's from a cloud metadata service, `incompatible`; 4 the snapshot's load
+  (Firecracker refusing it with a `fault_message`), its resume or its `true` failed within the
+  probe's deadline (vmpool's `ErrProbeSnapshot`), `copy_failed` the first time and `incompatible`
+  the second time in a row (a marker, `$SBX_SRV/copy-probe-failed/<hex>`, between them); 5 the probe
+  could not run on this host (a missing jailer, Firecracker or `mkfs.ext4`, a `/dev/kvm` that does
+  not open read-write, the restore's setup before the load: its cgroup, jail, workspace image,
+  jailer or API socket; a load Firecracker never answers (a VMM the host killed); the probe's 90 s
+  deadline, a signal, the Cloud Hypervisor VMM), `copy_failed`; 6 another instance type read from
+  the DMI fallback, which a cloud host also reads when its metadata service is slow (not proven),
+  `refused`. Only after exit 0 is the directory renamed to its final name (a directory already there
+  with the dist copy's manifest and no record is probed in place instead, read-only: a failure
+  leaves it as it is, and its copying marker says `in-place`, so the sweep of a dead run's leftovers
+  leaves it too), verified there again (`-verify-snapshot`, which seeds the workers' cache; a
+  failure is `hash_mismatch`), and the record written last, byte for byte under its own name: only
+  then is the build held (a record that cannot be written takes the snapshot with it, `copy_failed`;
+  `snapshots/` and `templates/` are created when missing, as on a host that never built). A worker
+  binary without `-probe-restore` fails the copy as `refused` before any bytes move, as does a
+  snapshot directory or template record name taken on this host. So does a build this host's install
+  would refuse (`copy_guard`, before the copy and again on the copied record): the agent's bounds
+  (`SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS`, `SBX_AGENT_MAX_GUEST_MB`) and an egress CA it
+  cannot read are `refused` (retried, never counted as a pending copy: they recur until the host or
+  the build changes), and with egress credentials on, a snapshot whose `egress_ca_sha256` is not
+  this host's CA is `incompatible` (`install-host.sh`'s `check_snapshot_ca`, which the probe, run
+  with no egress, never meets).
 - **Worker tokens**: the control plane issues a build's token to its builder, or to a host in its
   copy assignment whose copy has not failed `incompatible` (a failure of another code does not
   refuse; the wanted pass clears it once the host holds the build), and only while that host's last inventory
@@ -298,10 +298,13 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
 - **Disk**: a host is assigned a copy only if
   `diskFreeGb − pending − ceil(sizeBytes / 2^30) − SH_COPY_DISK_MARGIN_GB ≥ diskFloorGb`, both
   figures from that host's last inventory (`diskFloorGb` is the agent's `SBX_DISK_FLOOR_GB`).
-  `pending` is the GiB of the copies already assigned to the host that have not landed and are
-  listed now or will be once their backoff passes (no failure, or one other than `incompatible` and
-  `disk`), a `disk` failure once it is listed again (only while the host is eligible for it by this
-  rule), plus those assigned earlier in the same pass, which the reported free disk does not count
+  `pending` is the GiB of the copies already assigned to the host that have not landed and will
+  land once listed, now or after their backoff (no failure, or a `copy_failed` or `hash_mismatch`
+  not reported `inPlace`), a `disk` failure once it is listed again (only while the host is
+  eligible for it by this rule), plus those assigned earlier in the same pass; never a `refused`
+  one (the host's install bounds or egress CA, a name taken there, a worker without
+  `-probe-restore`, probe exit 6), which the host refuses again before any bytes move, so counting
+  it would starve the host of every other copy, which the reported free disk does not count
   yet, so several copies judged against one reported figure never overcommit it. The size is the
   one the builder measured and sent with `published`: `vmpool.Manifest` has no size field
   (`snapshot.go:46`), and a measured size covers snapshots sealed before this feature too. A host

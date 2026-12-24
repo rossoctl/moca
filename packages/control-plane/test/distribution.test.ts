@@ -168,6 +168,31 @@ describe('the host distribution report (host failover §5)', () => {
     });
   });
 
+  it('copy_failed stores `refused`, and `inPlace` when the host sent it true', async () => {
+    const { d, cat, advance } = setup();
+    await seed(cat, {
+      dist: { snapshot: 'snap-1', sizeBytes: 1, at: NOW_S },
+      copies: { 'host-b': { at: NOW_S - 5 } },
+    });
+    const base = { event: 'copy_failed', buildId: BUILD, reason: 'r' };
+    await report(d, 'host-b', { ...base, code: 'refused', inPlace: false });
+    expect((await stored(cat)).copies!['host-b']!.failed).toEqual({
+      code: 'refused',
+      reason: 'r',
+      at: NOW_S,
+      count: 1,
+    });
+    advance(COPY_RETRY_S);
+    await report(d, 'host-b', { ...base, code: 'hash_mismatch', inPlace: true });
+    expect((await stored(cat)).copies!['host-b']!.failed).toEqual({
+      code: 'hash_mismatch',
+      reason: 'r',
+      at: NOW_S + COPY_RETRY_S,
+      count: 2,
+      inPlace: true,
+    });
+  });
+
   it('copy_failed after a failure stored with no count (an older control plane) counts it as one', async () => {
     const { d, cat } = setup();
     const failed = { code: 'disk' as const, reason: 'full', at: NOW_S - 700 };
@@ -280,6 +305,7 @@ describe('the host distribution report (host failover §5)', () => {
       { ...base, code: 'gone', reason: 'r' },
       { ...base, code: 'disk' },
       { ...base, code: 'disk', reason: '' },
+      { ...base, code: 'disk', reason: 'r', inPlace: 'yes' },
     ])
       await expect(report(d, 'host-b', body)).rejects.toMatchObject({ code: 'invalid_request' });
     expect((await stored(cat)).copies!['host-b']!.failed).toBeUndefined();
@@ -675,6 +701,34 @@ describe('copiesFor counts the copies pending on the host (host failover §5)', 
       const later = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 60 }), NOW_S + 600, 10);
       expect(ids(later.listed)).toEqual([B[0]]);
       expect(later.assign).toEqual([]);
+    }
+  });
+
+  it('counts no refused copy, nor a failure in place: 100 GiB free, floor 20, margin 10, three refused 25 GiB builds', () => {
+    const big = (buildId: string, copies?: TemplateBuild['copies']) => ({
+      ...twelve(buildId, copies),
+      dist: { snapshot: `s${buildId.slice(7, 8)}`, sizeBytes: 25 * GiB, at: NOW_S },
+    });
+    for (const nowS of [NOW_S, NOW_S + 86400]) {
+      // Refused (this host's bounds, a name taken, ...) before any bytes move, again at each
+      // retry: counted, they would leave 100 - 75 - 25 - 10 < 20 for the build that fits, for good.
+      const refused = { code: 'refused' as const, reason: 'bounds', at: NOW_S, count: 3 };
+      const doc = docOf(
+        big(B[0]!, { 'host-b': { at: NOW_S - 9, failed: refused } }),
+        big(B[1]!, { 'host-b': { at: NOW_S - 9, failed: refused } }),
+        big(B[2]!, { 'host-b': { at: NOW_S - 9, failed: refused } }),
+        big(hash('4')),
+      );
+      const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 100 }), nowS, 10);
+      expect(ids(c.assign)).toEqual([hash('4')]);
+      expect(c.notAssigned).toEqual([]);
+    }
+    // A copy_failed or hash_mismatch in place copies nothing at its retry: not pending either.
+    for (const code of ['copy_failed', 'hash_mismatch'] as const) {
+      const failed = { code, reason: 'r', at: NOW_S, inPlace: true as const };
+      const doc = docOf(big(B[0]!, { 'host-b': { at: NOW_S - 9, failed } }), big(B[1]!));
+      const c = copiesFor([doc], 'host-b', hostOf({ diskFreeGb: 60 }), NOW_S, 10);
+      expect(ids(c.assign)).toEqual([B[1]]);
     }
   });
 
