@@ -1763,7 +1763,10 @@ unpublish() {
 #      ($SBX_SRV/verify-cache); any exit but 0 (1: it did not verify, 2: a bad cache setting) removes
 #      the directory and is hash_mismatch: the bytes about to be held are not proven the probed ones.
 #   7. The record goes last, byte for byte, as templates/<its name> (a .tmp, then a rename, then a
-#      sync): only then is the build held (held_records). Logged `copied`.
+#      sync): only then is the build held (held_records). Logged `copied`. A record that cannot be
+#      written takes the snapshot directory with it and is copy_failed.
+# snapshots/ and templates/ are made with copying/ when missing: only template-build.sh makes them, and
+# a host that never built anything is the usual copy target.
 # A failure removes the .copy- dir (and a snapshot in place that failed its probe or verify) and the
 # marker, and is reported copy_failed {code, reason}; a 404 answer (the build retired or unknown) is
 # final, a note; any other failed report an error line (the control plane lists the copy again).
@@ -1913,7 +1916,10 @@ copy_builds() {
       copy_report "$b" disk "free disk ${free:-?} GB less the copy's $need GB is below the floor $SBX_DISK_FLOOR_GB GB" || :
       break
     fi
-    { mkdir -p -- "$SBX_SRV/copying" && printf '%s\n' "$snap" >"$SBX_SRV/copying/$hex"; } || { error "copy of $snap: cannot write its copying marker"; continue; }
+    # snapshots/ and templates/ too: template-build.sh makes them, and a host that never built
+    # anything (the copy's usual target) has neither.
+    { mkdir -p -- "$SBX_SRV/copying" "$SBX_SRV/snapshots" "$SBX_SRV/templates" && printf '%s\n' "$snap" >"$SBX_SRV/copying/$hex"; } ||
+      { error "copy of $snap: cannot write its copying marker"; continue; }
     rm -f -- "$WORK/copy-record.json" "$WORK/copy-record.name"
     if ((inplace)); then
       dir="$dest"
@@ -1996,11 +2002,12 @@ copy_builds() {
       copy_fail "$b" "$snap" hash_mismatch "-verify-snapshot under its final name exited $rc: $(tail -n 1 "$WORK/probe.log")" || :
       continue
     fi
-    if ! { cp -a -- "$WORK/copy-record.json" "$SBX_SRV/templates/$name.tmp" && mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; }; then
-      # Nothing half-held: the snapshot goes with the record that could not be written.
-      rm -rf -- "$SBX_SRV/templates/$name.tmp" "$dest"
-      rm -f -- "$SBX_SRV/copying/$hex"
-      error "copy of $snap: its record could not be written: retried next run"
+    if ! { cp -a -- "$WORK/copy-record.json" "$SBX_SRV/templates/$name.tmp" &&
+      mv -f -- "$SBX_SRV/templates/$name.tmp" "$SBX_SRV/templates/$name"; } >"$WORK/copy.log" 2>&1; then
+      # Nothing half-held: the snapshot goes with the record that could not be written. Reported
+      # copy_failed, so the copy is retried after its backoff, not copied again at the next poll.
+      rm -rf -- "$SBX_SRV/templates/$name.tmp" "$dest" || error "copy of $snap: cannot remove $dest after its failed record"
+      copy_fail "$b" "$snap" copy_failed "its template record could not be written: $(tail -n 1 "$WORK/copy.log")" || :
       continue
     fi
     sync -f "$SBX_SRV/templates" 2>/dev/null || sync || :

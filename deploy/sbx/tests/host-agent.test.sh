@@ -1888,6 +1888,29 @@ rm -rf "$TMP/units" "$TMP/egress" "$S1" "$R1"
 dist_make cpy-1 "$HC1"
 pass "a copy this host's install would refuse is not copied: another host's egress CA (or none) with credentials on is incompatible, an unreadable host CA and this host's bounds copy_failed, checked again on the copied record; the host's CA, egress false and credentials off are held"
 
+# A host that never built anything has no snapshots/ and no templates/ (template-build.sh makes
+# them): the copy makes both, and holds the build.
+copy_wanted "$(copy_entry cpy-1 "$HC1")"
+rm -rf "$TMP/srv/snapshots" "$TMP/srv/templates" "$TMP/srv/copying" "$TMP/srv/copy-probe-failed"
+cpo || fail 'the copy run on a host with no snapshots/ or templates/ failed'
+[[ -f "$R1" && -f "$S1/manifest.json" && ! -s "$TMP/state/dist-reports" ]] && no_leftovers && grep -q '"errors":0' "$TMP/out" ||
+  fail "a host with no snapshots/ or templates/ did not hold the copy: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+# A record that cannot be written: the snapshot goes with it, reported copy_failed (so it is retried
+# after its backoff, not copied again at the next poll); nothing left.
+rm -rf "$S1" "$R1"
+mkdir -p "$TMP/cprec"
+cat >"$TMP/cprec/cp" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${!#}" == */templates/*.tmp ]]; then echo 'cp: cannot create regular file: No space left on device' >&2; exit 1; fi
+exec /bin/cp "$@"
+MOCK
+chmod +x "$TMP/cprec/cp"
+PATH="$TMP/cprec:$PATH" cpo || fail 'the copy run with a failing record write failed'
+jq -e --arg h "$HC1" '.event == "copy_failed" and .buildId == $h and .code == "copy_failed" and (.reason | test("^its template record could not be written: .*No space left"))' \
+  "$TMP/state/dist-reports" >/dev/null || fail "a failed record write is not reported copy_failed: $(cat "$TMP/state/dist-reports" 2>/dev/null)"
+[[ ! -e "$S1" && ! -e "$R1" ]] && no_leftovers && [[ -z "$(ls "$TMP/srv/templates")" ]] || fail 'a failed record write left the snapshot, the record or a leftover'
+pass 'a copy on a host with no snapshots/ or templates/ makes them and is held; a record that cannot be written takes the snapshot and is reported copy_failed'
+
 # Without SBX_SHARED, an entry is an error line.
 copy_wanted "$(copy_entry cpy-1 "$HC1")"
 : >"$MOCK_LOG"; SBX_WORKER_BIN="$TMP/bin/microvm-worker" bash "$A" --once >"$TMP/out" 2>&1 || fail 'the copy run without SBX_SHARED failed'

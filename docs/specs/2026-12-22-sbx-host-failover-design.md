@@ -254,7 +254,9 @@ side is `deploy/sbx/host-agent.sh`'s `distribution()`.
   renamed to its final name (a directory already there with the dist copy's manifest and no
   record is probed in place instead), verified there again (`-verify-snapshot`, which seeds the workers'
   cache; a failure is `hash_mismatch`), and the record written last, byte for byte under its own
-  name: only then is the build held. A worker binary without `-probe-restore` fails the copy as
+  name: only then is the build held (a record that cannot be written takes the snapshot with it,
+  `copy_failed`; `snapshots/` and `templates/` are created when missing, as on a host that never
+  built). A worker binary without `-probe-restore` fails the copy as
   `copy_failed` before any bytes move. So does a build this host's install would refuse
   (`copy_guard`, before the copy and again on the copied record): the agent's bounds
   (`SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS`, `SBX_AGENT_MAX_GUEST_MB`) are `copy_failed`, and
