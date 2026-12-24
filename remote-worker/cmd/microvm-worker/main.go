@@ -1080,11 +1080,13 @@ func main() {
 		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %s", reason)
 	})
 	var lf *lateFence
+	// The hostname names this host's storage probe (shared mode) and is recorded in each
+	// lease's open record, so a lease another host adopts ends host_moved (vmpool.Config.Hostname).
+	hostname, herr := os.Hostname()
 	if sh.Shared {
 		handleSignals()
-		hostname, err := os.Hostname()
-		if err != nil {
-			log.Fatalf("microvm-worker: hostname for the storage probe: %v", err)
+		if herr != nil {
+			log.Fatalf("microvm-worker: hostname for the storage probe: %v", herr)
 		}
 		chrootBase := env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase)
 		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, chrootBase, hostname); err != nil {
@@ -1094,6 +1096,12 @@ func main() {
 		// Host-local: the startup probe runs before Adopt, so its workspace must not be
 		// on the shared root (vmpool.Config.ProbeDir).
 		cfg.ProbeDir = filepath.Join(chrootBase, "_probe")
+	} else if herr != nil {
+		// Unshared, only the lease-end reason needs it: unknown ends every lease worker_restart.
+		log.Printf("microvm-worker: hostname: %v; leases open at start end worker_restart", herr)
+	}
+	if herr == nil {
+		cfg.Hostname = hostname
 	}
 	lost.lost = g.StorageLost
 	cfg.OnStorageLost = lost.storageLost

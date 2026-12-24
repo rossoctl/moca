@@ -52,6 +52,19 @@ describe('leaseNotice (spec §5 copy)', () => {
     ).toMatch(/gone; stopped: a \(pid 1\); stopped: b \(pid 2\)$/);
   });
 
+  it('says a host_moved end kept the files only as of the last end (host failover §7)', () => {
+    expect(leaseNotice(ev({ state: 'end', reason: 'host_moved' }), AT)).toBe(
+      "[sandbox] the sandbox's host went away (host_moved, 14:02); it now runs on another host. " +
+        "Files are kept as of the session's last end.",
+    );
+    expect(
+      leaseNotice(
+        ev({ state: 'end', reason: 'host_moved', processes: ['a (pid 1)', 'b (pid 2)'] }),
+        AT,
+      ),
+    ).toMatch(/last end\. Stopped: a \(pid 1\), b \(pid 2\)\.$/);
+  });
+
   it('rounds the minutes left of an expiring lease up, to at least 1', () => {
     const expiring = (leftMs: number) =>
       leaseNotice(ev({ state: 'expiring', reason: 'max_duration', endsByUnixMs: AT + leftMs }), AT);
