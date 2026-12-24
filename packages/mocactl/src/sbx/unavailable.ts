@@ -13,6 +13,7 @@ export const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   install_failed: 'unavailable: installing its worker failed; the host tries again every 5 minutes',
   preempted:
     'unavailable: stopped to make room for a system-wide template; it starts again when there is room',
+  host_unavailable: 'unavailable: its host is lost; another host takes it over once that is safe',
 };
 
 /**

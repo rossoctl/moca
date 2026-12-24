@@ -223,7 +223,9 @@ export type SbxReadinessReason =
   | 'start_failed'
   | 'install_failed'
   /** Stopped to make room for a system-wide build (template auto-install spec §7.3). */
-  | 'preempted';
+  | 'preempted'
+  /** Its host is lost; it waits for another host to take it over (host failover spec §6.4). */
+  | 'host_unavailable';
 
 /** A sandbox's egress log, a page at a time: the proxy's events as it wrote them. */
 export interface SbxEgressPage {

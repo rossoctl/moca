@@ -3036,6 +3036,111 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       const { d, id } = await orphaned();
       expect((await mint(d, id, { activity: false })).status).toBe(200);
     });
+
+    const create = (d: TestDeps) =>
+      HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+
+    it("answers 503, never the lost host's last start_failed 409, on the mint and the create", async () => {
+      const { d, id, orphanAt } = await orphaned();
+      await refuse(d, 'start_failed', 'systemctl start failed');
+      // Not orphaned: the host's failure is final, as before.
+      await d.buildOwners!.clearOrphan(hash('1'), 0);
+      expect((await refusal(() => mint(d, id))).code).toBe('template_unavailable');
+      expect((await refusal(() => create(d))).code).toBe('template_unavailable');
+      await d.buildOwners!.markOrphan(hash('1'), 0, orphanAt, 90_000);
+      // With the sweep's state, and without it (the record and the fence).
+      for (const state of [true, false]) {
+        if (state) d.failover!.set(hash('1'), { kind: 'wait', until: orphanAt + FENCE_MS });
+        else d.failover!.delete(hash('1'));
+        expect((await refusal(() => mint(d, id))).code).toBe('host_unavailable');
+        expect((await refusal(() => create(d))).code).toBe('host_unavailable');
+      }
+    });
+
+    it('answers 503, not a token, for an orphaned build whose worker presence still lists', async () => {
+      const { d, id, orphanAt } = await orphaned();
+      d.failover!.set(hash('1'), { kind: 'wait', until: orphanAt + FENCE_MS });
+      // A relay that died without its teardown leaves the worker listed.
+      attachedNow = ['sbx_t1'];
+      expect((await body503(d, id)).json.error).toBe('host_unavailable');
+      expect((await refusal(() => create(d))).code).toBe('host_unavailable');
+      // The sweep's state outlives a re-attach by up to a tick: the record says it is back.
+      await d.buildOwners!.live(hash('1'), 'host-1', 0, now);
+      expect((await mint(d, id)).status).toBe(200);
+    });
+
+    it('refuses the activate route with 503 and takes no lease', async () => {
+      const { d, orphanAt } = await orphaned();
+      const leases = await leasesOf(d);
+      const chain = (await d.provenance!.chain('template/t1')).length;
+      d.failover!.set(hash('1'), { kind: 'stuck', reason: 'no_failover_target' });
+      expect(await activate(d, 't1').catch((x) => x)).toMatchObject({
+        code: 'host_unavailable',
+        retryAfterS: 30,
+        extra: { stuck: 'no_failover_target' },
+      });
+      // No state: the record and the fence still refuse it.
+      d.failover!.delete(hash('1'));
+      expect(await activate(d, 't1').catch((x) => x)).toMatchObject({
+        code: 'host_unavailable',
+        extra: { until: Math.ceil((orphanAt + FENCE_MS) / 1000) },
+      });
+      expect(await leasesOf(d)).toEqual(leases);
+      expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+    });
+
+    it("shows the build's readiness as unavailable, host_unavailable, with the takeover time or why none, from memory", async () => {
+      const { d, orphanAt } = await orphaned();
+      const get = vi.spyOn(d.buildOwners!, 'get');
+      const view = async () =>
+        (await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d))
+          .body as Body;
+      // A mark with no sweep state yet: the view reads no record, so it shows placement's view.
+      expect((await view()).readiness).toBe('activating');
+      d.failover!.set(hash('1'), { kind: 'wait', until: orphanAt + FENCE_MS });
+      const w = await view();
+      expect(w).toMatchObject({ readiness: 'unavailable', readinessReason: 'host_unavailable' });
+      expect(w.builds[0]).toMatchObject({
+        readiness: 'unavailable',
+        readinessReason: 'host_unavailable',
+        takeoverAt: Math.ceil((orphanAt + FENCE_MS) / 1000),
+      });
+      expect(w.builds[0].takeoverStuck).toBeUndefined();
+      d.failover!.set(hash('1'), { kind: 'stuck', reason: 'blocklist_off' });
+      const s = (await view()).builds[0];
+      expect(s).toMatchObject({
+        readinessReason: 'host_unavailable',
+        takeoverStuck: 'blocklist_off',
+      });
+      expect(s.takeoverAt).toBeUndefined();
+      expect(get).not.toHaveBeenCalled();
+      // Failover off: the state is not read.
+      d.config.failover = false;
+      expect((await view()).builds[0].readinessReason).toBeUndefined();
+    });
+
+    it('answers 503 redis_unavailable and takes no lease when the ownership record cannot be read', async () => {
+      const { d, id } = await orphaned();
+      await HANDLERS.deactivateTemplate!(
+        ctx({ principal: alice, params: { id: 't1' }, body: {} }),
+        d,
+      );
+      const leases = await leasesOf(d);
+      vi.spyOn(d.buildOwners!, 'get').mockRejectedValue(new Error('ECONNRESET'));
+      expect((await refusal(() => mint(d, id))).code).toBe('redis_unavailable');
+      expect((await refusal(() => create(d))).code).toBe('redis_unavailable');
+      expect(writeOf(await mint(d, id).catch((x) => x)).status).toBe(503);
+      expect(await leasesOf(d)).toEqual(leases);
+    });
+
+    it('with no fence store and no sweep state, a mark reads stuck: no_report', async () => {
+      const { d, id } = await orphaned();
+      d.hostFence = undefined;
+      expect(await body503(d, id)).toEqual({
+        retryAfter: '30',
+        json: expect.objectContaining({ error: 'host_unavailable', stuck: 'no_report' }),
+      });
+    });
   });
 });
 

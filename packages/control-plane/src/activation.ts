@@ -1,3 +1,4 @@
+import type { FailoverState } from './failover.js';
 import type { Ask, PreemptInputs } from './preemption.js';
 import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
@@ -149,7 +150,13 @@ export interface WorkerFailure {
  * and waiting for room (self-serve templates §7.3).
  */
 export type ReadinessReason =
-  Unplaced | 'not_installed' | 'start_failed' | 'install_failed' | 'preempted';
+  | Unplaced
+  | 'not_installed'
+  | 'start_failed'
+  | 'install_failed'
+  | 'preempted'
+  /** Orphaned on a lost host, waiting for a takeover (host failover §6.4). */
+  | 'host_unavailable';
 
 /** The agent retries a failed install no sooner than this (§4.1). */
 export const INSTALL_RETRY_S = 300;
@@ -786,14 +793,18 @@ export function readinessOf(
  * Why an `unavailable` build is: placement's reason, else its placing host's failure; null for
  * any other readiness. With the host registry's preemption marks (`inp`), a build unplaced for
  * memory or a slot whose worker preemption stopped, and that has not attached since, is
- * `preempted` (self-serve templates §7.3): only a personal worker is ever preempted.
+ * `preempted` (self-serve templates §7.3): only a personal worker is ever preempted. With the
+ * failover sweep's state for the build (`orphan`, host failover §6.4), `host_unavailable`.
  */
 export function readinessReasonOf(
   build: TemplateBuild,
   readiness: string | null,
   p: Placement | null,
   inp?: PreemptInputs,
+  orphan?: FailoverState,
 ): ReadinessReason | null {
+  // The sweep's state (host failover §6.4): orphaned is why, whatever placement says.
+  if (readiness === 'unavailable' && orphan) return 'host_unavailable';
   if (readiness !== 'unavailable' || !p) return null;
   const why = p.unplaced.get(build.buildId);
   if ((why === 'memory' || why === 'no_slot') && inp && build.worker !== '') {

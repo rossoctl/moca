@@ -491,8 +491,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     it('waits out a 503 host_unavailable, saying when the takeover is due or why none comes, then runs', async () => {
       const { home, env, io } = setup();
       const m = minting([
-        lost({ until: 300 }, '330'),
+        // 2100-01-01: due. The mint's clock is the real one, so a time in 1970 is overdue.
+        lost({ until: 4102444800 }, '330'),
+        lost({ until: 300 }, '31'),
         lost({ stuck: 'no_failover_target' }, '30'),
+        lost({ stuck: 'fsync_not_below_timeout' }, '30'),
         minted,
       ]);
       const x = execs();
@@ -506,14 +509,14 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
           now: k.now,
         }),
       ).toBe(0);
-      expect(k.slept).toEqual([330_000, 30_000]);
+      expect(k.slept).toEqual([330_000, 31_000, 30_000, 30_000]);
       expect(x.sent()).toBe(1);
-      expect(io.errs).toContain(
-        "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:05:00Z; waiting 330 s for the template's worker",
-      );
-      expect(io.errs).toContain(
-        "sbx: the sandbox's host is unavailable, and no other host can take it over yet (no_failover_target); waiting 30 s for the template's worker",
-      );
+      expect(io.errs.filter((e) => e.includes('host is unavailable'))).toEqual([
+        "sbx: the sandbox's host is unavailable; another host is due to take it over at 2100-01-01T00:00:00Z; waiting 330 s for the template's worker",
+        "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:05:00Z, is overdue; waiting 31 s for the template's worker",
+        "sbx: the sandbox's host is unavailable, and no other host can take it over yet: no other host holds a verified copy; waiting 30 s for the template's worker",
+        "sbx: the sandbox's host is unavailable, and no other host can take it over yet: a host's fsync bound is not below its CephFS session timeout; waiting 30 s for the template's worker",
+      ]);
     });
 
     it('gives up on host_unavailable at the same 10-minute bound', async () => {
@@ -532,8 +535,10 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       ).toBe(1);
       expect(k.slept).toEqual([360_000, 240_000]);
       expect(m.mints()).toBe(3);
-      expect(io.errs.at(-1)).toContain('host is unavailable');
-      expect(io.errs.at(-1)).not.toContain('waiting');
+      // Its own line after the full wait: no "retry after the wait", no milliseconds.
+      expect(io.errs.at(-1)).toBe(
+        "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:16:40Z, is overdue",
+      );
       expect(x.sent()).toBe(0);
     });
 

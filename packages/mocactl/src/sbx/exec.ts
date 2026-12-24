@@ -163,19 +163,49 @@ const mintWaits = (err: unknown): err is ApiError =>
   ((err.status === 409 && MINT_WAITS.has(err.code)) ||
     (err.status === 503 && err.code === 'host_unavailable'));
 
+/** Why no other host can take a build over: `host_unavailable`'s `stuck`, in words. */
+const STUCK: Record<string, string> = {
+  no_failover_target: 'no other host holds a verified copy',
+  no_report: 'no host has reported its fence terms',
+  incomplete: "a host's fence report is incomplete",
+  blocklist_off: "a host reports CephFS's blocklist on session timeout off",
+  fsync_not_below_timeout: "a host's fsync bound is not below its CephFS session timeout",
+};
+
 /**
- * The wait's line for `503 host_unavailable`: the expected takeover time (`until`, epoch s), or why
- * no other host can take the build over (`stuck`). The wait itself follows it (onWait).
+ * The line for `503 host_unavailable`, on each wait and on giving up: the expected takeover time
+ * (`until`, epoch s), or that it is overdue once passed (the move lands at the sweep's next tick),
+ * or why no other host can take the build over (`stuck`).
  */
-function hostUnavailableText(err: ApiError): string {
+function hostUnavailableText(err: ApiError, nowMs: number): string {
+  const head = "the sandbox's host is unavailable";
   if (err.until !== undefined) {
     const at = new Date(err.until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    return `the sandbox's host is unavailable; another host is due to take it over at ${at}`;
+    return err.until * 1000 > nowMs
+      ? `${head}; another host is due to take it over at ${at}`
+      : `${head}; its takeover by another host, due at ${at}, is overdue`;
   }
-  return err.stuck !== undefined
-    ? `the sandbox's host is unavailable, and no other host can take it over yet (${err.stuck})`
-    : "the sandbox's host is unavailable";
+  if (err.stuck === undefined) return head;
+  return `${head}, and no other host can take it over yet: ${STUCK[err.stuck] ?? err.stuck}`;
 }
+
+/** A host_unavailable given up on after the wait: its own line, not the server's "retry after". */
+const gaveUp = (err: ApiError, nowMs: number): ApiError =>
+  err.code !== 'host_unavailable'
+    ? err
+    : new ApiError(
+        err.source,
+        err.status,
+        err.code,
+        hostUnavailableText(err, nowMs),
+        err.retryAfterS,
+        err.causeCode,
+        err.reason,
+        {
+          ...(err.until !== undefined ? { until: err.until } : {}),
+          ...(err.stuck !== undefined ? { stuck: err.stuck } : {}),
+        },
+      );
 
 /** How a token mint waits out a worker that is not attached (§7.4). */
 export interface MintWait {
@@ -290,9 +320,9 @@ export function sandboxTokenFn(
       } catch (err) {
         if (!mintWaits(err)) throw err;
         const left = budget - Math.max(slept, now() - start);
-        if (left <= 0) throw err;
+        if (left <= 0) throw slept > 0 ? gaveUp(err, now()) : err;
         const waitMs = Math.min(Math.max(1, err.retryAfterS ?? MINT_RETRY_DEFAULT_S) * 1000, left);
-        if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err), waitMs);
+        if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err, now()), waitMs);
         else {
           // The why beside the message: memory short, stopped for a system-wide template (§7.4).
           const why = whyUnavailable(err.reason);
