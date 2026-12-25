@@ -5,6 +5,8 @@ package main
 // settings. The control plane checks the bound from what hosts report, so each term is read here
 // from the setting or the constant the worker itself runs with, never from a copy of its value.
 //
+// freezeS is the freeze watch's bound, on the Ceph side of the bound: T_ceph + freezeS (plan 4b D7).
+//
 // The worker's side of the bound is detect + fsync + self + flush, not detect + self + flush: the
 // self-fence timer starts (detach, main.go) only once Serve has returned, and Serve first waits for
 // the Execs in flight, whose end-of-Exec workspace fsync is bounded by T_fsync. So the control
@@ -27,6 +29,7 @@ type fenceTimes struct {
 	FsyncS     int64 `json:"fsyncS"`     // T_fsync: SH_EXEC_FSYNC_SECONDS, as poolConfig reads it
 	DetectS    int64 `json:"detectS"`    // T_detect: the liveness deadline with SH_RELAY_LIVENESS=1, else the keepalive's ping and answer
 	FlushS     int64 `json:"flushS"`     // T_flush: the fence's bounded steps
+	FreezeS    int64 `json:"freezeS"`    // the freeze watch's FreezeTick + FreezeBound, added to T_ceph
 }
 
 // readFenceTimes reads the terms from the worker's environment, through envSeconds as the worker
@@ -62,6 +65,10 @@ func readFenceTimes(get func(string) string) (fenceTimes, error) {
 		// The fence waits on storage in two steps, the pool's Close and the root's syncfs, each
 		// bounded by fenceCloseBound (fence, shared.go): the longest it takes to exit.
 		FlushS: s(2 * fenceCloseBound),
+		// A worker frozen for under T_ceph thaws with its Ceph session alive; the watch fences it
+		// at most FreezeTick + FreezeBound after the thaw (plan 4b D7), so its last write precedes
+		// T_ceph + freezeS from the freeze.
+		FreezeS: s(selffence.FreezeTick + selffence.FreezeBound),
 	}, nil
 }
 

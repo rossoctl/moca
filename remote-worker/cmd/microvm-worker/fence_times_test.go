@@ -29,13 +29,24 @@ func TestFenceTimesDefaults(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("-fence-times = %d, want 0 (stderr %q)", code, stderr)
 	}
-	want := map[string]int64{"selfFenceS": 60, "fsyncS": 30, "detectS": 40, "flushS": 60}
+	want := map[string]int64{"selfFenceS": 60, "fsyncS": 30, "detectS": 40, "flushS": 60, "freezeS": 6}
 	if len(got) != len(want) {
 		t.Errorf("-fence-times = %v, want %v", got, want)
 	}
 	for k, v := range want {
 		if got[k] != v {
 			t.Errorf("-fence-times %s = %d, want %d (all: %v)", k, got[k], v, got)
+		}
+	}
+}
+
+// freezeS is FreezeTick + FreezeBound, a constant: the most a thaw can precede the worker's notice
+// (plan 4b D4), which the control plane adds to T_ceph. No setting changes it.
+func TestFenceTimesFreezeS(t *testing.T) {
+	for _, env := range []map[string]string{nil, {"SH_RELAY_LIVENESS": "1", "SH_WORKER_SELF_FENCE_SECONDS": "5"}} {
+		code, got, stderr := fenceTimesOut(t, env)
+		if code != 0 || got["freezeS"] != 6 {
+			t.Errorf("-fence-times with %v = %d %v (stderr %q), want freezeS 6", env, code, got, stderr)
 		}
 	}
 }

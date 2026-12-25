@@ -826,7 +826,8 @@ memory_report() {
 # a takeover of this host's workspaces is bounded by. sessionTimeoutS, sessionAutocloseS and
 # blocklistOnTimeout are SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S and
 # SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset. selfFenceS, fsyncS,
-# detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
+# detectS, flushS and freezeS (the freeze watch's bound, which the control plane adds to the Ceph
+# side: plan 4b D7) are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
 # each the largest over a run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env: a
 # worker yet to be installed) and one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env
 # over the unit's Environment= lines, as sbx-worker@.service layers them (install-host.sh writes the
@@ -835,9 +836,9 @@ memory_report() {
 # gave a longer one raises the report, and none lowers it: detectS is 15 only when every run requires
 # the relay's liveness frames. The agent's own environment never sets the terms a worker reads (the
 # agent's host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
-# flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the four
-# whole numbers) leaves all four out, with an error line naming its env file: no worker terms is no
-# failover of this host.
+# flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the five
+# whole numbers, such as an older worker's four without freezeS) leaves all five out, with an error
+# line naming its env file: no worker terms is no failover of this host.
 fence_report() {
   local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
   local -a envs
@@ -863,7 +864,7 @@ fence_report() {
     done
     [[ -n "$failed" ]] ||
       terms="$(jq -cs '{selfFenceS: (map(.selfFenceS) | max), fsyncS: (map(.fsyncS) | max),
-        detectS: (map(.detectS) | max), flushS: (map(.flushS) | max)}' <<<"$runs")"
+        detectS: (map(.detectS) | max), flushS: (map(.flushS) | max), freezeS: (map(.freezeS) | max)}' <<<"$runs")"
   fi
   FENCE="$(jq -cn --arg t "${SBX_CEPH_SESSION_TIMEOUT_S:-}" --arg a "${SBX_CEPH_SESSION_AUTOCLOSE_S:-}" \
     --arg b "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" --argjson w "$terms" '
@@ -886,9 +887,10 @@ fence_env() {
 }
 
 # fence_run ENV_FILE VAR=VALUE...: fence_report's one run of $bin -fence-times with that environment
-# (ENV_FILE names it in an error line), its four terms appended to fence_report's runs as one line;
+# (ENV_FILE names it in an error line), its five terms appended to fence_report's runs as one line;
 # false, with an error line, when it exits other than 0 or prints anything but exactly one JSON
-# object of the four whole numbers of seconds.
+# object of the five whole numbers of seconds (an older worker's four, without freezeS, is such a
+# line: the host fails closed until its bundle is upgraded, plan 4b D14).
 fence_run() {
   local name="$1" out rc=0 t
   shift
@@ -897,9 +899,9 @@ fence_run() {
     error "fence terms: microvm-worker -fence-times with $name exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
     return 1
   fi
-  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | {selfFenceS, fsyncS, detectS, flushS}
+  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | {selfFenceS, fsyncS, detectS, flushS, freezeS}
       | select(all(.[]; type == "number" and . >= 1 and . == floor)) | map_values(floor)' <<<"$out" 2>/dev/null)"; then
-    error "fence terms: microvm-worker -fence-times with $name printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one JSON object of the four whole numbers of seconds: the inventory's fence leaves the worker's out"
+    error "fence terms: microvm-worker -fence-times with $name printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one JSON object of the five whole numbers of seconds: the inventory's fence leaves the worker's out"
     return 1
   fi
   runs+="$t"$'\n'

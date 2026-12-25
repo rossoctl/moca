@@ -77,6 +77,10 @@ type sharedSettings struct {
 	StateDir string
 	// WorkerID is SANDBOX_ID (main's default too), the request file's name.
 	WorkerID string
+	// boottime and freezeTicks are the freeze watch's clock and tick (selffence.Config), test seams:
+	// zero in production, the platform's CLOCK_BOOTTIME and a FreezeTick ticker.
+	boottime    func() time.Duration
+	freezeTicks <-chan struct{}
 }
 
 // sharedConfig reads the shared-mode settings and sets cfg.SharedWorkspaces. The durations are
@@ -169,6 +173,13 @@ type fenceOps struct {
 	// healthy is the guard's Healthy, nil = healthy: a storage loss latched while a relay-loss
 	// fence ran (a lease fsync in Close past its bound) makes it storage in doubt too.
 	healthy func() bool
+	// frozen and frozenSince are the guard's Frozen and FrozenSince, nil = never frozen. A fence
+	// waiting on storage stops waiting when frozen closes and cuts at once (plan 4b D7: no storage
+	// wait after a thaw), and a relay-loss fence reads frozenSince(its trigger's At) before it
+	// chooses 75, since a syncfs that spanned a freeze can return OK before any tick saw the gap
+	// (Review Focus 1).
+	frozen      <-chan struct{}
+	frozenSince func(mark time.Duration) bool
 	// gateOpen and closeGate are the host's gate (startGate), nil = none. Storage in doubt closes it
 	// before the cut, so every fsync on this host that returns after the cut is read as failed
 	// (StorageHealthy), and no start passes the unit's ExecCondition until recovery reopens it. A
@@ -184,12 +195,19 @@ type fenceOps struct {
 // relay timer, the welcome hook) is never held, closes the pool and syncs the root, each bounded
 // by fenceCloseBound, and ends one of two ways (host failover §6.4, §6.7; plan 4b D5):
 //   - exit 75: a relay loss whose Close and syncfs both returned, the syncfs without an error, and
-//     no storage loss meanwhile. The storage was never in doubt; systemd restarts the worker.
-//   - exit 76: storage in doubt -- a storage loss (always: a probe, an fsync, Adopt), or a relay
-//     loss whose Close or syncfs passed its bound, or whose syncfs failed. The worker cuts the
-//     shared mount, files the recovery request, and exits; the unit's drop-in
+//     no storage loss and no freeze meanwhile. The storage was never in doubt; systemd restarts
+//     the worker.
+//   - exit 76: storage in doubt -- a storage loss (always: a probe, an fsync, Adopt), a freeze
+//     (always), or a relay loss whose Close or syncfs passed its bound, or whose syncfs failed. The
+//     worker cuts the shared mount, files the recovery request, and exits; the unit's drop-in
 //     (RestartPreventExitStatus=76) and the gate keep it down until the host has recovered the
 //     mount.
+//
+// A frozen fence (plan 4b D6) does not flush: it goes straight from the kill to the cut, since
+// whatever it could still flush was promised to no one (every reported Exec was fsynced first, and
+// a lease promises files only as of its last end), and a flush would only hold the cut. A freeze
+// found while a fence waits on storage ends that wait the same way. The guard fences once, so a
+// freeze during a fence is this fence's to act on (frozen, frozenSince): never a second exit.
 //
 // Close is never called on the trigger's goroutine: it waits for Execs in flight and for a
 // running Adopt, either of which may be the trigger, or hung on the storage that was lost.
@@ -201,16 +219,33 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 			log.Printf("microvm-worker: self-fence: killed %d VM process group(s)", pool.Kill())
 		}
 		go func() {
+			if tr.Kind == selffence.Frozen {
+				storageInDoubt(o, tr.String())
+				return
+			}
 			var doubt []string
 			if tr.Kind != selffence.RelayLost {
 				doubt = append(doubt, tr.String())
 			}
+			// frozenAt ends the fence at a freeze found while it waits on storage.
+			frozenAt := func(what string) {
+				doubt = append(doubt, "the process was frozen while the fence ran ("+what+")")
+				reason := strings.Join(doubt, "; ")
+				if tr.Kind == selffence.RelayLost {
+					reason = tr.String() + "; " + reason
+				}
+				storageInDoubt(o, reason)
+			}
 			if pool != nil {
-				if !bounded(o.after, "closing the pool", func() {
+				switch bounded(o.after, o.frozen, "closing the pool", func() {
 					if err := pool.Close(); err != nil {
 						log.Printf("microvm-worker: self-fence: close: %v", err)
 					}
 				}) {
+				case stepFrozen:
+					frozenAt("closing the pool")
+					return
+				case stepExpired:
 					doubt = append(doubt, fmt.Sprintf("closing the pool did not finish within %v", fenceCloseBound))
 				}
 			}
@@ -219,15 +254,26 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 				// serr is read only once the step has returned (bounded's done); syncfs is read
 				// here, not by a step that may outlive the fence.
 				doSync := syncfs
-				if !bounded(o.after, "syncfs of "+o.root, func() { serr = doSync(o.root) }) {
+				switch bounded(o.after, o.frozen, "syncfs of "+o.root, func() { serr = doSync(o.root) }) {
+				case stepFrozen:
+					frozenAt("syncfs of " + o.root)
+					return
+				case stepExpired:
 					doubt = append(doubt, fmt.Sprintf("syncfs of %s did not finish within %v", o.root, fenceCloseBound))
-				} else if serr != nil {
-					log.Printf("microvm-worker: self-fence: syncfs %s: %v", o.root, serr)
-					doubt = append(doubt, fmt.Sprintf("syncfs of %s: %v", o.root, serr))
+				default:
+					if serr != nil {
+						log.Printf("microvm-worker: self-fence: syncfs %s: %v", o.root, serr)
+						doubt = append(doubt, fmt.Sprintf("syncfs of %s: %v", o.root, serr))
+					}
 				}
 			}
 			if o.healthy != nil && !o.healthy() && tr.Kind == selffence.RelayLost {
 				doubt = append(doubt, "storage lost while the fence ran")
+			}
+			// Read after the flush: a syncfs that spanned a freeze can return OK at the thaw before
+			// the watch's tick has seen the gap; FrozenSince reads the clock itself.
+			if o.frozenSince != nil && o.frozenSince(tr.At) {
+				doubt = append(doubt, "the process was frozen while the fence ran")
 			}
 			// Read after the flush, so a peer's cut that began meanwhile is seen.
 			if o.gateOpen != nil && !o.gateOpen() {
@@ -383,19 +429,32 @@ func recoverRequest(dir, worker string, now func() time.Time) func(reason string
 	}
 }
 
+// stepEnd is how a bounded step ended.
+type stepEnd int
+
+const (
+	stepDone    stepEnd = iota // it returned
+	stepExpired                // fenceCloseBound passed first
+	stepFrozen                 // a freeze was found first (frozen closed)
+)
+
 // bounded runs step on its own goroutine and reports whether it returned before fenceCloseBound
-// passed; past the bound it is left running: a step hung on dead storage cannot be interrupted.
-func bounded(after func(time.Duration, func()) selffence.Timer, what string, step func()) bool {
+// passed, or before frozen closed (nil: never); otherwise it is left running: a step hung on dead
+// storage cannot be interrupted.
+func bounded(after func(time.Duration, func()) selffence.Timer, frozen <-chan struct{}, what string, step func()) stepEnd {
 	done, expired := make(chan struct{}), make(chan struct{})
 	go func() { defer close(done); step() }()
 	t := after(fenceCloseBound, func() { close(expired) })
 	defer t.Stop()
 	select {
 	case <-done:
-		return true
+		return stepDone
 	case <-expired:
 		log.Printf("microvm-worker: self-fence: %s did not finish within %v; going on without it", what, fenceCloseBound)
-		return false
+		return stepExpired
+	case <-frozen:
+		log.Printf("microvm-worker: self-fence: the process was frozen while %s; cutting without it", what)
+		return stepFrozen
 	}
 }
 
@@ -425,6 +484,15 @@ func (l *lateFence) setMount(m sharedMount) { l.mu.Lock(); l.ops.mount = m; l.mu
 
 // setHealthy is the guard's Healthy, which exists only once the guard (built on l.fence) does.
 func (l *lateFence) setHealthy(h func() bool) { l.mu.Lock(); l.ops.healthy = h; l.mu.Unlock() }
+
+// armGuard hands the fence what it reads of the guard built on it: Healthy, and the freeze
+// watch's Frozen and FrozenSince.
+func armGuard(l *lateFence, g *selffence.Guard) {
+	l.setHealthy(g.Healthy)
+	l.mu.Lock()
+	l.ops.frozen, l.ops.frozenSince = g.Frozen(), g.FrozenSince
+	l.mu.Unlock()
+}
 
 // setGate is the host's gate, armed after the storage wait (before RunProbes).
 func (l *lateFence) setGate(g *startGate) {
@@ -716,7 +784,7 @@ func realAfter(d time.Duration, f func()) selffence.Timer { return time.AfterFun
 // root; wait until the root answers a probe; find the mount that holds it (what a fence cuts);
 // then probe it for the life of ctx. It returns the guard and the fence the pool is handed to
 // once New returns, or ctx.Err() when ctx ends during the wait, or a mount it cannot place the
-// root on.
+// root on. The freeze watch starts with the probes: from then on a freeze fences (plan 4b D4).
 func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostname string) (*selffence.Guard, *lateFence, error) {
 	n, err := vmpool.SweepJailMounts(chrootBase)
 	switch {
@@ -740,8 +808,10 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 		// The probe file is the one write shared mode makes before Adopt: it is per host and at a
 		// fixed name, so it races with no other host.
 		ProbePath: filepath.Join(root, ".probe-"+hostname),
+		Boottime:  sh.boottime,
+		Ticks:     sh.freezeTicks,
 	}, lf.fence)
-	lf.setHealthy(g.Healthy)
+	armGuard(lf, g)
 	log.Printf("microvm-worker: shared workspace root %s: waiting for a storage probe to succeed", root)
 	if err := g.WaitHealthy(ctx); err != nil {
 		return nil, nil, err
@@ -759,5 +829,6 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	}
 	lf.setGate(gate)
 	go g.RunProbes(ctx)
+	go g.RunFreezeWatch(ctx)
 	return g, lf, nil
 }

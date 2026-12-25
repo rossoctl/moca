@@ -313,8 +313,8 @@ func TestTriggerString(t *testing.T) {
 		tr   Trigger
 		want string
 	}{
-		{Trigger{RelayLost, "relay lost for 1m0s"}, "relay lost: relay lost for 1m0s"},
-		{Trigger{StorageLost, "storage probe: EIO"}, "storage lost: storage probe: EIO"},
+		{Trigger{Kind: RelayLost, Detail: "relay lost for 1m0s"}, "relay lost: relay lost for 1m0s"},
+		{Trigger{Kind: StorageLost, Detail: "storage probe: EIO"}, "storage lost: storage probe: EIO"},
 	} {
 		if got := c.tr.String(); got != c.want {
 			t.Errorf("%#v.String() = %q, want %q", c.tr, got, c.want)

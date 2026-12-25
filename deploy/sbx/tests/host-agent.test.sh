@@ -1456,7 +1456,7 @@ chmod 0444 "$TMP/srv/snapshots/pub-1/memfile"; touch -t 202001020304 "$TMP/srv/s
 jq -n --arg h "$HP" --arg w "$WP" '{schema: "moca-sbx-template/1", id: "pub", worker: $w, snapshot: "pub-1", manifest_hash: $h}' >"$TMP/srv/templates/pub-rec.json"
 pub_wanted() { jq -n --arg h "$1" --arg w "$2" '{run: [], stop: [], publish: [{template: "pub", buildId: $h, worker: $w}]}' >"$TMP/state/wanted-answer"; }
 # A worker that answers -fence-times only (27d tests the fence): with SBX_SHARED every inventory asks.
-printf '#!/usr/bin/env bash\n[[ "$1" == -fence-times ]] || exit 2\necho %s\n' "'{\"selfFenceS\":60,\"fsyncS\":30,\"detectS\":40,\"flushS\":60}'" >"$TMP/fence-worker"
+printf '#!/usr/bin/env bash\n[[ "$1" == -fence-times ]] || exit 2\necho %s\n' "'{\"selfFenceS\":60,\"fsyncS\":30,\"detectS\":40,\"flushS\":60,\"freezeS\":6}'" >"$TMP/fence-worker"
 chmod +x "$TMP/fence-worker"
 donce() { : >"$MOCK_LOG"; rm -f "$TMP/state/POST_"* "$TMP/state/dist-reports"; SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="${DWO_SHARED-$SH}" bash "$A" --once >"$TMP/out" 2>&1; }
 dwo() { rm -f "$TMP/state/dist-reports"; SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="${DWO_SHARED-$SH}" wo; }
@@ -1632,7 +1632,7 @@ printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\nSH_WORKSPACE_IDLE=600
 # open in it (probe-fd7, verify-fd7); the probe also keeps the markers' contents (probe-marker).
 # -fence-times (not in $MOCK_LOG: every inventory with SBX_SHARED asks) adds its whole env to
 # fence-env, writes $MOCK_STATE/fence-err to stderr and, with $MOCK_STATE/fence-rc, exits with it;
-# else prints $MOCK_STATE/fence-out or, by default, the four terms from its env as the worker reads
+# else prints $MOCK_STATE/fence-out or, by default, the five terms from its env as the worker reads
 # them (exit 2 on a value that is not a positive whole number).
 cat >"$TMP/bin/microvm-worker" <<'MOCK'
 #!/usr/bin/env bash
@@ -1667,7 +1667,7 @@ case "$1" in
   '' | 0) detect=40 ;;
   *) echo "microvm-worker: -fence-times: SH_RELAY_LIVENESS=\"$SH_RELAY_LIVENESS\" must be 0, 1 or unset" >&2; exit 2 ;;
   esac
-  printf '{"selfFenceS":%s,"fsyncS":%s,"detectS":%s,"flushS":60}\n' "${SH_WORKER_SELF_FENCE_SECONDS:-60}" "${SH_EXEC_FSYNC_SECONDS:-30}" "$detect"
+  printf '{"selfFenceS":%s,"fsyncS":%s,"detectS":%s,"flushS":60,"freezeS":6}\n' "${SH_WORKER_SELF_FENCE_SECONDS:-60}" "${SH_EXEC_FSYNC_SECONDS:-30}" "$detect"
   exit 0 ;;
 -verify-snapshot)
   if [[ -f "$rec" ]]; then echo yes; else echo no; fi >"$MOCK_STATE/verify-record"
@@ -2051,7 +2051,7 @@ pass 'a copy_failed 404 is final; a record of another build, or a record name th
 #      Ceph session settings (SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S,
 #      SBX_CEPH_BLOCKLIST_ON_TIMEOUT 1/0 as true/false; an unset one left out) and the worker's terms
 #      from microvm-worker -fence-times, run with the worker defaults (a failure, no binary or a line
-#      that is not the four whole numbers leaves those out, with an error line). Without SBX_SHARED,
+#      that is not the five whole numbers -- an older worker's four included -- leaves those out, with an error line). Without SBX_SHARED,
 #      no fence and no -fence-times. A bad setting is refused (exit 2) before any call.
 mkdir -p "$SH"
 rm -f "$TMP/state/fence-"*
@@ -2059,7 +2059,7 @@ fwo() { rm -f "$TMP/state/fence-env"; SBX_WORKER_BIN="${FWO_BIN-$TMP/bin/microvm
   SBX_CEPH_SESSION_TIMEOUT_S="${FWO_T-60}" SBX_CEPH_SESSION_AUTOCLOSE_S="${FWO_A-300}" SBX_CEPH_BLOCKLIST_ON_TIMEOUT="${FWO_B-1}" wo; }
 errs() { grep '"agent":"error"' "$TMP/out" | jq -r .why; }
 fence_is() { jq -e --argjson f "$1" '.fence == $f' "$INV" >/dev/null || fail "$2: $(jq -c '.fence' "$INV")"; }
-WT='"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60'
+WT='"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60,"freezeS":6'
 # Without SBX_SHARED: no fence, the worker not asked.
 fwo || fail 'the fence run without SBX_SHARED failed'
 jq -e 'has("fence") | not' "$INV" >/dev/null || fail "the inventory has a fence without SBX_SHARED: $(cat "$INV")"
@@ -2093,39 +2093,51 @@ SBX_SHARED="$SH" fwo || fail 'the fence run with a failing -fence-times failed'
 fence_is "$CEPH" 'a failing -fence-times does not leave the worker'"'"'s terms out'
 errs | grep -q 'fence-times with .* exited 2 (.*SH_EXEC_FSYNC_SECONDS' || fail "a failing -fence-times is not an error line naming why: $(cat "$TMP/out")"
 rm -f "$TMP/state/fence-rc" "$TMP/state/fence-err"
-for bad in 'not json' '' '{"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60}{"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60}' '[{"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60}]' '{"selfFenceS":60,"fsyncS":30,"detectS":40}' '{"selfFenceS":60,"fsyncS":"30","detectS":40,"flushS":60}' '{"selfFenceS":0,"fsyncS":30,"detectS":40,"flushS":60}' '{"selfFenceS":1.5,"fsyncS":30,"detectS":40,"flushS":60}'; do
+for bad in 'not json' '' "{$WT}{$WT}" "[{$WT}]" '{"selfFenceS":60,"fsyncS":30,"detectS":40,"freezeS":6}' '{"selfFenceS":60,"fsyncS":"30","detectS":40,"flushS":60,"freezeS":6}' '{"selfFenceS":0,"fsyncS":30,"detectS":40,"flushS":60,"freezeS":6}' '{"selfFenceS":1.5,"fsyncS":30,"detectS":40,"flushS":60,"freezeS":6}' '{"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60,"freezeS":0}'; do
   printf '%s\n' "$bad" >"$TMP/state/fence-out"
   SBX_SHARED="$SH" fwo || fail "the fence run printing '$bad' failed"
   fence_is "$CEPH" "a -fence-times line '$bad' is not left out"
   errs | grep -qF "printed '$bad', not one JSON object" || fail "a -fence-times line '$bad' is not an error line saying what it printed: $(cat "$TMP/out")"
 done
+# An older worker's line of four, without freezeS (plan 4b D14): its terms left out, with an error
+# line, so the host is not failed over until its bundle is upgraded; the five are reported, and
+# freezeS is the worker's (the largest over the runs, as each term).
+printf '{"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60}\n' >"$TMP/state/fence-out"
+SBX_SHARED="$SH" fwo || fail 'the fence run printing an older worker'"'"'s four terms failed'
+fence_is "$CEPH" 'an older worker'"'"'s four terms are not left out'
+errs | grep -qF 'not one JSON object of the five whole numbers' || fail "an older worker's four terms are not an error line: $(cat "$TMP/out")"
+printf '{"selfFenceS":60,"fsyncS":30,"detectS":40,"flushS":60,"freezeS":7}\n' >"$TMP/state/fence-out"
+SBX_SHARED="$SH" fwo || fail 'the fence run printing five terms failed'
+fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":60,\"fsyncS\":30,\"detectS\":40,\"flushS\":60,\"freezeS\":7}" 'the worker'"'"'s freezeS is not reported'
+! grep -q '"agent":"error"' "$TMP/out" || fail 'five good terms are an error line'
+rm -f "$TMP/state/fence-out"
 # Two lines, one object each: not one object.
 printf '%s\n%s\n' "{$WT}" "{$WT}" >"$TMP/state/fence-out"
 SBX_SHARED="$SH" fwo || fail 'the fence run printing two objects failed'
 fence_is "$CEPH" 'two -fence-times objects are not left out'
 grep -q '"agent":"error".*not one JSON object' "$TMP/out" || fail 'two -fence-times objects are not an error line'
 # 60.0 is read as the whole number 60.
-printf '{"selfFenceS":60.0,"fsyncS":30,"detectS":40,"flushS":60}\n' >"$TMP/state/fence-out"
+printf '{"selfFenceS":60.0,"fsyncS":30,"detectS":40,"flushS":60,"freezeS":6}\n' >"$TMP/state/fence-out"
 SBX_SHARED="$SH" fwo || fail 'the fence run printing 60.0 failed'
 grep -q '"selfFenceS":60,' "$INV" || fail "60.0 is not reported as 60: $(jq -c .fence "$INV")"
 rm -f "$TMP/state/fence-out"
 # Each installed worker's env too ($SBX_ENV_DIR/workers/<id>.env over the unit's settings): each
 # term the largest; a longer one raises the report, a shorter one never lowers it; one that the
-# worker refuses leaves the four out, with an error line naming its file. The agent's own
+# worker refuses leaves the five out, with an error line naming its file. The agent's own
 # environment never reaches a run.
 FW="$TMP/workers/sbx_fence_1.env" FW2="$TMP/workers/sbx_fence_2.env"
 # An operator's worker env (no --token-file) holds its SANDBOX_TOKEN: it never reaches a run, nor any
 # other key but the two terms.
 printf 'RELAY_ADDR=relay.example.invalid:443\nSANDBOX_TOKEN=%s\nSH_WORKSPACE_IDLE=900\nSH_WORKER_SELF_FENCE_SECONDS=300\n' "$(printf 'f%.0s' {1..64})" >"$FW"
 SBX_SHARED="$SH" fwo || fail 'the fence run with a longer worker T_self failed'
-fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":300,\"fsyncS\":30,\"detectS\":40,\"flushS\":60}" 'a worker env with a longer T_self does not raise the report'
+fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":300,\"fsyncS\":30,\"detectS\":40,\"flushS\":60,\"freezeS\":6}" 'a worker env with a longer T_self does not raise the report'
 grep -qx 'SH_WORKER_SELF_FENCE_SECONDS=300' "$TMP/state/fence-env" && grep -qx 'SH_VMM=firecracker' "$TMP/state/fence-env" ||
   fail "-fence-times did not run with the worker's term over the unit's settings: $(grep '^SH_' "$TMP/state/fence-env")"
 ! grep -q 'SANDBOX_TOKEN\|ffffffffffffffff\|^SH_WORKSPACE_IDLE=\|^RELAY_' "$TMP/state/fence-env" ||
   fail "a worker env's token or another of its keys reached -fence-times: $(grep 'SANDBOX\|^SH_\|^RELAY_' "$TMP/state/fence-env")"
 printf 'SH_WORKER_SELF_FENCE_SECONDS=20\nSH_EXEC_FSYNC_SECONDS=90\n' >"$FW2"
 SBX_SHARED="$SH" fwo || fail 'the fence run with a shorter worker T_self failed'
-fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":300,\"fsyncS\":90,\"detectS\":40,\"flushS\":60}" 'a shorter T_self lowered the report, or a longer T_fsync did not raise it'
+fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":300,\"fsyncS\":90,\"detectS\":40,\"flushS\":60,\"freezeS\":6}" 'a shorter T_self lowered the report, or a longer T_fsync did not raise it'
 rm -f "$FW"
 # The shorter one as the only worker env (a fresh SBX_ENV_DIR, no other workers): the defaults' 60 holds.
 FE="$TMP/fence-env-dir"
@@ -2134,10 +2146,10 @@ printf 'SH_WORKER_SELF_FENCE_SECONDS=20\nSH_EXEC_FSYNC_SECONDS=90\n' >"$FE/worke
 SBX_ENV_DIR="$FE" SBX_SHARED="$SH" fwo || fail 'the fence run with only the shorter worker failed'
 [[ "$(grep -c '^SH_WORKER_SELF_FENCE_SECONDS=20$' "$TMP/state/fence-env")" == 1 && "$(grep -c '^SH_VMM=' "$TMP/state/fence-env")" == 2 ]] ||
   fail "the fresh SBX_ENV_DIR's run is not the defaults and the one worker: $(grep '^SH_' "$TMP/state/fence-env")"
-fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":60,\"fsyncS\":90,\"detectS\":40,\"flushS\":60}" 'a worker env with a shorter T_self lowered the report below the defaults'
+fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":60,\"fsyncS\":90,\"detectS\":40,\"flushS\":60,\"freezeS\":6}" 'a worker env with a shorter T_self lowered the report below the defaults'
 rm -rf "$FE"
 SH_WORKER_SELF_FENCE_SECONDS=900 SH_EXEC_FSYNC_SECONDS=900 SBX_SHARED="$SH" fwo || fail 'the fence run with the terms in the agent env failed'
-fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":60,\"fsyncS\":90,\"detectS\":40,\"flushS\":60}" 'the agent'"'"'s own environment reached -fence-times'
+fence_is "{\"sessionTimeoutS\":60,\"sessionAutocloseS\":300,\"blocklistOnTimeout\":true,\"selfFenceS\":60,\"fsyncS\":90,\"detectS\":40,\"flushS\":60,\"freezeS\":6}" 'the agent'"'"'s own environment reached -fence-times'
 # SH_RELAY_LIVENESS (host failover §6.4) is a term line too: a worker env's reaches its run, and
 # only that run; the agent's own never reaches one. detectS is the largest, so 15 needs every run's.
 SH_RELAY_LIVENESS=1 SBX_SHARED="$SH" fwo || fail 'the fence run with SH_RELAY_LIVENESS in the agent env failed'
@@ -2178,7 +2190,7 @@ for kv in SBX_CEPH_SESSION_TIMEOUT_S=0 SBX_CEPH_SESSION_TIMEOUT_S=060 SBX_CEPH_S
   [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $kv"
 done
 rm -rf "$SH"
-pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an unset one left out, blocklist 1/0 as true/false) and the worker'"'"'s -fence-times terms, each the largest over the worker defaults and every installed worker'"'"'s env, never the agent'"'"'s own (a failure, no binary or output other than one JSON object of four whole numbers leaves them out, with an error line naming the env file or the output); none without SBX_SHARED; a bad setting is refused before any call'
+pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an unset one left out, blocklist 1/0 as true/false) and the worker'"'"'s -fence-times terms, each the largest over the worker defaults and every installed worker'"'"'s env, never the agent'"'"'s own (a failure, no binary or output other than one JSON object of five whole numbers, an older worker'"'"'s four included, leaves them out, with an error line naming the env file or the output); none without SBX_SHARED; a bad setting is refused before any call'
 
 # 27e. The shared root's gate and report (host failover §6.7, plan 4b D8, D11): with SBX_SHARED, each
 #      inventory first runs sbx-shared-root.sh check, in a scope of its own (systemd-run --scope), its
