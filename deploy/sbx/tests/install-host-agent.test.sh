@@ -297,6 +297,56 @@ rc=0; check || rc=$?
 grep -q '^FAIL  settings: SBX_AGENT_RENEW must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_RENEW: $(cat "$TMP/out")"
 mv "$TMP/env.saved" "$E"
 pass 'the check reports the token renewal state (on, or off at SBX_AGENT_RENEW=0) and refuses another value'
+# The shared root (host failover §6.7, plan 4b D11), with SBX_SHARED: a line for its state, read from
+# sbx-shared-root.sh status (the real script beside the agent; its state directory a test seam), and
+# one for how a recovery remounts it (the provisioner's script, SBX_SHARED_FSTAB's mode, owner and
+# mount point, or neither). Its settings are the agent's: a bad one is a FAIL settings line. The
+# installed agent finds the installed script beside it.
+cp "$E" "$TMP/env.saved"
+mkdir -p "$TMP/shared" "$TMP/shared-state"
+printf 'SBX_SHARED=%s\nSBX_SHARED_STATE=%s\nSBX_MOUNT_SCRIPT=%s\n' "$TMP/shared" "$TMP/shared-state" "$TMP/no-mount-script" >>"$E"
+check || fail "a shared root with no state yet failed the check (a warning): $(cat "$TMP/out")"
+grep -q '^warn  shared root: no state yet: the first wanted run.s check opens the gate' "$TMP/out" || fail "no state yet is not a warning: $(cat "$TMP/out")"
+grep -q "^warn  shared root mount: no mount script ($TMP/no-mount-script) and no SBX_SHARED_FSTAB: a recovery cuts and waits, then reports unreachable (no_mount_config)" "$TMP/out" ||
+  fail "no mount config is not a warning: $(cat "$TMP/out")"
+printf '{"since":5,"reason":""}\n' >"$TMP/shared-state/ok"
+check || fail "an ok shared root failed the check: $(cat "$TMP/out")"
+grep -q '^ok    shared root: ok since 5: the gate is open' "$TMP/out" || fail "ok is not reported: $(cat "$TMP/out")"
+(cd "$TMP" && bash -c "PATH='$SBX_UNIT_PATH' SBX_ENV_DIR='$SBX_ENV_DIR' SBX_SRV='$SBX_SRV' '$SBX_LIBEXEC_DIR/sbx-host-agent.sh' --check") >"$TMP/out" 2>&1 ||
+  fail "the installed agent's check failed: $(cat "$TMP/out")"
+grep -q '^ok    shared root: ok since 5' "$TMP/out" || fail "the installed agent did not read the installed script: $(cat "$TMP/out")"
+rm -f "$TMP/shared-state/ok"; printf '{"since":6,"reason":"not_mounted: no network mount holds /srv/cx"}\n' >"$TMP/shared-state/unreachable"
+check || fail "an unreachable shared root failed the check (a warning): $(cat "$TMP/out")"
+grep -q '^warn  shared root: unreachable since 6 (not_mounted: no network mount holds /srv/cx): shared workers stay stopped' "$TMP/out" || fail "unreachable is not a warning: $(cat "$TMP/out")"
+printf '{"since":7,"reason":"processes_left: sbx-worker@w.service"}\n' >"$TMP/shared-state/stale"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  shared root: stale since 7 (processes_left: sbx-worker@w.service): .*a reboot' "$TMP/out" || fail "stale is not a FAIL (rc $rc): $(cat "$TMP/out")"
+rm -f "$TMP/shared-state/"*
+printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER,noauto 0 0\n' "$TMP/shared" >"$TMP/shared.fstab"; chmod 600 "$TMP/shared.fstab"
+printf 'SBX_SHARED_FSTAB=%s\n' "$TMP/shared.fstab" >>"$E"
+check || fail "a good SBX_SHARED_FSTAB failed the check: $(cat "$TMP/out")"
+grep -q "^ok    shared root mount: SBX_SHARED_FSTAB $TMP/shared.fstab (mode 0600, owner uid $(id -u), mount point $TMP/shared, ceph): a recovery mounts it with noshare" "$TMP/out" ||
+  fail "the fstab line does not give its mode, owner and mount point: $(cat "$TMP/out")"
+! grep -q KEYMARKER "$TMP/out" || fail 'the check printed the shared root key'
+printf '#!/bin/sh\nexit 0\n' >"$TMP/mount-script"; chmod 0755 "$TMP/mount-script"
+printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-script" >>"$E"
+check || fail "a mount script failed the check: $(cat "$TMP/out")"
+grep -q "^ok    shared root mount: the provisioner.s script $TMP/mount-script (mode 755, owner uid $(id -u)), run first by a recovery" "$TMP/out" ||
+  fail "the mount script line: $(cat "$TMP/out")"
+chmod 644 "$TMP/shared.fstab"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  settings: SBX_SHARED_FSTAB .* must be mode 0600' "$TMP/out" || fail "a 0644 fstab is not a FAIL settings line (rc $rc): $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"; printf 'SBX_SHARED=%s\nSBX_SHARED_PROBE_S=0\n' "$TMP/shared" >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  settings: SBX_SHARED_PROBE_S must be whole seconds, 1 to 30' "$TMP/out" || fail "a 0 probe bound is not a FAIL settings line (rc $rc): $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"; printf 'SBX_SHARED=%s\nSBX_SHARED_ROOT_SCRIPT=%s\n' "$TMP/shared" "$TMP/no-such-script" >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  shared root: no sbx-shared-root.sh at $TMP/no-such-script" "$TMP/out" || fail "a missing script is not a FAIL (rc $rc): $(cat "$TMP/out")"
+mv "$TMP/env.saved" "$E"
+check || fail "the check failed without SBX_SHARED: $(cat "$TMP/out")"
+! grep -q 'shared root' "$TMP/out" || fail "the check says something of a shared root without SBX_SHARED: $(cat "$TMP/out")"
+rm -rf "$TMP/shared" "$TMP/shared-state" "$TMP/shared.fstab" "$TMP/mount-script"
+pass "with SBX_SHARED the check reports the shared root's state (ok; no state, recovering or unreachable a warning; stale a FAIL) and how a recovery remounts it (script, fstab, or neither: a warning), never the key; a bad shared setting or no script is a FAIL"
 # The build VMs' memory bound (#1320): ok at required, a warning at auto (this host's, from the re-run
 # above), unset or off; whether the host can bound its builds: a FAIL at required where the trial
 # scope or the cgroup v2 memory controller is missing, a warning otherwise; another value is a FAIL

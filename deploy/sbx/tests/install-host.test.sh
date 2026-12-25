@@ -235,6 +235,37 @@ grep -qx 'SH_WORKSPACE_SHARED=1' "$S" || fail "$S: no SH_WORKSPACE_SHARED=1"
 [[ -d "$TMP/shared/workspaces/sbx_shared" ]] || fail 'the shared workspace root was not created'
 grep -q "^SH_CHROOT_BASE=$SBX_SRV/jail/" "$S" || fail "$S: SH_CHROOT_BASE is not under SBX_SRV"
 grep -qx "SH_SNAPSHOT_DIR=$SBX_SRV/snapshots" "$S" || fail "$S: SH_SNAPSHOT_DIR is not under SBX_SRV"
+# The start gate (host failover §6.7, plan 4b D8): none yet, as this host has no sbx-shared-root.sh to
+# open it (the host agent's install puts it there): a log line says to install the host agent first.
+# An unshared worker never gets one.
+GATE="$SBX_UNIT_DIR/sbx-worker@sbx_shared.service.d/shared.conf"
+[[ ! -e "$GATE" ]] || fail 'a shared worker got the start gate with no sbx-shared-root.sh to open it'
+grep -q '==> sbx-worker@sbx_shared runs in shared mode with no start gate: .*install-host.sh --host-agent.*then install this worker again' "$TMP/out" ||
+  fail "a shared worker with no gate is not said: $(cat "$TMP/out")"
+[[ ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_default.service.d/shared.conf" ]] || fail 'an unshared worker got the start gate'
+# With the script: exactly the drop-in, 0644, in the manifest. The gate closed (no ok in
+# SBX_SHARED_STATE): systemd skips the start, so the install does not wait for an attach, and says so.
+mkdir -p "$SBX_LIBEXEC_DIR"; : >"$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+export SBX_SHARED_STATE="$TMP/shared-state"; mkdir -p "$SBX_SHARED_STATE"
+: >"$MOCK_LOG"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_shared behind a closed gate: $(cat "$TMP/out")"
+[[ "$(cat "$GATE")" == $'[Unit]\nConditionPathExists=/run/sbx/shared/ok\n[Service]\nRestartPreventExitStatus=76' ]] || fail "the start gate drop-in: $(cat "$GATE" 2>/dev/null)"
+[[ "$(stat -c %a "$GATE" 2>/dev/null || stat -f %Lp "$GATE")" == 644 ]] || fail 'the start gate drop-in is not 0644'
+grep -qxF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the start gate drop-in is not in the manifest'
+grep -q "sbx-worker@sbx_shared: the shared root's gate is closed (no $SBX_SHARED_STATE/ok)" "$TMP/out" && ! grep -q '^journalctl' "$MOCK_LOG" ||
+  fail "an install behind a closed gate waited for an attach, or did not say why it did not: $(cat "$TMP/out")"
+# The gate open: the install waits for the attach, as any.
+: >"$SBX_SHARED_STATE/ok"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_shared behind an open gate'
+grep -q 'sbx-worker@sbx_shared attached to the relay' "$TMP/out" || fail "an install behind an open gate did not wait for the attach: $(cat "$TMP/out")"
+# The script gone: a re-install removes the drop-in and its line, and says so; back, it is written again.
+mv "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$TMP/shared-root.away"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared with no script'
+[[ ! -e "$GATE" ]] && ! grep -qF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'a re-install with no script kept the start gate'
+grep -q 'runs in shared mode with no start gate' "$TMP/out" || fail 'a re-install that removed the gate did not say so'
+mv "$TMP/shared-root.away" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared with the script back'
+[[ -f "$GATE" ]] || fail 'the start gate was not written again'
 # A re-install keeps the shared root's mode (other hosts' installs made it) and never writes there
 # before the worker attaches: the boot marker stays, for the worker's Adopt to write.
 SR="$TMP/shared/workspaces/sbx_shared"
@@ -297,8 +328,10 @@ rmdir "$TMP/sh space" "$SBX_SRV/shared"
 SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_shared'
 grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared)" "$TMP/out" ||
   fail "the uninstall does not name the shared root: $(cat "$TMP/out")"
+[[ ! -e "$GATE" ]] && ! grep -qF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the uninstall left the start gate or its manifest line'
+rm -f "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"; rm -rf "$SBX_SHARED_STATE"; unset SBX_SHARED_STATE
 MOCK_LOG="$MAIN_LOG" PATH="$NOSHIM_PATH"
-pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
+pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, behind the start gate drop-in once the host agent'"'"'s sbx-shared-root.sh is there (not waiting for an attach while the gate is closed; removed with the script and by the uninstall), the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.

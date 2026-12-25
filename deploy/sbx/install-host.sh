@@ -133,6 +133,20 @@
 # hardlinks keep working. It must be an existing directory, else the install is refused before
 # anything is written. Unset, the worker env is exactly as before.
 #
+# The shared root's start gate (host failover §6.7, plan 4b D8): a worker in shared mode also gets the
+# drop-in sbx-worker@<id>.service.d/shared.conf, `ConditionPathExists=/run/sbx/shared/ok` and
+# `RestartPreventExitStatus=76`: its unit starts only while the gate the host agent's
+# sbx-shared-root.sh opens (once the shared root probes healthy) is open, and systemd never restarts a
+# worker whose fence left the storage in doubt (exit 76; its recovery reopens the gate, and the agent
+# starts it again). A skipped start is a condition, not a failure. It is written only once
+# $SBX_LIBEXEC_DIR/sbx-shared-root.sh is there (install-host.sh --host-agent installs it): without it
+# nothing would ever open the gate, so the worker runs ungated, as before, and a log line says to
+# install the host agent and then the worker again; a re-install without it removes the drop-in. It is
+# the manifest's `file <path>`, removed with the worker. With the gate closed (no
+# $SBX_SHARED_STATE/ok; SBX_SHARED_STATE, default /run/sbx/shared, is a test seam), systemd skips the
+# restart, so the install does not wait for an attach (it says so): the agent's first wanted run after
+# the gate opens starts the worker.
+#
 # --janitor takes deploy/sbx/.generated/janitor (janitor.env, janitor.token [+ api-ca.crt]) and
 # installs the host janitor (spec §8.3): $SBX_LIBEXEC_DIR/sbx-janitor.sh, $SBX_ENV_DIR/janitor.env
 # and janitor.token (0600), sbx-janitor.service and .timer (enabled). Its files are their own
@@ -1318,6 +1332,21 @@ install_worker() {
     printf '[Unit]\nAfter=moca-egress.service\nWants=moca-egress.service\n' >"$dropin_dir/egress.conf"
     chmod 0644 "$dropin_dir/egress.conf"
   fi
+  # The shared root's start gate (see the header), before the daemon-reload and the restart.
+  local gate_conf="$dropin_dir/shared.conf" gated=''
+  if [[ -n "$SBX_SHARED" && -f "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" ]]; then
+    install -d -m 0755 "$dropin_dir"
+    printf '[Unit]\nConditionPathExists=/run/sbx/shared/ok\n[Service]\nRestartPreventExitStatus=76\n' >"$gate_conf"
+    chmod 0644 "$gate_conf"
+    record "file $gate_conf"
+    gated=1
+  else
+    rm -f "$gate_conf"
+    [[ ! -f "$SBX_ENV_DIR/manifest" ]] || drop_manifest_lines -x -e "file $gate_conf"
+    rmdir "$dropin_dir" 2>/dev/null || true
+    [[ -z "$SBX_SHARED" ]] ||
+      log "sbx-worker@$id runs in shared mode with no start gate: no $SBX_LIBEXEC_DIR/sbx-shared-root.sh, so it starts whatever the shared root's state and systemd restarts it after any fence; install the host agent first (install-host.sh --host-agent), then install this worker again"
+  fi
   record "worker sbx-worker@$id $SBX_ENV_DIR/workers/$id.env $SBX_UNIT_DIR/sbx-$id.slice"
   systemctl daemon-reload || die "systemctl daemon-reload failed before starting sbx-worker@$id"
   # enable (or disable, with SBX_WORKER_AT_BOOT=0), then exactly one restart: a first install starts
@@ -1348,6 +1377,8 @@ install_worker() {
   remove_legacy_jail "$id"
   if [[ -n "$NO_WAIT" ]]; then
     log "sbx-worker@$id started; not waiting for it to attach (--no-wait)"
+  elif [[ -n "$gated" && ! -e "${SBX_SHARED_STATE:-/run/sbx/shared}/ok" ]]; then
+    log "sbx-worker@$id: the shared root's gate is closed (no ${SBX_SHARED_STATE:-/run/sbx/shared}/ok), so systemd skipped its start; not waiting for it to attach: the host agent's first wanted run after the gate opens starts it ($SBX_LIBEXEC_DIR/sbx-shared-root.sh status says why the gate is closed)"
   else
     wait_attached "$id"
   fi
@@ -1790,13 +1821,15 @@ remove_worker_files() {
   # never by a path from the command line.
   # The agent's renewal keeps <id>.token.times beside the token (host-agent.sh): it goes with it.
   rm -f "$SBX_ENV_DIR/workers/$id.env" "$SBX_ENV_DIR/workers/$id-relay-ca.crt" "$SBX_ENV_DIR/workers/$id.token" \
-    "$SBX_ENV_DIR/workers/$id.token.times" "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf"
+    "$SBX_ENV_DIR/workers/$id.token.times" "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf" \
+    "$SBX_UNIT_DIR/sbx-worker@$id.service.d/shared.conf"
   rmdir "$SBX_UNIT_DIR/sbx-worker@$id.service.d" 2>/dev/null || true
-  # Fixed strings, so worker `a` never takes `ba`'s lines: `@a `, `/a-relay-ca.crt` and
-  # `agent-installed a ` are not substrings of `@ba `, `/ba-relay-ca.crt` and `agent-installed ba `;
+  # Fixed strings, so worker `a` never takes `ba`'s lines: `@a `, `/a-relay-ca.crt`,
+  # `/sbx-worker@a.service.d/` and `agent-installed a ` are not substrings of `@ba `,
+  # `/ba-relay-ca.crt`, `/sbx-worker@ba.service.d/` and `agent-installed ba `;
   # `agent-installing a` is matched as the whole line.
   if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
-    drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt" -e "agent-installed $id "
+    drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt" -e "agent-installed $id " -e "/sbx-worker@$id.service.d/shared.conf"
     drop_manifest_lines -x -e "agent-installing $id"
   fi
 }
