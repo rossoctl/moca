@@ -184,6 +184,7 @@ export const HOST_LIMITS_HANDLERS: Record<string, Handler> = {
       ...configured(deps),
       ...(deps.hosts?.all() ?? []).map(([id]) => id),
       ...(deps.hostLimits?.all() ?? []).map(([id]) => id),
+      ...(deps.hostLimits?.allDrains() ?? []).map(([id]) => id),
     ]);
     return {
       status: 200,

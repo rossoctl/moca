@@ -479,6 +479,9 @@ describe('PUT/DELETE /v1/hosts/{host}/drain: the maintenance drain (host failove
       problems: [],
     });
     expect(parseHostDrain({ graceSeconds: 3600, reason: 'x'.repeat(200) }).problems).toEqual([]);
+    // Counted in code points, as openapi's maxLength: 200 astral characters are 400 UTF-16 units.
+    expect(parseHostDrain({ reason: '\u{1F527}'.repeat(200) }).problems).toEqual([]);
+    expect(parseHostDrain({ reason: '\u{1F527}'.repeat(201) }).problems).not.toEqual([]);
     for (const bad of [
       [],
       'drain',
@@ -637,6 +640,72 @@ describe('PUT/DELETE /v1/hosts/{host}/drain: the maintenance drain (host failove
     expect(d.hosts!.get(HOST)!.drain).toMatchObject({ graceSeconds: 300 });
   });
 
+  it('over the real routing path: a PUT with no body drains with the default grace; the installer bearer undrains', async () => {
+    const TOKEN = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
+    const d = setup({ installerToken: TOKEN });
+    const server = startControlPlane(d, 0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = (method: string, path: string, body?: unknown) =>
+      new Promise<{ status: number; body: Body }>((resolve, reject) => {
+        const data = body === undefined ? undefined : JSON.stringify(body);
+        const req = http.request(
+          new URL(path, base),
+          {
+            method,
+            headers: {
+              authorization: `Bearer ${TOKEN}`,
+              ...(data ? { 'content-type': 'application/json' } : {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString();
+              resolve({ status: res.statusCode ?? 0, body: text ? JSON.parse(text) : {} });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(data);
+      });
+    try {
+      const drained = await call('PUT', `/v1/hosts/${HOST}/drain`);
+      expect(drained.status).toBe(200);
+      expect(drained.body.drain).toEqual({
+        graceSeconds: 300,
+        by: INSTALLER_SUBJECT,
+        since: NOW_S,
+      });
+      const bad = await call('PUT', `/v1/hosts/${HOST}/drain`, { graceSeconds: 3601 });
+      expect([bad.status, bad.body.error]).toEqual([400, 'invalid_request']);
+      // Drained by an API-granted admin, undrained by the installer (a settings admin).
+      await delDrain(d);
+      await putDrain(d, { reason: 'reboot' }, granted);
+      const cleared = await call('DELETE', `/v1/hosts/${HOST}/drain`);
+      expect(cleared.status).toBe(200);
+      expect(cleared.body.drain).toBeNull();
+      expect(d.hostLimits!.drain(HOST)).toBeUndefined();
+    } finally {
+      server.close();
+    }
+  });
+
+  it('GET /v1/hosts lists a drain left on a host that is neither configured nor reporting', async () => {
+    const d = setup();
+    await putDrain(d, {});
+    const gone = makeDeps({
+      ...d,
+      config: { ...d.config, templateHosts: [{ id: 'kvm-2', token: 'f'.repeat(64) }] },
+    });
+    const hosts = await list(gone);
+    expect(hosts.map((h) => [h.id, h.configured, h.reportedAt, h.drain?.graceSeconds])).toEqual([
+      [HOST, false, null, 300],
+      ['kvm-2', true, null, undefined],
+    ]);
+  });
+
   it('fails the start on a malformed drain in hosts.json, naming the file', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cp-host-limits-'));
     const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
@@ -646,6 +715,8 @@ describe('PUT/DELETE /v1/hosts/{host}/drain: the maintenance drain (host failove
       { ...good, graceSeconds: -1 },
       { graceSeconds: 300, since: 1 },
       { graceSeconds: 300, by: 'github:1' },
+      { ...good, since: -1 },
+      { ...good, since: 1.5 },
       { ...good, reason: 7 },
       { ...good, reason: '' },
       { ...good, extra: 1 },

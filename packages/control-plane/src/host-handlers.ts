@@ -292,13 +292,14 @@ export class HostRegistry {
   private readonly hosts = new Map<string, HostState>();
   /** host id -> the admin's narrowing (host-limits.ts), as the hosts store holds it. */
   private readonly narrowed = new Map<string, HostLimits>();
+  /** host id -> the admin's drain (host-limits.ts), as the hosts store holds it. */
+  private readonly drained = new Map<string, HostDrainRecord>();
   /**
    * `startedAtS`: when this control plane started (epoch s), from which an unseen host may be
    * copying for HOST_STALE_S (mayBeCopying); absent, the first mayBeCopying call's time, which is no
-   * earlier, so the window only grows.
+   * earlier, so the window only grows. `drains`: the hosts store's drains, so a draining host is
+   * one before its first inventory.
    */
-  /** host id -> the admin's drain (host-limits.ts), as the hosts store holds it. */
-  private readonly drained = new Map<string, HostDrainRecord>();
   constructor(
     narrowings: Iterable<[string, HostLimits]> = [],
     private startedAtS?: number,

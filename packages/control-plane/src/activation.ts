@@ -582,6 +582,8 @@ export function place(
       continue;
     }
     // A draining host starts no unpinned build (D2); a pinned one has no other host to go to.
+    // A wanted answer computed just before the drain landed may still start one there: it is
+    // then a build the host runs and owns, which the drain releases as any other (Task 3, D5).
     const underLimit = sound.filter(
       (h) => used.get(h.id)! < h.activeLimit && (pin !== undefined || h.draining !== true),
     );

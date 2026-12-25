@@ -105,8 +105,12 @@ function isRecord(v: unknown): v is HostLimitsRecord {
   );
 }
 
+/** 1 to DRAIN_REASON_MAX characters, counted in code points as the API's `maxLength` is. */
 const isReason = (v: unknown): v is string =>
-  typeof v === 'string' && v.length >= 1 && v.length <= DRAIN_REASON_MAX && !CONTROL_RE.test(v);
+  typeof v === 'string' &&
+  v.length >= 1 &&
+  [...v].length <= DRAIN_REASON_MAX &&
+  !CONTROL_RE.test(v);
 
 function isDrainRecord(v: unknown): v is HostDrainRecord {
   return (
@@ -115,7 +119,7 @@ function isDrainRecord(v: unknown): v is HostDrainRecord {
     isInt(v.graceSeconds, 0, DRAIN_GRACE_MAX_S) &&
     (v.reason === undefined || isReason(v.reason)) &&
     typeof v.by === 'string' &&
-    Number.isFinite(v.since)
+    isInt(v.since, 0, Number.MAX_SAFE_INTEGER)
   );
 }
 
@@ -396,6 +400,7 @@ export class HostLimitsStore {
       return { record: digest, limits: next };
     });
   }
+
   /**
    * Sets (`drain`) or clears (undefined) one host's drain, serialized, as change() does for the
    * narrowing: `check` sees the drain under the lock and may throw (the undrain check), `applied`

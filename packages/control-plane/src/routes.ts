@@ -929,6 +929,8 @@ export const ROUTES: readonly RouteSpec[] = [
     path: '/v1/hosts/{host}/drain',
     auth: 'admin',
     sessionScoped: false,
+    // No body is a drain with the default grace (parseHostDrain).
+    bodyRequired: false,
     profiles: BOTH,
     operationId: 'putHostDrain',
   },

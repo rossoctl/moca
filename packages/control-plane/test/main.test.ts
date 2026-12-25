@@ -872,6 +872,30 @@ describe('depsFromEnv: the relay release (#338)', () => {
   });
 });
 
+describe('depsFromEnv: the hosts store at start (#1210, plan 4c D1)', () => {
+  it("loads hosts.json's narrowings and drains into the host registry before any inventory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-main-hosts-'));
+    const drain = { graceSeconds: 60, reason: 'reboot', by: 'github:1', since: 1 };
+    writeFileSync(
+      join(dir, 'hosts.json'),
+      JSON.stringify({
+        hosts: {
+          'kvm-1': { limits: { activeLimit: 1, by: 'github:1', since: 1 } },
+          'kvm-2': { drain },
+        },
+      }),
+    );
+    const deps = depsFromEnv({ ...baseEnv, SH_PROVENANCE_DIR: dir });
+    try {
+      expect(deps.hosts!.narrowing('kvm-1')).toEqual({ activeLimit: 1 });
+      expect(deps.hosts!.drain('kvm-2')).toEqual(drain);
+      expect([...deps.hosts!.draining()]).toEqual(['kvm-2']);
+    } finally {
+      await deps.close?.();
+    }
+  });
+});
+
 describe('depsFromEnv against a Redis that starts AFTER the control plane (#423, spike finding F2)', () => {
   it('fails readyz fast, keeps reconnecting, and never logs the Redis password', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});

@@ -129,6 +129,35 @@ describe('planPreemption', () => {
     expect(asked(p, 'h2')).toEqual([['w_p2', hash('s')]]);
   });
 
+  it('makes no room on a draining host for an unpinned build, as place() places none there (plan 4c D2)', () => {
+    // (a) s is held only by a draining h1 with a free slot: place() reads no_slot, and no room
+    // made there could place it, so it is not waiting (its lease would read activating all drain).
+    const s = sys('s', 4096, 3);
+    const roomy = { ...host('h1', [s], [], 8192), draining: true };
+    const a = plan([s], [roomy]);
+    expect(a.unplaced.get(hash('s'))).toBe('no_slot');
+    expect(a.waiting.has(hash('s'))).toBe(false);
+    expect(a.preempt.size).toBe(0);
+    // (b) a full draining h1 running a personal worker: nothing is asked of it for s.
+    const p1 = doc('p1', 4096, 1);
+    const p2 = doc('p2', 4096, 2);
+    const full = { ...host('h1', [p1, s], [p1], 0), draining: true };
+    const b = plan([p1, s], [full]);
+    expect(b.waiting.has(hash('s'))).toBe(false);
+    expect(asked(b, 'h1')).toEqual([]);
+    // Another, undrained holder is still asked.
+    const c = plan([p1, p2, s], [full, host('h2', [p2, s], [p2], 0)]);
+    expect(c.waiting.has(hash('s'))).toBe(true);
+    expect(asked(c, 'h1')).toEqual([]);
+    expect(asked(c, 'h2')).toEqual([['w_p2', hash('s')]]);
+    // Pinned to the draining host, it is placed there only, so room is made there.
+    const pins = new Map([[hash('s'), 'h1']]);
+    const d = place([p1, s], [full], NOW, new Set(), pins);
+    planPreemption([p1, s], [full], d, NOW, inputs(), pins);
+    expect(d.waiting.has(hash('s'))).toBe(true);
+    expect(asked(d, 'h1')).toEqual([['w_p1', hash('s')]]);
+  });
+
   it('asks for the fewest workers', () => {
     // Two candidates of 4224 MiB and one of 8448; the system-wide build needs 8000.
     const p1 = doc('p1', 4096, 1);
