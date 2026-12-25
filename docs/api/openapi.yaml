@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.66.0
+  version: 1.67.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1567,6 +1567,27 @@ components:
         effective:
           description: what placement uses, the reported limits lowered by the narrowing; null before it reported
           oneOf: [{ $ref: '#/components/schemas/HostLimitValues' }, { type: 'null' }]
+        drain:
+          description: 1.67.0, an admin's maintenance drain of the host; null when it is not draining
+          oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
+    HostDrain:
+      type: object
+      description: |
+        1.67.0, an admin's maintenance drain of a template host (host failover §6.5): the host is no
+        candidate for a new unpinned build and no move target. Kept in the template store
+        (`hosts.json`) beside the host's narrowing.
+      required: [graceSeconds, by, since]
+      properties:
+        graceSeconds:
+          type: integer
+          minimum: 0
+          maximum: 3600
+          description: how long a draining worker lets the Execs in flight finish, seconds
+        reason: { type: string, minLength: 1, maxLength: 200, description: "the operator's words" }
+        by: { type: string, description: 'the admin who made the last change' }
+        since:
+          type: integer
+          description: epoch seconds the drain began; a change of grace or reason keeps it
     TemplateHostChange:
       allOf:
         - $ref: '#/components/schemas/TemplateHost'
@@ -6167,6 +6188,92 @@ paths:
       responses:
         '200':
           description: the host, with no narrowing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: '`invalid_request`: a malformed host id, or no template store (SH_PROVENANCE_DIR unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin, or not an admin named in the settings'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/drain:
+    parameters:
+      - name: host
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+    put:
+      operationId: putHostDrain
+      summary: Drain a template host for maintenance (an admin)
+      description: |
+        1.67.0 (host failover §6.5). The host takes no new build: it is no candidate for an
+        unpinned build and no move target for a crash takeover. A build pinned to it (its owner, or
+        its builder with no ownership record) is still placed there, and a build it runs stays,
+        until each is released. `graceSeconds` (default 300) is how long a draining worker lets the
+        Execs in flight finish. Takes effect at once and is kept in the template store
+        (`hosts.json`) across restarts. Each change writes a `host` record on the `hosts`
+        provenance stream and an audit line (`host_drain_set`); the same grace and reason again
+        writes nothing and answers `record: null`. A changed grace or reason keeps the drain's
+        `since`. Any admin may drain.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                graceSeconds: { type: integer, minimum: 0, maximum: 3600, default: 300 }
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: no control characters
+      responses:
+        '200':
+          description: the host, with its drain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: |
+            `invalid_request`: a malformed host id or body (an unknown key, `graceSeconds` not a
+            whole number from 0 to 3600, a `reason` empty, over 200 characters or with a control
+            character), or no template store (SH_PROVENANCE_DIR unset)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: the host is not in SH_TEMPLATE_HOSTS'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteHostDrain
+      summary: Undrain a template host (a settings admin)
+      description: |
+        1.67.0. The host takes new builds again, at once; builds already moved stay on their new
+        owner. It gives capacity back, as lifting a narrowing does, so it needs an admin named in
+        the settings (SH_ADMIN_SUBJECTS) or the installer bearer. Writes a `host` record and an
+        audit line (`host_drain_cleared`); a host that is not draining answers `record: null`. Also
+        clears a drain left from a host no longer configured.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the host, not draining
           content:
             application/json:
               schema: { $ref: '#/components/schemas/TemplateHostChange' }

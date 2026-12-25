@@ -5,7 +5,7 @@ import type { BuildOwners } from './build-owner.js';
 import { inventorySharedRoot, parseFence, type SharedRoot } from './host-fence.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
-import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
+import { limitsOf, narrowLimits, type HostDrainRecord, type HostLimits } from './host-limits.js';
 import {
   buildById,
   buildByRef,
@@ -271,6 +271,12 @@ export interface HostState {
    * `limits` is what the agent reported.
    */
   reported?: HostState['limits'];
+  /**
+   * The admin's maintenance drain of the host (host failover §6.5, plan 4c D1), as the hosts store
+   * holds it: applied here on every inventory and at once when it changes, as the narrowing is.
+   * Absent: not draining.
+   */
+  drain?: HostDrainRecord;
 }
 
 /**
@@ -291,11 +297,15 @@ export class HostRegistry {
    * copying for HOST_STALE_S (mayBeCopying); absent, the first mayBeCopying call's time, which is no
    * earlier, so the window only grows.
    */
+  /** host id -> the admin's drain (host-limits.ts), as the hosts store holds it. */
+  private readonly drained = new Map<string, HostDrainRecord>();
   constructor(
     narrowings: Iterable<[string, HostLimits]> = [],
     private startedAtS?: number,
+    drains: Iterable<[string, HostDrainRecord]> = [],
   ) {
     for (const [id, n] of narrowings) this.narrowed.set(id, limitsOf(n));
+    for (const [id, dr] of drains) this.drained.set(id, { ...dr });
   }
   /**
    * buildId -> its worker, and until when (epoch s) a turn of a session pinned to it keeps that
@@ -335,7 +345,7 @@ export class HostRegistry {
   /** Stores a host's state from its inventory: `st.limits` as reported, narrowed here. */
   set(id: string, st: HostState): void {
     const { reported: _old, ...rest } = st;
-    this.hosts.set(id, this.narrow(id, rest));
+    this.hosts.set(id, this.withDrain(id, this.narrow(id, rest)));
   }
   /** Sets (or clears, undefined) a host's narrowing, and applies it to its state at once. */
   setNarrowing(id: string, n: HostLimits | undefined): void {
@@ -345,6 +355,27 @@ export class HostRegistry {
     if (!st) return;
     const { reported, ...rest } = st;
     this.hosts.set(id, this.narrow(id, { ...rest, limits: reported ?? st.limits }));
+  }
+  /** Sets (or clears, undefined) a host's drain, and applies it to its state at once. */
+  setDrain(id: string, dr: HostDrainRecord | undefined): void {
+    if (dr) this.drained.set(id, { ...dr });
+    else this.drained.delete(id);
+    const st = this.hosts.get(id);
+    if (st) this.hosts.set(id, this.withDrain(id, st));
+  }
+  /** A host's drain, if it is draining: known before its first inventory, from the hosts store. */
+  drain(id: string): HostDrainRecord | undefined {
+    const dr = this.drained.get(id);
+    return dr && { ...dr };
+  }
+  /** The draining hosts' ids. */
+  draining(): Set<string> {
+    return new Set(this.drained.keys());
+  }
+  private withDrain(id: string, st: HostState): HostState {
+    const { drain: _old, ...rest } = st;
+    const dr = this.drained.get(id);
+    return dr ? { ...rest, drain: { ...dr } } : rest;
   }
   /** A host's narrowing, if one is set. */
   narrowing(id: string): HostLimits | undefined {
@@ -545,6 +576,8 @@ export function hostViewsOf(deps: CpDeps): HostView[] {
     autoInstall: h.limits.agentInstall && deps.config.workerTokens === true,
     preempt: h.limits.preempt === true,
     refused: h.refused ?? {},
+    // A draining host takes no new unpinned build (plan 4c D2).
+    draining: h.drain !== undefined,
   }));
 }
 

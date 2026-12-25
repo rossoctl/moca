@@ -133,6 +133,15 @@ export interface BuildOwners {
 /** One hash; field = build id, value = JSON BuildOwner. */
 export const OWNER_KEY = 'sbx:build-owner';
 
+/**
+ * The times a guarded write compares, refused unless finite: NaN compares false, so a NaN now or
+ * liveMs would read every marker as lapsed and skip the live guard.
+ */
+function finiteTimes(op: string, times: Record<string, number>): void {
+  for (const [k, v] of Object.entries(times))
+    if (!Number.isFinite(v)) throw new RangeError(`${op}: ${k} must be a finite number, got ${v}`);
+}
+
 function sameHost(buildId: string, host: string): RangeError {
   return new RangeError(`build ${buildId} cannot move to ${host}: it is already its owner`);
 }
@@ -188,6 +197,7 @@ export class MemoryBuildOwners implements BuildOwners {
     atMs: number,
     liveMs: number,
   ): Promise<OrphanResult> {
+    finiteTimes('markOrphan', { atMs, liveMs });
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
     if (r.epoch !== epoch) return 'stale';
@@ -222,6 +232,7 @@ export class MemoryBuildOwners implements BuildOwners {
     liveMs: number,
     expectOrphanAt: number,
   ): Promise<MoveResult> {
+    finiteTimes('move', { nowMs, liveMs, expectOrphanAt });
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
     if (r.epoch !== fromEpoch) return 'stale';
@@ -240,6 +251,7 @@ export class MemoryBuildOwners implements BuildOwners {
     nowMs: number,
     liveMs: number,
   ): Promise<ReleaseResult> {
+    finiteTimes('release', { nowMs, liveMs });
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
     if (r.host !== fromHost || r.epoch !== epoch) return 'stale';
@@ -447,6 +459,7 @@ export class RedisBuildOwners implements BuildOwners {
     atMs: number,
     liveMs: number,
   ): Promise<OrphanResult> {
+    finiteTimes('markOrphan', { atMs, liveMs });
     return (await this.verdict(buildId, MARK_ORPHAN, [
       String(epoch),
       String(atMs),
@@ -466,6 +479,7 @@ export class RedisBuildOwners implements BuildOwners {
     liveMs: number,
     expectOrphanAt: number,
   ): Promise<MoveResult> {
+    finiteTimes('move', { nowMs, liveMs, expectOrphanAt });
     const out = await this.verdict(buildId, MOVE, [
       String(fromEpoch),
       toHost,
@@ -485,6 +499,7 @@ export class RedisBuildOwners implements BuildOwners {
     nowMs: number,
     liveMs: number,
   ): Promise<ReleaseResult> {
+    finiteTimes('release', { nowMs, liveMs });
     const out = await this.verdict(buildId, RELEASE, [
       fromHost,
       String(epoch),

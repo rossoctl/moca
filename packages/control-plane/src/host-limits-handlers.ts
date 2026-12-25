@@ -2,9 +2,13 @@ import { CpError } from './errors.js';
 import { auditBestEffort, isAdmin, requireEnrolledPrincipal, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import {
+  drainOf,
   limitsLifted,
   limitsOf,
+  parseHostDrain,
   parseHostLimits,
+  type HostDrain,
+  type HostDrainRecord,
   type HostLimits,
   type HostLimitsRecord,
   type HostLimitsStore,
@@ -18,10 +22,14 @@ import type { TokenClaims } from './token.js';
  *                                  with a narrowing: what it reported, the narrowing, the result
  *   PUT    /v1/hosts/{host}/limits  sets the host's narrowing (the whole of it, as sent)
  *   DELETE /v1/hosts/{host}/limits  clears it: the host's own limits apply again
+ *   PUT    /v1/hosts/{host}/drain   drains the host for maintenance (host failover §6.5, plan 4c
+ *                                  D1): no new build is placed there, and it is no move target
+ *   DELETE /v1/hosts/{host}/drain   undrains it
  *
  * Any admin reads and narrows. Lifting a narrowing (raising or clearing a limit, auto-install no
  * longer off) needs an admin named in the settings, as widening the policy does; even then the
- * result is never above what the host itself reports.
+ * result is never above what the host itself reports. A drain, too, only takes capacity away: any
+ * admin drains, and undraining needs an admin named in the settings.
  */
 
 const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
@@ -53,6 +61,9 @@ const configured = (deps: CpDeps): Set<string> =>
 const narrowingView = (r: HostLimitsRecord | undefined) =>
   r ? { ...limitsOf(r), by: r.by, since: r.since } : null;
 
+const drainView = (r: HostDrainRecord | undefined) =>
+  r ? { ...drainOf(r), by: r.by, since: r.since } : null;
+
 /** One host as GET /v1/hosts lists it. */
 function hostView(deps: CpDeps, id: string) {
   const st = deps.hosts?.get(id);
@@ -69,6 +80,7 @@ function hostView(deps: CpDeps, id: string) {
         }
       : null,
     limits: narrowingView(deps.hostLimits?.get(id)),
+    drain: drainView(deps.hostLimits?.drain(id)),
     effective: st
       ? {
           activeLimit: st.limits.activeLimit,
@@ -123,6 +135,48 @@ async function change(
   return { status: 200, body: { ...hostView(deps, id), record } };
 }
 
+async function changeDrain(
+  ctx: RequestCtx,
+  deps: CpDeps,
+  drain: HostDrain | undefined,
+): Promise<{ status: number; body: unknown }> {
+  const p = admin(ctx, deps, 'draining a host');
+  const s = store(deps);
+  const id = hostParam(ctx);
+  // As a narrowing: set only on a configured host; one left from a removed host may be cleared.
+  if (drain && !configured(deps).has(id))
+    throw new CpError(
+      'not_found',
+      `host '${id}' is not a configured template host (SH_TEMPLATE_HOSTS)`,
+    );
+  const { record } = await s.changeDrain(
+    id,
+    drain,
+    p.sub,
+    seconds(deps),
+    (before) => {
+      // Under the store's lock, on the drain the change replaces (limitsLifted's rule): an undrain
+      // gives the host's capacity back, so it needs an admin named in the settings.
+      if (before && !drain && deps.members && !deps.members.bootstrap.admins.includes(p.sub))
+        throw new CpError(
+          'forbidden',
+          'undraining a host requires an admin named in the settings (SH_ADMIN_SUBJECTS)',
+        );
+    },
+    (next) => deps.hosts?.setDrain(id, next),
+  );
+  if (record) {
+    // A held wanted read (#1281) answers again, with the placement the drain gives.
+    deps.wantedWake?.fire();
+    await auditBestEffort(deps, drain ? 'putHostDrain' : 'deleteHostDrain', `host=${id}`, {
+      subject: p.sub,
+      host: id,
+      decision: drain ? 'host_drain_set' : 'host_drain_cleared',
+    });
+  }
+  return { status: 200, body: { ...hostView(deps, id), record } };
+}
+
 export const HOST_LIMITS_HANDLERS: Record<string, Handler> = {
   listTemplateHosts: async (ctx, deps) => {
     admin(ctx, deps, 'listing the template hosts');
@@ -148,4 +202,16 @@ export const HOST_LIMITS_HANDLERS: Record<string, Handler> = {
   },
 
   deleteHostLimits: async (ctx, deps) => change(ctx, deps, undefined),
+
+  putHostDrain: async (ctx, deps) => {
+    const { drain, problems } = parseHostDrain(ctx.body);
+    if (problems.length) {
+      // The caller's role is checked before its body is judged, so a non-admin learns nothing.
+      admin(ctx, deps, 'draining a host');
+      throw new CpError('invalid_request', problems.join('; '));
+    }
+    return changeDrain(ctx, deps, drain);
+  },
+
+  deleteHostDrain: async (ctx, deps) => changeDrain(ctx, deps, undefined),
 };

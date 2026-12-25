@@ -20,6 +20,20 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.67.0
+
+The maintenance drain, the operator view and the stopped-worker watch (host failover plan 4c,
+design §6.5). Additive:
+
+- `PUT /v1/hosts/{host}/drain` (`{graceSeconds?, reason?}`, an admin) drains a template host for
+  maintenance, and `DELETE /v1/hosts/{host}/drain` (an admin named in the settings, or the
+  installer bearer) undrains it. A draining host is no candidate for a new unpinned build and no
+  move target for a crash takeover; a build pinned to it is still placed there, and a build it runs
+  stays. `graceSeconds` is 0 to 3600 (default 300), `reason` at most 200 characters. The drain is
+  kept in the template store's `hosts.json` beside the host's narrowing, each change a `host`
+  record on the `hosts` provenance stream, audited `host_drain_set` and `host_drain_cleared`.
+- `GET /v1/hosts` lists each host's `drain` (`{graceSeconds, reason?, by, since}`, or null).
+
 ## 1.66.0
 
 Host failover's safety gaps (host failover plan 4b, design §6.4, §6.7). Additive:

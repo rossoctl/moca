@@ -8,6 +8,7 @@ import {
   orphanDecisions,
   startFailoverSweep,
   sweepFailover,
+  targetOf,
   type HostLive,
 } from '../src/failover.js';
 import {
@@ -103,6 +104,7 @@ function input(
     live?: Record<string, HostLive>;
     nowMs?: number;
     startedMs?: number;
+    draining?: string[];
   } = {},
 ) {
   // The owner's relay has the live-lost drop (relayCurrent): liveV 2, its liveVAt the record's liveAt.
@@ -125,6 +127,7 @@ function input(
     marginS: 30,
     // A sweep running for an hour: past its start-up grace.
     startedMs: over.startedMs ?? NOW_MS - 3_600_000,
+    draining: new Set(over.draining ?? []),
   };
 }
 
@@ -647,6 +650,45 @@ describe('orphanDecisions (host failover §6.4)', () => {
           live: { 'host-b': view(), 'host-c': view({ running: 3 }) },
         }),
       ).toBe('host-c');
+    });
+
+    it('a draining host is never the target (plan 4c D2); another holder takes the build', () => {
+      expect(why({ draining: ['host-b'] })).toBe('no_failover_target');
+      // host-b would win the tie (fewer running); draining, host-c is picked.
+      const copies = { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S } };
+      const over = {
+        docs: [docOf({ copies })],
+        records: records('host-b', 'host-c'),
+        live: { 'host-b': view(), 'host-c': view({ running: 3 }) },
+      };
+      expect(target(over)).toBe('host-b');
+      expect(target({ ...over, draining: ['host-b'] })).toBe('host-c');
+      // The exported rule itself, as drainDecisions and the release call it.
+      const i = input({ ...over, draining: ['host-b'] });
+      expect(
+        targetOf(
+          BUILD,
+          'host-a',
+          i.docs,
+          i.live,
+          i.hosts.records,
+          NOW_MS,
+          HOST_SILENT_S,
+          i.draining,
+        ),
+      ).toEqual({ to: 'host-c' });
+      expect(
+        targetOf(
+          BUILD,
+          'host-a',
+          i.docs,
+          i.live,
+          i.hosts.records,
+          NOW_MS,
+          HOST_SILENT_S,
+          new Set(['host-b', 'host-c']),
+        ),
+      ).toEqual({ stuck: 'no_failover_target' });
     });
 
     it('ties go to the fewest workers running, then the host id', () => {
@@ -1193,6 +1235,24 @@ describe('the failover sweep', () => {
     expect(lines().filter((l) => l.includes('cannot fail over: no_failover_target'))).toHaveLength(
       1,
     );
+  });
+
+  it("a draining target in the host registry is passed over: the sweep reads the registry's drains", async () => {
+    const s = stores();
+    await crashed(s);
+    const { d, clock, hosts, inventoryB } = plane(s);
+    hosts.setDrain('host-b', { graceSeconds: 300, by: 'github:1', since: NOW_S });
+    await inventoryB();
+    await sweepFailover(d);
+    clock.ms = NOW_MS + FENCE_MS;
+    await inventoryB();
+    await sweepFailover(d);
+    expect((await s.owners.get(BUILD))!.host).toBe('host-a');
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'no_failover_target' });
+    // Undrained, it is the target again.
+    hosts.setDrain('host-b', undefined);
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
   });
 
   it('a build with no live write from a relay at this release is marked and stuck relay_too_old; it never moves', async () => {

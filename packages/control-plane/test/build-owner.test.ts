@@ -476,6 +476,40 @@ function ownersContract(name: string, make: MakeOwners): void {
       await done();
     });
 
+    it('release is held off by a fresh marker whatever its liveEpoch', async () => {
+      // A marker is a relay's session on the build, whichever epoch it attached at: the guard is
+      // the marker's age alone, never scoped to liveEpoch === epoch.
+      const { owners, seed, done } = await make();
+      const rec: BuildOwner = { host: 'hA', epoch: 0, liveAt: T - 1, liveEpoch: 3 };
+      await seed('sha256:a', rec);
+      expect(await owners.release('sha256:a', 'hA', 0, 'hB', T, LIVE_MS)).toBe('live');
+      expect(await owners.get('sha256:a')).toEqual(rec);
+      await done();
+    });
+
+    it('move, markOrphan and release refuse a time that is not finite, and write nothing', async () => {
+      // NaN compares false, so a NaN now or liveMs would skip the live guard.
+      const { owners, seed, done } = await make();
+      const fresh = { ...OWNED, liveAt: T - 1, liveVAt: T - 1 };
+      await seed('sha256:a', fresh);
+      for (const [now, live] of [
+        [NaN, LIVE_MS],
+        [T, NaN],
+        [Infinity, LIVE_MS],
+        [T, -Infinity],
+      ] as const) {
+        await expect(owners.release('sha256:a', 'hA', 3, 'hB', now, live)).rejects.toThrow(
+          RangeError,
+        );
+        await expect(owners.move('sha256:a', 3, 'hB', now, live, T - 1000)).rejects.toThrow(
+          RangeError,
+        );
+        await expect(owners.markOrphan('sha256:a', 3, now, live)).rejects.toThrow(RangeError);
+      }
+      expect(await owners.get('sha256:a')).toEqual(fresh);
+      await done();
+    });
+
     it('release to its own owner throws RangeError and writes nothing', async () => {
       const { owners, seed, done } = await make();
       await seed('sha256:a', OWNED);

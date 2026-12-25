@@ -5204,6 +5204,29 @@ describe("placement's owner pin (host failover §6.2)", () => {
     expect(onPin.graced.get(hash('a'))).toEqual({ host: 'h2', until: 350 });
   });
 
+  it('a draining host is no candidate for an unpinned build; a build pinned to it is placed there; one it runs stays (plan 4c D2)', () => {
+    const drained = (h: HostView[]): HostView[] =>
+      h.map((v) => (v.id === 'h1' ? { ...v, draining: true } : v));
+    // Unpinned: h1 would win (fewer workers), but it drains, so h2 takes the build.
+    expect(place(docs(), hosts(), 0).placed.get(hash('a'))).toBe('h1');
+    expect(place(docs(), drained(hosts()), 0).placed.get(hash('a'))).toBe('h2');
+    // A draining host as the only holder: no slot for an unpinned build.
+    const only: HostView[] = [
+      { id: 'h1', holds: { [hash('a')]: 'a' }, activeLimit: 4, draining: true },
+    ];
+    const none = place(docs(), only, 0);
+    expect(none.placed.has(hash('a'))).toBe(false);
+    expect(none.unplaced.get(hash('a'))).toBe('no_slot');
+    // Pinned to the draining host (its owner, or its builder with no record): placed there.
+    const pin = new Map([[hash('a'), 'h1']]);
+    expect(place(docs(), drained(hosts()), 0, new Set(), pin).placed.get(hash('a'))).toBe('h1');
+    expect(place(docs(), only, 0, new Set(), pin).placed.get(hash('a'))).toBe('h1');
+    // An unpinned build the draining host already runs stays there (sticky) until it is released.
+    const h = drained(hosts());
+    h[0] = { ...h[0]!, running: [hash('a')] };
+    expect(place(docs(), h, 0).placed.get(hash('a'))).toBe('h1');
+  });
+
   it("with no pin (or an empty map), today's choice", () => {
     expect(place(docs(), hosts(), 0, new Set(), new Map()).placed.get(hash('a'))).toBe('h1');
     const p = place(docs(), hosts(), 0, new Set(), new Map([[hash('x'), 'h2']]));

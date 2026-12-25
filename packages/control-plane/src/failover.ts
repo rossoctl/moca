@@ -162,10 +162,11 @@ export function unknownHosts(owners: Map<string, BuildOwner>, hosts: HostRecords
  * issued its worker token. A copy still in progress, or failed and not landed, is not held, so
  * the host is no target. Of those, only one whose shared root is ok by its newer report (rootOf;
  * plan 4b D12): recovering, stale, unreachable and unknown are not, nor no sharedRoot beside
- * `freezeS`. Ties: fewest workers running, then the host id. `target_shared_root_not_ok` when
+ * `freezeS`. A draining host (`draining`, plan 4c D2) is never one: it is giving its builds away.
+ * Ties: fewest workers running, then the host id. `target_shared_root_not_ok` when
  * some host qualifies but for its shared root, `no_failover_target` when none does.
  */
-function targetOf(
+export function targetOf(
   buildId: string,
   owner: string,
   docs: readonly TemplateDoc[],
@@ -173,6 +174,7 @@ function targetOf(
   records: Map<string, HostRecord>,
   nowMs: number,
   silentS: number,
+  draining: ReadonlySet<string>,
 ): { to: string } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
   const builds = docs.flatMap((d) =>
     d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
@@ -188,6 +190,7 @@ function targetOf(
       const rec = records.get(id);
       return (
         id !== owner &&
+        !draining.has(id) &&
         h.shared &&
         nowMs - h.at * 1000 < silentS * 1000 &&
         rec?.shared === true &&
@@ -245,6 +248,8 @@ export function orphanDecisions(i: {
   liveS: number;
   marginS: number;
   startedMs: number;
+  /** The draining hosts (HostRegistry.draining): none is a move target. */
+  draining: ReadonlySet<string>;
 }): Decision[] {
   const out: Decision[] = [];
   const unknown = unknownHosts(i.owners, i.hosts);
@@ -279,7 +284,16 @@ export function orphanDecisions(i: {
       out.push({ kind: 'wait', buildId, until });
       continue;
     }
-    const target = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);
+    const target = targetOf(
+      buildId,
+      o.host,
+      i.docs,
+      i.live,
+      i.hosts.records,
+      i.nowMs,
+      i.silentS,
+      i.draining,
+    );
     if ('stuck' in target) {
       out.push({ kind: 'stuck', buildId, reason: target.stuck });
       continue;
@@ -345,6 +359,7 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
     liveS,
     marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
     startedMs: mem.startedMs,
+    draining: deps.hosts?.draining() ?? new Set(),
   });
   const decided = new Set(decisions.map((d) => d.buildId));
   for (const id of all.owners.keys()) if (!decided.has(id)) mem.delete(id);

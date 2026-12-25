@@ -335,12 +335,13 @@ describe('§9.3 test 3 — contract drift', () => {
         r.path.startsWith('/v1/quota') ||
         r.path === '/v1/hosts' ||
         r.path === '/v1/hosts/{host}/limits' ||
+        r.path === '/v1/hosts/{host}/drain' ||
         ((r.path.startsWith('/v1/templates') ||
           r.path === '/v1/template-owners' ||
           r.path === '/v1/me/settings') &&
           r.auth === 'api'),
     ).map((r) => `${r.method} ${r.path}`);
-    expect(enrollable.length).toBe(39);
+    expect(enrollable.length).toBe(41);
     const missing = operations()
       .filter(({ path, method }) => enrollable.includes(`${method} ${path}`))
       .filter(({ op }) => !(op as { responses?: Record<string, unknown> }).responses?.['403'])

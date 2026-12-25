@@ -105,6 +105,9 @@ describe('the route table', () => {
         'GET /v1/hosts',
         'PUT /v1/hosts/{host}/limits',
         'DELETE /v1/hosts/{host}/limits',
+        // The maintenance drain (host failover §6.5, plan 4c).
+        'PUT /v1/hosts/{host}/drain',
+        'DELETE /v1/hosts/{host}/drain',
         'POST /v1/hosts/{host}/egress',
         'POST /v1/sandboxes',
         'GET /v1/sandboxes',
@@ -194,6 +197,8 @@ describe('the route table', () => {
       ['GET /v1/hosts', 'admin'],
       ['PUT /v1/hosts/{host}/limits', 'admin'],
       ['DELETE /v1/hosts/{host}/limits', 'admin'],
+      ['PUT /v1/hosts/{host}/drain', 'admin'],
+      ['DELETE /v1/hosts/{host}/drain', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>
@@ -214,6 +219,20 @@ describe('the route table', () => {
     expect(dry.auth).toBe(put.auth);
     expect(dry.profiles).toEqual(put.profiles);
     expect(dry.sessionScoped).toBe(put.sessionScoped);
+  });
+
+  it("gives the drain routes the host limits' auth flavor and profiles (plan 4c D1)", () => {
+    // Both are operator-owned host settings under the same narrow/lift rule: the installer bearer
+    // (a settings admin) may undrain while the identity provider is down, as it may lift a limit.
+    for (const method of ['PUT', 'DELETE'] as const) {
+      const limits = ROUTES.find(
+        (r) => r.method === method && r.path === '/v1/hosts/{host}/limits',
+      )!;
+      const drain = ROUTES.find((r) => r.method === method && r.path === '/v1/hosts/{host}/drain')!;
+      expect(drain.auth).toBe(limits.auth);
+      expect(drain.profiles).toEqual(limits.profiles);
+      expect(drain.sessionScoped).toBe(limits.sessionScoped);
+    }
   });
 
   it('gates ?owner= and ?all= on an admin role, on the two list routes only', () => {

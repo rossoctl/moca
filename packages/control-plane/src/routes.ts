@@ -921,6 +921,25 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'deleteHostLimits',
   },
+  // The maintenance drain (host failover §6.5, plan 4c D1): a host setting beside the limits, under
+  // the same rule (any admin drains, a settings admin undrains), so the same flavor: the installer
+  // bearer can undrain while the identity provider is down.
+  {
+    method: 'PUT',
+    path: '/v1/hosts/{host}/drain',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'putHostDrain',
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/hosts/{host}/drain',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'deleteHostDrain',
+  },
   // The egress proxy's audit events from the host's journal, into sandboxes' logs.
   {
     method: 'POST',

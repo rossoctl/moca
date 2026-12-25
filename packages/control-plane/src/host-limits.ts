@@ -36,8 +36,28 @@ export interface HostLimitsRecord extends HostLimits {
   since: number;
 }
 
+/**
+ * An admin's maintenance drain of one host (host failover §6.5, plan 4c D1): the host takes no new
+ * build, and each build it owns is released to another host once its worker has drained, within
+ * `graceSeconds` for the Execs in flight. Like a narrowing it only takes capacity away, so any
+ * admin drains and only an admin named in the settings undrains.
+ */
+export interface HostDrain {
+  /** How long the worker lets the Execs in flight finish before it cuts them, seconds. */
+  graceSeconds: number;
+  /** The operator's words, for the view and the log. */
+  reason?: string;
+}
+
+export interface HostDrainRecord extends HostDrain {
+  /** The admin who made the last change. */
+  by: string;
+  /** Epoch seconds the drain began: kept across a change of grace or reason. */
+  since: number;
+}
+
 interface HostsDoc {
-  hosts: Record<string, { limits?: HostLimitsRecord }>;
+  hosts: Record<string, { limits?: HostLimitsRecord; drain?: HostDrainRecord }>;
 }
 
 /** The limits a narrowing may lower: the reported ones placement and the lease default read. */
@@ -55,8 +75,16 @@ export const IDLE_LIMIT_MAX_S = 86_400;
 /** The largest active limit accepted: far above any host's, so a typo is refused, not stored. */
 export const ACTIVE_LIMIT_MAX = 10_000;
 
+/** A drain's grace when the request sets none, its largest, and its reason's longest (D1). */
+export const DRAIN_GRACE_DEFAULT_S = 300;
+export const DRAIN_GRACE_MAX_S = 3600;
+export const DRAIN_REASON_MAX = 200;
+
 const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const KEYS = new Set(['activeLimit', 'idleLimitSeconds', 'autoInstall']);
+const DRAIN_KEYS = new Set(['graceSeconds', 'reason']);
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -77,10 +105,24 @@ function isRecord(v: unknown): v is HostLimitsRecord {
   );
 }
 
+const isReason = (v: unknown): v is string =>
+  typeof v === 'string' && v.length >= 1 && v.length <= DRAIN_REASON_MAX && !CONTROL_RE.test(v);
+
+function isDrainRecord(v: unknown): v is HostDrainRecord {
+  return (
+    isPlainObject(v) &&
+    Object.keys(v).every((k) => DRAIN_KEYS.has(k) || k === 'by' || k === 'since') &&
+    isInt(v.graceSeconds, 0, DRAIN_GRACE_MAX_S) &&
+    (v.reason === undefined || isReason(v.reason)) &&
+    typeof v.by === 'string' &&
+    Number.isFinite(v.since)
+  );
+}
+
 /**
  * Whether a parsed hosts.json has the shape every reader relies on. Keys this version does not
  * know inside a host's object are kept and ignored (a later version's per-host fields); its
- * `limits`, where present, must be well-formed.
+ * `limits` and `drain`, where present, must be well-formed.
  */
 export function isHostsDoc(v: unknown): v is HostsDoc {
   return (
@@ -88,7 +130,10 @@ export function isHostsDoc(v: unknown): v is HostsDoc {
     isPlainObject(v.hosts) &&
     Object.entries(v.hosts).every(
       ([id, h]) =>
-        HOST_ID_RE.test(id) && isPlainObject(h) && (h.limits === undefined || isRecord(h.limits)),
+        HOST_ID_RE.test(id) &&
+        isPlainObject(h) &&
+        (h.limits === undefined || isRecord(h.limits)) &&
+        (h.drain === undefined || isDrainRecord(h.drain)),
     )
   );
 }
@@ -128,6 +173,40 @@ export function parseHostLimits(body: unknown): { limits?: HostLimits; problems:
     );
   return problems.length ? { problems } : { limits: out, problems };
 }
+
+/**
+ * A drain request's body as a drain, or the problems with it: every key known, `graceSeconds` a
+ * whole number from 0 to 3600 (absent: 300), `reason` 1 to 200 characters with no control
+ * character. An absent body is a drain with the default grace.
+ */
+export function parseHostDrain(body: unknown): { drain?: HostDrain; problems: string[] } {
+  if (body === undefined) return { drain: { graceSeconds: DRAIN_GRACE_DEFAULT_S }, problems: [] };
+  if (!isPlainObject(body)) return { problems: ['the body is a JSON object'] };
+  const problems: string[] = [];
+  for (const k of Object.keys(body)) if (!DRAIN_KEYS.has(k)) problems.push(`unknown key ${k}`);
+  const out: HostDrain = { graceSeconds: DRAIN_GRACE_DEFAULT_S };
+  if (body.graceSeconds !== undefined) {
+    if (isInt(body.graceSeconds, 0, DRAIN_GRACE_MAX_S)) out.graceSeconds = body.graceSeconds;
+    else
+      problems.push(
+        `graceSeconds must be a whole number of seconds from 0 to ${DRAIN_GRACE_MAX_S}`,
+      );
+  }
+  if (body.reason !== undefined) {
+    if (isReason(body.reason)) out.reason = body.reason;
+    else
+      problems.push(
+        `reason must be a string of 1 to ${DRAIN_REASON_MAX} characters with no control character`,
+      );
+  }
+  return problems.length ? { problems } : { drain: out, problems };
+}
+
+/** The drain's keys alone, without who and when. */
+export const drainOf = (r: HostDrain): HostDrain => ({
+  graceSeconds: r.graceSeconds,
+  ...(r.reason !== undefined ? { reason: r.reason } : {}),
+});
 
 /** The narrowing's keys alone, without who and when. */
 export const limitsOf = (r: HostLimits | undefined): HostLimits => ({
@@ -236,6 +315,18 @@ export class HostLimitsStore {
       .sort(([a], [b]) => (a < b ? -1 : 1));
   }
 
+  /** One host's drain, if it is draining. */
+  drain(id: string): HostDrainRecord | undefined {
+    return this.doc.hosts[id]?.drain;
+  }
+
+  /** Every draining host, by id. */
+  allDrains(): [string, HostDrainRecord][] {
+    return Object.entries(this.doc.hosts)
+      .flatMap(([id, h]) => (h.drain ? [[id, h.drain] as [string, HostDrainRecord]] : []))
+      .sort(([a], [b]) => (a < b ? -1 : 1));
+  }
+
   /**
    * Single writer: one control-plane replica per template store, as for the policy and members
    * stores. The lock (serial) and the in-memory copy are this process's own, and the rename is
@@ -303,6 +394,55 @@ export class HostLimitsStore {
       // Under the lock too, so two changes reach the host registry in the order they were stored.
       applied(next);
       return { record: digest, limits: next };
+    });
+  }
+  /**
+   * Sets (`drain`) or clears (undefined) one host's drain, serialized, as change() does for the
+   * narrowing: `check` sees the drain under the lock and may throw (the undrain check), `applied`
+   * gets the stored drain once written (the host registry's copy), and an unchanged drain (the
+   * same grace and reason) writes nothing and answers record null. A change of grace or reason
+   * keeps the drain's `since`: the drain began then, and its builds were asked from then.
+   */
+  changeDrain(
+    id: string,
+    drain: HostDrain | undefined,
+    subject: string,
+    nowS: number,
+    check: (before: HostDrainRecord | undefined) => void = () => undefined,
+    applied: (now: HostDrainRecord | undefined) => void = () => undefined,
+  ): Promise<{ record: string | null; drain: HostDrainRecord | undefined }> {
+    return this.serial(async () => {
+      const before = this.drain(id);
+      check(before);
+      if (
+        before === undefined
+          ? drain === undefined
+          : drain !== undefined &&
+            JSON.stringify(drainOf(before)) === JSON.stringify(drainOf(drain))
+      )
+        return { record: null, drain: before };
+      const doc = structuredClone(this.doc);
+      const host = { ...(doc.hosts[id] ?? {}) };
+      const next = drain
+        ? { ...drainOf(drain), by: subject, since: before?.since ?? nowS }
+        : undefined;
+      if (next) host.drain = next;
+      else delete host.drain;
+      if (Object.keys(host).length) doc.hosts[id] = host;
+      else delete doc.hosts[id];
+      const { digest } = await this.provenance.append({
+        stream: 'hosts',
+        kind: 'host',
+        subject,
+        body: {
+          host: id,
+          drain: next ? drainOf(next) : null,
+          before: before ? drainOf(before) : null,
+        },
+      });
+      await this.write(doc);
+      applied(next);
+      return { record: digest, drain: next };
     });
   }
 }

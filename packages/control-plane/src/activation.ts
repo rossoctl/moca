@@ -110,6 +110,13 @@ export interface HostView {
    * whose workers are never asked to make room.
    */
   preempt?: boolean;
+  /**
+   * An admin drains the host for maintenance (host failover §6.5, plan 4c D2): it is no candidate
+   * for a new unpinned build. A build pinned to it (its owner, or its builder with no record) is
+   * still placed there, since it can run nowhere else until it is released, and one it runs stays.
+   * Absent or false: not draining.
+   */
+  draining?: boolean;
 }
 
 /** What a host's agent reports of its starts (§6.5). */
@@ -574,7 +581,10 @@ export function place(
       placed.set(build.buildId, runs.id);
       continue;
     }
-    const underLimit = sound.filter((h) => used.get(h.id)! < h.activeLimit);
+    // A draining host starts no unpinned build (D2); a pinned one has no other host to go to.
+    const underLimit = sound.filter(
+      (h) => used.get(h.id)! < h.activeLimit && (pin !== undefined || h.draining !== true),
+    );
     const cost = costMib(build);
     // How many of the host's grace candidates must give way for this build (0: none), or null
     // when it does not fit even with all of them gone. A grace candidate holds a slot, and its
