@@ -60,7 +60,8 @@
 #   8. write ok, last; then remove the requests seen before it (all concern the old mount: no shared
 #      worker runs between the gate's close and its open).
 # Every way out writes its state first and then removes the requests it saw, so the path unit does
-# not fire again on them. On a root already `stale`, recover changes nothing but that.
+# not fire again on them; but an ok that could not be written (its recovery marker, below) is
+# `unreachable`, marker_failed, and keeps them, so the recovery runs again. On a root already `stale`, recover changes nothing but that.
 #
 # Each child that can block in D state on a dead mount (umount, mount, the provisioner's script, the
 # probe) runs in the background with the state lock's fd closed, and is abandoned at its bound: it
@@ -178,12 +179,15 @@ fi
 # first; ok is written before recovering goes, so the gate is the last thing written. The since of a
 # state that already holds is kept. `stale` is never replaced: only a reboot (tmpfs) ends it. That
 # holds against check's lock-free recovery_stuck too: a recovery whose ok lands as check writes
-# stale finds stale after its write and takes the gate down again.
+# stale finds stale after its write and takes the gate down again. An ok whose recovery marker cannot
+# be written is not one: `unreachable`, marker_failed, and status 1, so finish keeps its requests and
+# the next check or recovery retries.
 set_state() {
   local s="$1" since tmp o
   if [[ "$s" == ok ]] && ! ensure_marker; then
     log error why "the recovery marker ($STATE/armed) cannot be written: the gate stays shut ($2)"
-    return 0
+    set_state unreachable "marker_failed: the recovery marker ($STATE/armed) cannot be written"
+    return 1
   fi
   if [[ "$s" != stale && -e "$STATE/stale" ]]; then
     rm -f "$STATE/ok" "$STATE/recovering" "$STATE/unreachable"
@@ -225,11 +229,12 @@ drop_seen() { # drop_seen LIST: remove the request files LIST names (one a line)
   local f
   while IFS= read -r f; do [[ -z "$f" ]] || rm -f "$f"; done <<<"$1"
 }
-# finish STATE REASON: the outcome, then the requests seen before it are removed.
+# finish STATE REASON: the outcome, then the requests seen before it are removed; kept when the
+# outcome was ok and could not be written (marker_failed), so the path unit runs the recovery again.
 finish() {
   local seen
   seen="$(requests)"
-  set_state "$1" "$2"
+  set_state "$1" "$2" || return 0
   drop_seen "$seen"
 }
 
@@ -581,7 +586,7 @@ check() {
       return 0
     fi
     printf '%s\n' "$SRC" >"$STATE/.source"
-    set_state ok ''
+    set_state ok '' || true
     return 0
   fi
   if [[ -n "$MP" ]]; then why="probe_failed: the mount at $MP did not write, fsync and read back within ${PROBE_S}s"; else why="not_mounted: no network mount holds $SBX_SHARED"; fi

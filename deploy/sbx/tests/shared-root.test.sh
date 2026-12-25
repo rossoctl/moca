@@ -605,8 +605,24 @@ mkdir "$SBX_SHARED_STATE/armed" # cannot become the marker
 sr check || fail "check exited $?"
 [[ ! -e "$SBX_SHARED_STATE/ok" ]] || fail 'ok was written without the recovery marker'
 grep -q 'recovery marker' "$TMP/out" || fail "no line says why the gate stays shut: $(cat "$TMP/out")"
-rmdir "$SBX_SHARED_STATE/armed" 2>/dev/null || rm -rf "$SBX_SHARED_STATE/armed"
-pass 'the recovery marker: written whole by every run before any ok, kept once there, and ok is never written without it'
+[[ "$(state)" == unreachable && "$(reason unreachable)" == marker_failed* ]] ||
+  fail "check with a marker it cannot write did not persist unreachable, marker_failed: $(state)"
+# The next check retries, and opens the gate once the marker can be written.
+rm -rf "$SBX_SHARED_STATE/armed"
+sr check || fail "check exited $?"
+[[ "$(state)" == ok ]] || fail "check did not retry after marker_failed: $(state) $(cat "$TMP/out")"
+# A recovery whose gate cannot open is no success: unreachable, marker_failed, and its requests stay,
+# so the path unit runs it again (final review: never a stale recovery_stuck on a healthy root).
+setup
+mkdir "$SBX_SHARED_STATE/armed"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == unreachable && "$(reason unreachable)" == marker_failed* ]] ||
+  fail "a recovery that could not write the marker: $(state) $(cat "$TMP/out")"
+[[ "$(requests_left)" == 1 ]] || fail 'a recovery that did not write ok dropped its requests'
+rm -rf "$SBX_SHARED_STATE/armed"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok && "$(requests_left)" == 0 ]] || fail "the retried recovery: $(state), $(requests_left) requests"
+pass 'the recovery marker: written whole by every run before any ok, kept once there, and ok is never written without it; a marker that cannot be written is unreachable, marker_failed, and a recovery keeps its requests'
 
 # A worker's fence unlinked ok and filed its request (exit 76): check, finding no state or
 # unreachable, never reopens the gate while any request waits, however healthy the mount probes.
