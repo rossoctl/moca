@@ -370,6 +370,18 @@ grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail "the old jail bind w
 ! grep -q "umount -l $TMP/pods/token" "$MOCK_LOG" || fail 'a foreign tmpfs was detached'
 pass "with the root already unmounted (the worker's cut), the old superblock's jail binds are still detached, by their source"
 
+# The same, with the fstab's source in a form the kernel rewrites (mon hostnames that mount.ceph
+# resolves to ip:port): the source last seen mounted ($STATE/.source, mountinfo's own string) is
+# tried first, so the jail bind still matches (#1455 review).
+setup
+awk -v p="$MP" '$5 != p { sub(/ mon:\/vol /, " 10.0.0.1:6789:/vol ") } $5 != p' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"
+grep -q "10.0.0.1:6789:/vol" "$MI" || fail 'the test did not rewrite the jail bind source'
+printf '10.0.0.1:6789:/vol\n' >"$SBX_SHARED_STATE/.source"
+sr recover || fail "recover exited $?"
+grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail "the old jail bind was left when the fstab's source differs in form from mountinfo's: $(cat "$MOCK_LOG")"
+[[ "$(state)" == ok ]] || fail "$(state) $(cat "$TMP/out")"
+pass "with the root already gone, the source last seen mounted is tried before the fstab's: an fstab source in another form still finds the old jail binds"
+
 # A filesystem that is not a network one holds SBX_SHARED: nothing is cut or detached there.
 setup
 awk -v p="$MP" '$5 != p && $5 !~ /jail/' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"

@@ -39,8 +39,9 @@
 #      root): a network type, the old source and, when the root was still mounted at the cut, the old
 #      maj:min. All three, since the kernel reuses a freed anonymous number at once (Task 8: a good
 #      fresh mount came back as the same 0:947; a pod's token tmpfs can land on it too). With the root
-#      already gone, the source is the fstab's or the one last seen mounted ($STATE/.source). The
-#      number is never used to judge the new mount;
+#      already gone, the source is the one last seen mounted ($STATE/.source, mountinfo's own
+#      string), or else the fstab's (a form the kernel may rewrite: mon hostnames resolved to
+#      ip:port). The number is never used to judge the new mount;
 #   6. mount, unless one already holds SBX_SHARED (the provisioner's loop may win the race: it is
 #      accepted only by the probe below):
 #      - the provisioner's own boot script, SBX_MOUNT_SCRIPT (default
@@ -302,7 +303,8 @@ read_mount() {
 }
 
 # The operator's fstab (D10): checked before anything is cut. FSTAB_MP is its mount point and
-# FSTAB_SRC its source (the old superblock's, for the detach when the root is already gone).
+# FSTAB_SRC its source (the old superblock's, for the detach when the root is already gone and no
+# source was seen mounted).
 FSTAB="${SBX_SHARED_FSTAB:-}" FSTAB_MP='' FSTAB_SRC=''
 if [[ -n "$FSTAB" ]]; then
   [[ "$FSTAB" =~ $PLAIN_PATH_RE && -f "$FSTAB" ]] || refuse "SBX_SHARED_FSTAB='$FSTAB' must name a file by a plain absolute path"
@@ -496,8 +498,8 @@ recover() {
 
   # 5. Detach what is left of the old superblock, the latest mount first.
   known="$old_src"
-  [[ -n "$known" ]] || known="$FSTAB_SRC"
   [[ -n "$known" ]] || known="$(cat "$STATE/.source" 2>/dev/null || true)"
+  [[ -n "$known" ]] || known="$FSTAB_SRC"
   if [[ -n "$known" ]]; then
     while IFS=$'\t' read -r mm t src pt; do
       [[ "$t" =~ $NET_RE && "$src" == "$known" ]] || continue
