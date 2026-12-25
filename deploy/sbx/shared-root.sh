@@ -513,7 +513,8 @@ check() {
     fi
   fi
   exec 9>"$STATE/.lock"
-  flock -n 9 || { log check why 'a recovery runs'; return 0; }
+  # Held by another check (the agent's two units overlap) or a recovery: either decides.
+  flock -n 9 || { log check why 'another check or a recovery holds the lock'; return 0; }
   s="$(current_state)"
   case "$s" in
   ok | stale) log check state "$s"; return 0 ;;

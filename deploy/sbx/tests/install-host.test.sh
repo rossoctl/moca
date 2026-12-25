@@ -249,7 +249,12 @@ mkdir -p "$SBX_LIBEXEC_DIR"; : >"$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
 export SBX_SHARED_STATE="$TMP/shared-state"; mkdir -p "$SBX_SHARED_STATE"
 : >"$MOCK_LOG"
 SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_shared behind a closed gate: $(cat "$TMP/out")"
-[[ "$(cat "$GATE")" == $'[Unit]\nConditionPathExists=/run/sbx/shared/ok\n[Service]\nRestartPreventExitStatus=76' ]] || fail "the start gate drop-in: $(cat "$GATE" 2>/dev/null)"
+# ExecCondition, not ConditionPathExists: systemd re-runs it on its own auto-restart too (a unit
+# whose restart is queued counts as activating, and its Condition= lines are skipped, systemd v254+).
+[[ "$(cat "$GATE")" == $'[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76' ]] || fail "the start gate drop-in: $(cat "$GATE" 2>/dev/null)"
+! grep -q '^Condition' "$GATE" || fail 'the start gate is a Condition= line, which an auto-restart skips'
+grep -q '^ExecCondition=' "$SBX_UNIT_DIR/sbx-worker@.service" && fail 'the template unit has its own ExecCondition'
+
 [[ "$(stat -c %a "$GATE" 2>/dev/null || stat -f %Lp "$GATE")" == 644 ]] || fail 'the start gate drop-in is not 0644'
 grep -qxF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the start gate drop-in is not in the manifest'
 grep -q "sbx-worker@sbx_shared: the shared root's gate is closed (no $SBX_SHARED_STATE/ok)" "$TMP/out" && ! grep -q '^journalctl' "$MOCK_LOG" ||

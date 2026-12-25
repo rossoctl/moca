@@ -134,11 +134,12 @@
 # anything is written. Unset, the worker env is exactly as before.
 #
 # The shared root's start gate (host failover §6.7, plan 4b D8): a worker in shared mode also gets the
-# drop-in sbx-worker@<id>.service.d/shared.conf, `ConditionPathExists=/run/sbx/shared/ok` and
-# `RestartPreventExitStatus=76`: its unit starts only while the gate the host agent's
-# sbx-shared-root.sh opens (once the shared root probes healthy) is open, and systemd never restarts a
-# worker whose fence left the storage in doubt (exit 76; its recovery reopens the gate, and the agent
-# starts it again). A skipped start is a condition, not a failure. It is written only once
+# drop-in sbx-worker@<id>.service.d/shared.conf, `ExecCondition=/usr/bin/test -e /run/sbx/shared/ok`
+# and `RestartPreventExitStatus=76` (write_gate_dropin): its unit starts only while the gate the host
+# agent's sbx-shared-root.sh opens (once the shared root probes healthy) is open, systemd's own
+# auto-restart included, and systemd never restarts a worker whose fence left the storage in doubt
+# (exit 76; its recovery reopens the gate, and the agent starts it again). A skipped start is
+# neither a failure nor a restart. --host-agent adds it to the shared workers installed before it. It is written only once
 # $SBX_LIBEXEC_DIR/sbx-shared-root.sh is there (install-host.sh --host-agent installs it): without it
 # nothing would ever open the gate, so the worker runs ungated, as before, and a log line says to
 # install the host agent and then the worker again; a re-install without it removes the drop-in. It is
@@ -331,6 +332,21 @@ valid_id() {
 }
 
 record() { mkdir -p "$SBX_ENV_DIR"; touch "$SBX_ENV_DIR/manifest"; grep -qxF "$1" "$SBX_ENV_DIR/manifest" || echo "$1" >>"$SBX_ENV_DIR/manifest"; }
+
+# write_gate_dropin ID: the shared root's start gate for worker ID (see the header), recorded. Its
+# ExecCondition is what gates, not a ConditionPathExists=: systemd re-runs ExecCondition= on every
+# start, its own auto-restart included, while a unit whose restart is queued counts as activating and
+# skips its Condition= lines (systemd v254+), so a worker that exits 75 or crashes behind a closed
+# gate would be back 5 s later. An ExecCondition that exits 1 skips the start: the unit is inactive,
+# neither failed nor restarted, and StartLimitBurst is not charged. /usr/bin/test is coreutils' (the
+# units name every binary by its absolute path).
+write_gate_dropin() {
+  local d="$SBX_UNIT_DIR/sbx-worker@$1.service.d"
+  install -d -m 0755 "$d"
+  printf '[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76\n' >"$d/shared.conf"
+  chmod 0644 "$d/shared.conf"
+  record "file $d/shared.conf"
+}
 
 # jail_dir ID -> the worker's jailer --chroot-base-dir. Keyed by a 12-hex digest of the id, not
 # the id: a Unix socket path holds at most 107 bytes, the VM's API socket is
@@ -1335,10 +1351,7 @@ install_worker() {
   # The shared root's start gate (see the header), before the daemon-reload and the restart.
   local gate_conf="$dropin_dir/shared.conf" gated=''
   if [[ -n "$SBX_SHARED" && -f "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" ]]; then
-    install -d -m 0755 "$dropin_dir"
-    printf '[Unit]\nConditionPathExists=/run/sbx/shared/ok\n[Service]\nRestartPreventExitStatus=76\n' >"$gate_conf"
-    chmod 0644 "$gate_conf"
-    record "file $gate_conf"
+    write_gate_dropin "$id"
     gated=1
   else
     rm -f "$gate_conf"
@@ -1744,6 +1757,21 @@ install_host_agent() {
   record "host-agent $SBX_LIBEXEC_DIR/sbx-host-agent.sh"
   install -m 0755 "$SCRIPT_DIR/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
   record "host-agent $SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+  # The start gate for the shared workers installed before it (an install without the script wrote
+  # none): each worker the manifest lists whose env file says SH_WORKSPACE_SHARED=1. The daemon-reload
+  # below loads it; it gates from the worker's next start, which this does not force.
+  local wenv wid
+  for wenv in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$wenv" ]] || continue
+    wid="${wenv##*/}"; wid="${wid%.env}"
+    [[ "$wid" =~ ^[A-Za-z0-9_]+$ ]] || continue
+    grep -q "^worker sbx-worker@$wid " "$SBX_ENV_DIR/manifest" 2>/dev/null || continue
+    grep -qx 'SH_WORKSPACE_SHARED=1' "$wenv" || continue
+    # Written again when there (the current text); said when new.
+    if [[ -f "$SBX_UNIT_DIR/sbx-worker@$wid.service.d/shared.conf" ]]; then write_gate_dropin "$wid"; continue; fi
+    write_gate_dropin "$wid"
+    log "start gate added to the shared worker sbx-worker@$wid: it takes effect at its next start"
+  done
   # The installed units drop the source's comments (they name the default paths) and take this
   # host's, as the janitor's do: the validated paths hold no sed metacharacter.
   for f in $HOST_AGENT_UNITS; do

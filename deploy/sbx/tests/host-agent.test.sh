@@ -167,13 +167,16 @@ case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
 is-enabled) [[ -f "$MOCK_STATE/enabled-${!#}" ]] ;;
 list-units)
+  # --type=scope: the active scopes in $MOCK_STATE/scopes, as `--no-legend --plain` prints them.
+  if [[ " $* " == *" --type=scope "* ]]; then cat "$MOCK_STATE/scopes" 2>/dev/null; exit 0; fi
   for f in "$MOCK_STATE"/active-sbx-worker@*.service; do
     [[ -e "$f" ]] || continue
     u="${f##*/}"; u="${u#active-}"
     printf '%s loaded active running worker\n' "$u"
   done
   ;;
-start) [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1; touch "$MOCK_STATE/active-$2" ;;
+# start-skipped-<unit>: the start succeeds and the unit stays inactive (its ExecCondition said no).
+start) [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1; [[ -f "$MOCK_STATE/start-skipped-$2" ]] || touch "$MOCK_STATE/active-$2" ;;
 stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
@@ -323,7 +326,8 @@ shift
 exec "$@"
 MOCK
 chmod +x "$TMP/bin/sbx-shared-root" "$TMP/bin/systemd-run"
-export SBX_SHARED_ROOT_SCRIPT="$TMP/bin/sbx-shared-root"
+# The shared root's state directory (the agent keeps its held-line memory and its no-scope warning there).
+export SBX_SHARED_ROOT_SCRIPT="$TMP/bin/sbx-shared-root" SBX_SHARED_STATE="$TMP/shared-state"
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 mkdir -p "$TMP/workers"
 : >"$TMP/kernel"
@@ -994,13 +998,17 @@ printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 is-active) [[ -f "$MOCK_STATE/active-${!#}" ]] ;;
 list-units)
+  # As the first mock: the scopes in $MOCK_STATE/scopes, or the active workers.
+  if [[ " $* " == *" --type=scope "* ]]; then cat "$MOCK_STATE/scopes" 2>/dev/null; exit 0; fi
   for f in "$MOCK_STATE"/active-sbx-worker@*.service; do
     [[ -e "$f" ]] || continue
     u="${f##*/}"; u="${u#active-}"
     printf '%s loaded active running worker\n' "$u"
   done
   ;;
-start) [[ " $* " != *" --wait "* && " $* " != *" --block "* ]] || sleep 40; touch "$MOCK_STATE/active-${!#}" ;;
+start)
+  [[ " $* " != *" --wait "* && " $* " != *" --block "* ]] || sleep 40
+  [[ -f "$MOCK_STATE/start-skipped-${!#}" ]] || touch "$MOCK_STATE/active-${!#}" ;;
 stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
@@ -1455,15 +1463,28 @@ wo || fail 'the run without SBX_SHARED failed'
 jq -e '.limits | has("shared") | not' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'the inventory says shared without SBX_SHARED'
 dwo || fail 'the run with SBX_SHARED failed'
 jq -e '.limits.shared == true' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'the inventory does not say shared with SBX_SHARED'
-# Bad values refused (exit 2) before any call: relative, padded, trailing slash, missing, SBX_SRV,
-# inside it, around it.
+# Bad values refused (exit 2) before any call: relative, padded, trailing slash, SBX_SRV, inside it,
+# around it, in both modes, by the string alone; a missing one (or one a symlink puts in SBX_SRV) in
+# --once only, as a --wanted-only run never touches the shared mount (a dead one could hang it).
 mkdir -p "$TMP/srv/inner"
-for bad in shared "$SH " "$SH/" "$TMP/no-such-shared" "$TMP/srv" "$TMP/srv/inner" "$TMP"; do
-  : >"$MOCK_LOG"
-  rc=0; SBX_SHARED="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
-  [[ "$rc" == 2 ]] && grep -q 'SBX_SHARED=' "$TMP/out" || fail "accepted SBX_SHARED='$bad' (rc $rc)"
-  [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing SBX_SHARED='$bad'"
+ln -s "$TMP/srv/inner" "$TMP/shared-link"
+for mode in --wanted-only --once; do
+  for bad in shared "$SH " "$SH/" "$TMP/srv" "$TMP/srv/inner" "$TMP"; do
+    : >"$MOCK_LOG"
+    rc=0; SBX_SHARED="$bad" bash "$A" "$mode" >"$TMP/out" 2>&1 || rc=$?
+    [[ "$rc" == 2 ]] && grep -q 'SBX_SHARED=' "$TMP/out" || fail "$mode accepted SBX_SHARED='$bad' (rc $rc)"
+    [[ ! -s "$MOCK_LOG" ]] || fail "$mode called the control plane before refusing SBX_SHARED='$bad'"
+  done
 done
+for bad in "$TMP/no-such-shared" "$TMP/shared-link"; do
+  : >"$MOCK_LOG"
+  rc=0; SBX_SHARED="$bad" bash "$A" --once >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] && grep -q 'SBX_SHARED=' "$TMP/out" || fail "--once accepted SBX_SHARED='$bad' (rc $rc)"
+  [[ ! -s "$MOCK_LOG" ]] || fail "--once called the control plane before refusing SBX_SHARED='$bad'"
+  SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 ||
+    fail "--wanted-only stat'ed SBX_SHARED='$bad' (it must not touch the shared mount): $(cat "$TMP/out")"
+done
+rm "$TMP/shared-link"
 rmdir "$TMP/srv/inner"
 pub_wanted "$HP" "$WP"
 # Never in the --wanted-only unit: its time limit would kill a long copy.
@@ -2163,7 +2184,7 @@ pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an
 #      are checked with its ranges, 0 refused for its bounds, before any call.
 SH="$TMP/shared"
 mkdir -p "$SH"
-rm -f "$TMP/state/active-"* "$TMP/state/shared-"* "$TMP/srv/shared-held" "$TMP/state/systemd-run-calls" "$TMP/workers/"*.env
+rm -f "$TMP/state/active-"* "$TMP/state/shared-"* "$TMP/shared-state/.agent-held" "$TMP/state/systemd-run-calls" "$TMP/workers/"*.env
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 INV="$TMP/state/POST_v1_hosts_host-1_inventory"
 swo() { rm -f "$TMP/state/shared-calls" "$TMP/state/systemd-run-calls"; SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$SH" wo; }
@@ -2201,14 +2222,15 @@ jq -e '.sharedRoot == {"state":"ok","since":3}' "$INV" >/dev/null || fail "an em
 # A status that fails or prints anything else: left out, an error line.
 echo 1 >"$TMP/state/shared-status-rc"
 swo || fail 'the run with a failing status failed'
-jq -e 'has("sharedRoot") | not' "$INV" >/dev/null || fail 'a failed status is reported'
+unknown() { jq -e --arg r "$1" '(.sharedRoot | keys) == ["reason","since","state"] and .sharedRoot.state == "unknown" and (.sharedRoot.since | type) == "number" and (.sharedRoot.reason | contains($r))' "$INV" >/dev/null; }
+unknown 'status exited 1' || fail "a failed status is not reported unknown: $(jq -c .sharedRoot "$INV")"
 errs | grep -q '^shared root: sbx-shared-root.sh status exited 1 (sbx-shared-root: status failed)' || fail "a failed status is not an error line: $(cat "$TMP/out")"
 rm -f "$TMP/state/shared-status-rc"
 for bad in 'not json' '{"state":"unknown"}' '{"state":"gone","since":1}' '{"state":"ok"}' '{"state":"ok","since":-1}' '{"state":"ok","since":1.5}' \
   '{"state":"ok","since":1}{"state":"ok","since":1}' '["ok"]' ''; do
   printf '%s\n' "$bad" >"$TMP/state/shared-status"
   swo || fail "the run with status '$bad' failed"
-  jq -e 'has("sharedRoot") | not' "$INV" >/dev/null || fail "status '$bad' is reported: $(jq -c .sharedRoot "$INV")"
+  unknown 'status printed' || fail "status '$bad' is not reported unknown: $(jq -c .sharedRoot "$INV")"
   errs | grep -qF "status printed '$bad" || fail "status '$bad' is not an error line saying what it printed: $(cat "$TMP/out")"
 done
 rm -f "$TMP/state/shared-status"
@@ -2221,7 +2243,23 @@ rm -f "$TMP/state/shared-check-rc"
 # No script: an error line, no sharedRoot, no shared worker started (below, the gate).
 SBX_SHARED_ROOT_SCRIPT="$TMP/no-such-script" swo || fail 'the run with no script failed'
 errs | grep -qF "shared root: no sbx-shared-root.sh at $TMP/no-such-script" || fail "a missing script is not an error line: $(cat "$TMP/out")"
-jq -e 'has("sharedRoot") | not' "$INV" >/dev/null || fail 'sharedRoot is reported with no script'
+unknown 'no sbx-shared-root.sh' || fail "no script is not reported unknown: $(jq -c .sharedRoot "$INV")"
+# A check scope still active (a probe stuck in D state): this check is skipped, one error line naming
+# it, the status still read and reported; so at most one stuck probe per host.
+printf 'sbx-shared-check-1-2-3.scope loaded active running sbx shared root check (host-agent.sh)\n' >"$TMP/state/scopes"
+swo || fail 'the run with a stuck check scope failed'
+[[ "$(calls)" == 'status status ' ]] || fail "a check ran beside a stuck one: $(calls)"
+[[ "$(errs | grep -c 'sbx-shared-check-1-2-3.scope is still active')" == 1 ]] || fail "the skipped check is not one error line naming the scope: $(cat "$TMP/out")"
+grep -q 'systemctl list-units --type=scope --state=active --no-legend --plain --no-pager sbx-shared-check-\*.scope' "$MOCK_LOG" || fail "the scopes are not listed: $(grep list-units "$MOCK_LOG")"
+jq -e '.sharedRoot.state == "ok"' "$INV" >/dev/null || fail 'the status is not reported beside a skipped check'
+rm -f "$TMP/state/scopes"
+# No systemd-run: the check runs as it is, with one warning line, once (the state directory keeps it).
+rm -rf "$TMP/shared-state"
+SBX_SYSTEMD_RUN=no-such-systemd-run swo || fail 'the run without systemd-run failed'
+[[ "$(calls)" == 'check status status ' && ! -e "$TMP/state/systemd-run-calls" ]] || fail "the check did not run without systemd-run: $(calls)"
+[[ "$(grep -c '"agent":"warning".*systemd-run' "$TMP/out")" == 1 ]] || fail "no systemd-run is not one warning line: $(cat "$TMP/out")"
+SBX_SYSTEMD_RUN=no-such-systemd-run swo || fail 'the second run without systemd-run failed'
+! grep -q '"agent":"warning"' "$TMP/out" || fail 'the no-systemd-run warning was said again'
 # A probe the check leaves stuck (a child holding its output, blocked until released) does not hold
 # the run: it ends, the inventory sent; then the child is released.
 mkfifo "$TMP/state/shared-check-stuck"
@@ -2259,10 +2297,23 @@ rm -f "$TMP/state/shared-status"
 swo || fail 'the ok gate run failed'
 [[ "$(started sbx_gs1)" == 1 ]] || fail 'the first run after ok did not start the shared worker'
 [[ "$(held_lines)" == 0 ]] && ! grep -q '"sharedHeld"' "$TMP/out" || fail 'an open gate held something'
+[[ ! -e "$TMP/shared-state/.agent-held" ]] || fail 'ok did not reset the held memory'
 rm -f "$TMP/state/active-sbx-worker@sbx_gs1.service"
+printf '{"state":"unreachable","since":11,"reason":"not_mounted"}\n' >"$TMP/state/shared-status"
+swo || fail 'the second unreachable episode run failed'
+[[ "$(started sbx_gs1)" == 0 && "$(held_lines)" == 1 ]] || fail 'an unreachable root after ok was not said again'
+[[ "$(cat "$TMP/shared-state/.agent-held")" == unreachable && ! -e "$TMP/srv/shared-held" ]] || fail 'the held memory is not kept on /run (SBX_SHARED_STATE)'
+# 7: a start that returns 0 with the unit not active (its ExecCondition found the gate closed since
+# the status was read) is held, not reported attached.
+rm -f "$TMP/state/shared-status" "$TMP/shared-state/.agent-held" "$TMP/state/worker-reports"
+touch "$TMP/state/start-skipped-sbx-worker@sbx_gs1.service"
+swo || fail 'the skipped start run failed'
+[[ "$(started sbx_gs1)" == 1 ]] || fail 'the ok gate did not try the start'
+! grep -q '"agent":"started","worker":"sbx_gs1"' "$TMP/out" && ! jq -e 'select(.buildId == "sha256:gs1")' "$TMP/state/worker-reports" >/dev/null 2>&1 ||
+  fail 'a start its gate skipped was reported attached'
+grep '"agent":"held"' "$TMP/out" | jq -e '.workers == ["sbx_gs1"]' >/dev/null || fail "a start its gate skipped is not held: $(cat "$TMP/out")"
+rm -f "$TMP/state/start-skipped-sbx-worker@sbx_gs1.service" "$TMP/shared-state/.agent-held"
 printf '{"state":"stale","since":11,"reason":"recovery_stuck"}\n' >"$TMP/state/shared-status"
-swo || fail 'the second stale episode run failed'
-[[ "$(started sbx_gs1)" == 0 && "$(held_lines)" == 1 ]] || fail 'a stale root after ok was not said again'
 # Any value but empty or 0 is shared (the janitor's fail-safe rule).
 sed 's/^SH_WORKSPACE_SHARED=1$/SH_WORKSPACE_SHARED=yes/' "$TMP/workers/sbx_gs1.env" >"$TMP/gs1.env" && mv "$TMP/gs1.env" "$TMP/workers/sbx_gs1.env"
 swo || fail 'the yes gate run failed'
@@ -2276,7 +2327,7 @@ swo || fail 'the garbage gate run failed'
 [[ "$(started sbx_gs1)" == 0 ]] || fail 'started a shared worker on an unparsable status'
 wo || fail 'the gate run without SBX_SHARED failed'
 [[ "$(started sbx_gs1)" == 1 && "$(held_lines)" == 0 ]] || fail 'held a worker without SBX_SHARED'
-rm -f "$TMP/state/shared-status" "$TMP/state/active-"* "$TMP/workers/"*.env "$TMP/srv/shared-held" "$TMP/srv/start-times"
+rm -f "$TMP/state/shared-status" "$TMP/state/active-"* "$TMP/workers/"*.env "$TMP/shared-state/.agent-held" "$TMP/srv/start-times"
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'a shared worker starts only while the shared root says ok (held, said once per state, counted, never reported), the first run after ok starts it; an unshared one starts whatever the state; an unreadable status holds it; without SBX_SHARED nothing is held'
 
@@ -3184,7 +3235,7 @@ pass 'renewal runs with SBX_AGENT_INSTALL=0 and tightened bounds; SBX_AGENT_RENE
 mkdir -p "$TMP/shared"
 sai() { SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$TMP/shared" ai; }
 ai_setup false
-rm -f "$TMP/srv/shared-held"
+rm -f "$TMP/shared-state/.agent-held"
 printf '{"state":"stale","since":5,"reason":"processes_left: x"}\n' >"$TMP/state/shared-status"
 sai || fail 'the held install run failed'
 [[ ! -e "$TMP/state/token-requests" ]] && ! grep -q '^install-host ' "$MOCK_LOG" || fail 'installed a worker behind a stale shared root'
@@ -3197,7 +3248,7 @@ grep -q '^install-host ' "$MOCK_LOG" && [[ "$(reports)" == 'installed attached' 
 renew_setup
 printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"
 printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
-rm -f "$TMP/state/active-sbx-worker@$WA.service" "$TMP/srv/shared-held"
+rm -f "$TMP/state/active-sbx-worker@$WA.service" "$TMP/shared-state/.agent-held"
 printf '{"state":"unreachable","since":5,"reason":"probe_failed"}\n' >"$TMP/state/shared-status"
 MOCK_NOW=100 sai || fail 'the held reinstall run failed'
 grep -q -e '^install-host ' -e "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" && fail 'reinstalled or started a shared worker behind an unreachable shared root'
@@ -3210,7 +3261,7 @@ rm -f "$TMP/state/active-sbx-worker@$WA.service" "$TMP/state/drain-$WA" "$TMP/st
 MOCK_NOW=100 sai || fail 'the reinstall run after ok failed'
 [[ "$(grep '^install-host ' "$MOCK_LOG")" == "$INSTALL_ARGV --no-egress --force" ]] || fail "the first run after ok did not reinstall the worker: $(grep '^install-host ' "$MOCK_LOG")"
 printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
-rm -rf "$TMP/shared" "$TMP/srv/shared-held"
+rm -rf "$TMP/shared" "$TMP/shared-state/.agent-held"
 pass 'behind a closed shared root the agent installs no worker and reinstalls no shared one (held, said, never reported), and does both on the first run after ok'
 
 # 31. The long-poll wanted read (#1281, SBX_AGENT_WANTED_WAIT_S): with it, a --wanted-only run reads

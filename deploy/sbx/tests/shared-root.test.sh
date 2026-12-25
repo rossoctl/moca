@@ -561,6 +561,18 @@ sr check || fail "check exited $?"
 [[ "$(state)" == stale ]] && ! grep -q '^dd ' "$MOCK_LOG" || fail 'stale did not stay stale'
 pass 'check: stale stays stale'
 
+# A check that finds the lock held (another check, the agent's other unit, or a recovery) does nothing
+# and says so as what it is.
+setup
+rm -f "$SBX_SHARED_STATE"/recover-*
+echo '{"since":7,"reason":"not_mounted"}' >"$SBX_SHARED_STATE/unreachable"
+touch "$MOCK_STATE/locked-9"
+sr check || fail "check exited $?"
+rm -f "$MOCK_STATE/locked-9"
+[[ "$(state)" == unreachable ]] && ! grep -q '^dd ' "$MOCK_LOG" || fail 'a check without the lock changed or probed something'
+grep -q '"why":"another check or a recovery holds the lock"' "$TMP/out" || fail "a check without the lock is not said as such: $(cat "$TMP/out")"
+pass 'check: with the lock held elsewhere, nothing is done, and it says another check or a recovery holds it'
+
 setup
 rm -f "$SBX_SHARED_STATE"/recover-*
 echo '{"since":7,"reason":"mount_failed"}' >"$SBX_SHARED_STATE/unreachable"

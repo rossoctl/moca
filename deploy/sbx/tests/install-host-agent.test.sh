@@ -333,6 +333,29 @@ printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-script" >>"$E"
 check || fail "a mount script failed the check: $(cat "$TMP/out")"
 grep -q "^ok    shared root mount: the provisioner.s script $TMP/mount-script (mode 755, owner uid $(id -u)), run first by a recovery" "$TMP/out" ||
   fail "the mount script line: $(cat "$TMP/out")"
+# The provisioner's script by recovery's rule (shared-root.sh): a file owned by the running user (root
+# in the units), writable by no one else, not a symlink; else a FAIL, as recovery would not run it.
+chmod 0775 "$TMP/mount-script"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  shared root mount: the provisioner.s script $TMP/mount-script (mode 775, owner uid $(id -u)) is not run by a recovery: it must be an executable file owned by the running user, writable by no one else and not a symlink" "$TMP/out" ||
+  fail "a group-writable mount script is not a FAIL (rc $rc): $(cat "$TMP/out")"
+chmod 0755 "$TMP/mount-script"; ln -s "$TMP/mount-script" "$TMP/mount-link"
+printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-link" >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  shared root mount: the provisioner.s script $TMP/mount-link .*not a symlink" "$TMP/out" || fail "a symlinked mount script is not a FAIL (rc $rc): $(cat "$TMP/out")"
+printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-script" >>"$E"; rm "$TMP/mount-link"
+# A shared worker (SH_WORKSPACE_SHARED neither empty nor 0) with no start gate drop-in: a FAIL naming
+# it and the fix; with the drop-in, an ok line. An unshared one needs none.
+mkdir -p "$SBX_ENV_DIR/workers"
+printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_sw.env"; printf 'SH_WORKSPACE_SHARED=0\n' >"$SBX_ENV_DIR/workers/sbx_uw.env"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  shared root gate: shared worker(s) sbx_sw have no start gate drop-in (sbx-worker@<id>.service.d/shared.conf): .*install-host.sh --host-agent' "$TMP/out" ||
+  fail "a shared worker with no gate is not a FAIL (rc $rc): $(cat "$TMP/out")"
+mkdir -p "$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d"
+printf '[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76\n' >"$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d/shared.conf"
+check || fail "a gated shared worker failed the check: $(cat "$TMP/out")"
+grep -q '^ok    shared root gate: every shared worker (sbx_sw) has its start gate drop-in' "$TMP/out" || fail "the gate line: $(cat "$TMP/out")"
+rm -rf "$SBX_ENV_DIR/workers/sbx_sw.env" "$SBX_ENV_DIR/workers/sbx_uw.env" "$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d"
 chmod 644 "$TMP/shared.fstab"
 rc=0; check || rc=$?
 [[ "$rc" == 1 ]] && grep -q '^FAIL  settings: SBX_SHARED_FSTAB .* must be mode 0600' "$TMP/out" || fail "a 0644 fstab is not a FAIL settings line (rc $rc): $(cat "$TMP/out")"
@@ -346,7 +369,25 @@ mv "$TMP/env.saved" "$E"
 check || fail "the check failed without SBX_SHARED: $(cat "$TMP/out")"
 ! grep -q 'shared root' "$TMP/out" || fail "the check says something of a shared root without SBX_SHARED: $(cat "$TMP/out")"
 rm -rf "$TMP/shared" "$TMP/shared-state" "$TMP/shared.fstab" "$TMP/mount-script"
-pass "with SBX_SHARED the check reports the shared root's state (ok; no state, recovering or unreachable a warning; stale a FAIL) and how a recovery remounts it (script, fstab, or neither: a warning), never the key; a bad shared setting or no script is a FAIL"
+# --host-agent adds the start gate to the shared workers installed before it (an older install wrote
+# none), recorded once in the manifest and said; never to an unshared worker or one the manifest does
+# not list.
+mkdir -p "$SBX_ENV_DIR/workers"
+printf 'SH_WORKSPACE_ROOT=/srv/cx/workspaces/sbx_sw\nSH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_sw.env"
+printf 'SH_WORKSPACE_ROOT=/srv/sbx/workspaces/sbx_uw\n' >"$SBX_ENV_DIR/workers/sbx_uw.env"
+printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_stray.env"
+for w in sbx_sw sbx_uw; do printf 'worker sbx-worker@%s %s %s\n' "$w" "$SBX_ENV_DIR/workers/$w.env" "$SBX_UNIT_DIR/sbx-$w.slice" >>"$SBX_ENV_DIR/manifest"; done
+install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the host agent install with workers failed: $(cat "$TMP/out")"
+grep -q '==> start gate added to the shared worker sbx-worker@sbx_sw: it takes effect at its next start' "$TMP/out" || fail "the added gate is not said: $(cat "$TMP/out")"
+! grep -q 'start gate added to the shared worker sbx-worker@sbx_\(uw\|stray\)' "$TMP/out" || fail 'an unshared or unlisted worker was said gated'
+install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the second host agent install with workers failed: $(cat "$TMP/out")"
+G="$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d/shared.conf"
+[[ "$(cat "$G" 2>/dev/null)" == $'[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76' ]] || fail "the shared worker did not get the start gate: $(cat "$G" 2>/dev/null)"
+[[ "$(grep -cxF "file $G" "$SBX_ENV_DIR/manifest")" == 1 ]] || fail 'the added start gate is not in the manifest once'
+[[ ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_uw.service.d/shared.conf" && ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_stray.service.d/shared.conf" ]] || fail 'an unshared or unlisted worker got the start gate'
+rm -rf "$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d" "$SBX_ENV_DIR/workers/sbx_"{sw,uw,stray}.env
+{ grep -v -e 'sbx-worker@sbx_sw' -e 'sbx-worker@sbx_uw' "$SBX_ENV_DIR/manifest" || true; } >"$TMP/m" && mv "$TMP/m" "$SBX_ENV_DIR/manifest"
+pass "with SBX_SHARED the check reports the shared root's state (ok; no state, recovering or unreachable a warning; stale a FAIL) and how a recovery remounts it (script, fstab, or neither: a warning), never the key; a bad shared setting, no script, a mount script recovery would not run or a shared worker with no gate is a FAIL; --host-agent adds the gate to shared workers already installed"
 # The build VMs' memory bound (#1320): ok at required, a warning at auto (this host's, from the re-run
 # above), unset or off; whether the host can bound its builds: a FAIL at required where the trial
 # scope or the cgroup v2 memory controller is missing, a warning otherwise; another value is a FAIL
