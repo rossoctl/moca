@@ -219,11 +219,12 @@ function targetOf(
  * - Owner unknown (no record, or a malformed one): no decision.
  * - Owner silent by its reports, but this process's sweep started (startedMs) at most silentS ago:
  *   no mark and no move. After a control-plane outage every persisted `at` is old because nobody
- *   listened, not because the hosts were silent; their next inventory comes within the grace. A
- *   mark already set is kept, neither cleared (the wait would restart) nor acted on, but its wait
- *   or stuck is decided as below, so the mint and the create answer it from the start (#1453);
- *   without the target check, since no host has reported to this process yet: a wait, never
- *   `no_failover_target`.
+ *   listened, not because the hosts were silent; their next inventory comes within the grace. The
+ *   grace answers silence only: a fresh `stale` or `unreachable` report is marked at once, and waits
+ *   the full T_fence from the mark. A mark already set is kept, neither cleared (the wait would
+ *   restart) nor acted on, but its wait or stuck is decided as below, so the mint and the create
+ *   answer it from the start (#1453); without the target check, since no host has reported to this
+ *   process yet: a wait, never `no_failover_target`. Neither is ever a move in the grace.
  * - Not orphaned: `clear`, only when orphanAt is set (clearOrphan writes even when it is absent).
  * - Orphaned, no orphanAt: `mark`, then this tick's wait or stuck as though orphanAt were nowMs (the
  *   state readiness reads at once; the sweep keeps it only when the mark lands). Never a move.
@@ -260,7 +261,7 @@ export function orphanDecisions(i: {
       if (o.orphanAt !== undefined) out.push({ kind: 'clear', buildId, epoch: o.epoch });
       continue;
     }
-    if (graced && o.orphanAt === undefined) continue;
+    if (silent && graced && o.orphanAt === undefined) continue;
     if (o.orphanAt === undefined)
       out.push({ kind: 'mark', buildId, epoch: o.epoch, ...(silent ? {} : { root }) });
     const orphanAt = o.orphanAt ?? i.nowMs;

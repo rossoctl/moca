@@ -492,11 +492,19 @@ describe('orphanDecisions (host failover §6.4)', () => {
       ).toEqual([]);
     });
 
-    it('within the start-up grace a stale owner is not marked, as a silent one is not', () => {
+    it('within the start-up grace a fresh stale or unreachable report is marked at once, a silent owner is not', () => {
+      // The grace answers silence (nobody listened), not a report: the report starts the full wait.
+      const startedMs = NOW_MS - HOST_SILENT_S * 1000;
+      for (const state of ['stale', 'unreachable'] as const) {
+        const d = orphanDecisions(input({ records: reporting(root(state)), startedMs }));
+        expect(d).toEqual([
+          { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+          { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+        ]);
+      }
+      // The same owner, silent with a stale last report: no mark in the grace.
       expect(
-        orphanDecisions(
-          input({ records: reporting(root('stale')), startedMs: NOW_MS - HOST_SILENT_S * 1000 }),
-        ),
+        orphanDecisions(input({ records: reporting(root('stale'), NOW_S - 61), startedMs })),
       ).toEqual([]);
     });
   });
