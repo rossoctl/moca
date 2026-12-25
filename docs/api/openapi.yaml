@@ -5150,9 +5150,10 @@ paths:
                       type: string
                       enum: [ok, recovering, stale, unreachable, unknown]
                       description: |
-                        `ok`, the gate is open; `recovering`, the agent is remounting it;
-                        `stale`, a process outlived the cut, until a reboot; `unreachable`, the
-                        remount failed or has no configuration; `unknown`, the agent could not
+                        `ok`, the gate is open; `recovering`, the host's recovery is remounting
+                        it; `stale`, a process outlived the cut or the fresh mount failed its
+                        probe, until a reboot; `unreachable`, the root is not mounted or does not
+                        write, or the remount failed or has no configuration; `unknown`, the agent could not
                         read the state. `stale` and `unreachable` make the host lost; only `ok`
                         makes it a move target
                     since:

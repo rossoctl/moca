@@ -29,7 +29,8 @@ Host failover's safety gaps (host failover plan 4b, design §6.4, §6.7). Additi
   `stale`, `unreachable` or `unknown`), and `fence.freezeS`, the worker's freeze bound. The control
   plane keeps `sharedRoot` with the host's record in Redis (`sbx:host-fence`), so a restart does
   not forget it. A value that does not parse, or none from a host that sends `fence.freezeS`, is
-  kept as `unknown`.
+  kept as `unknown`; a `reason` over 500 characters is cut. An older control plane ignores the
+  field.
 - With `SH_FAILOVER=1`, a host that reports its shared root `stale` or `unreachable` is lost, even
   though it keeps reporting: its builds with no live worker are marked orphaned and move after the
   full `T_fence` from the mark (the report starts the wait, it does not shorten it). `recovering`
@@ -45,7 +46,11 @@ What clients should know:
 
 - Upgrade the hosts' bundle before the control plane. A host report without `freezeS` lacks a
   term, so every build that would fail over is `stuck: incomplete` until every shared host reports
-  it. That fails closed: no build moves, none moves early.
+  it. That fails closed: no build moves, none moves early. While the control plane rolls, keep one
+  replica or its `SH_FAILOVER` off: an older replica still waits 330 s and ignores `sharedRoot`.
+- The relay's liveness frame (`sbx:relay-liveness-v1`) is on the sandbox wire, not this API: a
+  worker that asks gets one every 5 s, and the welcome's `liveness_interval_ms` says so. Upgrade
+  every relay before setting a worker's `SH_RELAY_LIVENESS=1`.
 - A client that switches on `stuck` should show a value it does not know as it is.
 
 ## 1.65.0

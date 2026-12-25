@@ -76,6 +76,42 @@ Facts that shape the choice:
    `worker_restart` end with a new reason, `host_moved`. A drain keeps every file; a crash keeps
    files as of the lease's last end.
 
+### Amended (spec v0.14, 2026-12-25): host failover plan 4b
+
+Plan 4b closes the two safety gaps crash takeover left open, in the partition where a host keeps
+CephFS but loses both the relay and the control plane. What it decided, and why:
+
+- **A fence with storage in doubt force-unmounts the shared root.** A fence whose bounded flush
+  finished exits 75 and restarts as before. Any other (storage lost, a flush step that timed out, a
+  freeze) closes the host's start gate, calls `umount2(MNT_FORCE)` on the shared mount, files a
+  recovery request and exits 76, which systemd does not restart. The worker cuts, not the host
+  agent: the chain from a worker's exit to an agent's unmount has a latency nobody bounds, and a
+  worker stuck in D state never exits. A forced unmount aborts the client's requests and discards
+  its dirty pages, so a timed-out `syncfs` no longer leaves the kernel writing back after the move.
+  A live run (spec §9.4) showed it frees calls stuck in D state, even when it answers `EBUSY`.
+- **The host recovers the mount.** A path-activated unit in the host's mount namespace stops the
+  shared workers, waits for them, detaches the old mount, remounts it (from the operator's 0600
+  fstab file with `noshare`, so the key is in no argv, or from an outside provisioner's script) and
+  probes it before it opens the gate. Shared workers start only behind that gate. A fresh mount is
+  accepted by a write-and-fsync probe, not by a new device number: the run saw a freed number
+  reused at once.
+- **A worker that finds it was frozen fences at once, with no flush.** A 1 s ticker on
+  `CLOCK_BOOTTIME` that fires more than 5 s late means the process was stopped. `T_fence` adds that
+  6 s to the Ceph side, which takes the default from 330 s to 336 s; the target stays 220 s.
+- **A host's own `stale` or `unreachable` report starts a takeover.** Such a host can no longer write,
+  so its builds are orphaned though its agent keeps reporting. The report starts the full wait; it
+  does not shorten it. A move target must report its shared root `ok`.
+- **The relay sends a liveness frame to a worker that asks**, so a worker notices a dead relay in
+  15 s instead of 40. It is claimed in the takeover wait only by a worker that requires it
+  (`SH_RELAY_LIVENESS=1`), since what a worker enforces bounds the wait, not what it last saw. It is
+  off by default: at the default the Ceph side dominates, so it shortens no wait yet.
+
+What remains: bytes already handed to TCP before the cut, on an OSD path that stalled while the
+MDS path held, are a narrowed runbook warning rather than a term in `T_fence`; and a freeze of the
+worker process alone (a `SIGSTOP` or a debugger) leaves its VMs writing, so operators must never
+stop or trace a shared worker, and detecting it from the host is plan 4c's, with the maintenance
+drain. Status stays Proposed.
+
 ## Consequences
 
 - Users keep their sandboxes and files across host maintenance and crashes. A crash costs minutes
@@ -89,12 +125,11 @@ Facts that shape the choice:
   failover is on.
 - `T_fence` depends on the cluster's Ceph settings. Failover is off on a host that can't report them,
   or that reports blocklisting off.
-- Two open risks, until plan 4b, in one partition: a host that keeps CephFS but loses both the
-  relay and the control plane. Its kernel can keep writing back dirty pages after a `syncfs` that
-  timed out, and a host that froze and thaws into that partition before its Ceph session is
-  auto-closed self-fences only after the thaw, past the move. Either can write to a workspace
-  another host now serves, so a deployment where that partition is possible should not rely on
-  `SH_FAILOVER` (spec §6.4).
+- Two open risks until plan 4b, in one partition: a host that keeps CephFS but loses both the
+  relay and the control plane. Its kernel could keep writing back dirty pages after a `syncfs` that
+  timed out, and a host that froze and thawed into that partition self-fenced only after the thaw,
+  past the move. Plan 4b closes both (the amendment above, spec §6.4), leaving the narrowed
+  in-flight residual and the worker-only freeze.
 - The relay must be upgraded before the control plane's failover is turned on: only a relay with
   the 60 s live-lost drop makes a lapsed live marker mean the old worker stopped. Its live writes
   mark the ownership record, and a build without the mark does not move (`relay_too_old`). That
@@ -110,7 +145,7 @@ Facts that shape the choice:
 - **Rebuild templates on every host.** Each host would get a new build id and worker id, so failover
   would have to rewrite every sandbox record, and the hosts' builds could drift apart.
 - **Evict the dead client through Ceph.** The eviction would be immediate, so takeover would wait
-  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 220 s (330 s at the default),
+  only for the relay to declare the worker dead (about 30 s, its keepalive) instead of about 220 s (336 s at the default),
   but moca would need Ceph administrator credentials.
 - **Accept losing the page-cache window** (up to about 30 s of finished commands' writes on a
   crash). The measured fsync cost made durability cheap enough to take for per-Exec execs. For
