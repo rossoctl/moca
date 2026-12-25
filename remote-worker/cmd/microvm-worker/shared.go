@@ -3,20 +3,24 @@ package main
 // Shared-workspace mode (SH_WORKSPACE_SHARED=1, spec §6.3): SH_WORKSPACE_ROOT is on storage
 // other hosts can mount, and a host cut off from the relay may have its workspaces taken over.
 // So the worker writes shared state only while attached to a relay that checks ownership
-// epochs, and stops writing -- kills every VM, closes the pool, syncs the root, exits 75 --
+// epochs, and stops writing -- kills every VM, closes the pool, syncs the root, and exits 75,
+// or on storage in doubt cuts the shared mount, asks the host to recover it and exits 76 --
 // before another host can take over. selffence decides when; this file is what it does, and
 // the wiring main needs around it.
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	pb "github.com/rossoctl/moca/gen/go/sandbox/v1"
@@ -29,11 +33,21 @@ const (
 	// fenceExitCode is the self-fence's exit status: EX_TEMPFAIL, so a unit restart is told
 	// apart from a crash.
 	fenceExitCode = 75
+	// fenceRecoverExitCode is the fence's exit on storage in doubt, once the cut was entered and
+	// the recovery request filed. Nothing else exits 76: the unit's shared.conf drop-in
+	// (RestartPreventExitStatus=76) keeps systemd from restarting it, and the gate
+	// (ExecCondition on /run/sbx/shared/ok) keeps every other start out until recovery reopens it.
+	fenceRecoverExitCode = 76
 	// fenceCloseBound bounds each of the fence's steps that can wait on storage (the pool's
 	// Close, the root's syncfs): the fence proceeds to exit when it passes.
 	fenceCloseBound = 30 * time.Second
 	// defaultWelcomeBound is SH_WELCOME_SECONDS' default.
 	defaultWelcomeBound = 10 * time.Second
+	// defaultSharedStateDir is SH_SHARED_STATE_DIR's default: the host's shared-root state, the
+	// gate (ok) and the recovery requests, on tmpfs (sbx-shared-root.sh's SBX_SHARED_STATE).
+	defaultSharedStateDir = "/run/sbx/shared"
+	// defaultSandboxID is SANDBOX_ID's default.
+	defaultSandboxID = "sbx-microvm-1"
 )
 
 var errRelayUnchecked = errors.New("relay does not check ownership epochs; refusing to serve shared workspaces through it")
@@ -54,6 +68,11 @@ type sharedSettings struct {
 	// RequireLiveness (SH_RELAY_LIVENESS=1): a relay whose welcome offers no liveness frames is
 	// refused (onWelcome), so the worker always detects a silent relay in session.LivenessDeadline.
 	RequireLiveness bool
+	// StateDir (SH_SHARED_STATE_DIR, default defaultSharedStateDir) is where a fence with storage
+	// in doubt files recover-<WorkerID>; the host's sbx-shared-root.sh reads it there.
+	StateDir string
+	// WorkerID is SANDBOX_ID (main's default too), the request file's name.
+	WorkerID string
 }
 
 // sharedConfig reads the shared-mode settings and sets cfg.SharedWorkspaces. The durations are
@@ -81,6 +100,11 @@ func sharedConfig(get func(string) string, cfg *vmpool.Config) (sharedSettings, 
 		err = e
 	}
 	sh.RequireLiveness = req
+	sh.StateDir = env(get, "SH_SHARED_STATE_DIR", defaultSharedStateDir)
+	if !filepath.IsAbs(sh.StateDir) && err == nil {
+		err = fmt.Errorf("SH_SHARED_STATE_DIR=%q must be an absolute path", sh.StateDir)
+	}
+	sh.WorkerID = env(get, "SANDBOX_ID", defaultSandboxID)
 	switch v := get("SH_WORKSPACE_SHARED"); v {
 	case "", "0":
 	case "1":
@@ -92,6 +116,10 @@ func sharedConfig(get func(string) string, cfg *vmpool.Config) (sharedSettings, 
 	}
 	if err != nil || !sh.Shared {
 		return sh, err
+	}
+	// The request file is named by it, under StateDir.
+	if strings.ContainsAny(sh.WorkerID, "/\x00") || sh.WorkerID == "." || sh.WorkerID == ".." {
+		return sh, fmt.Errorf("SANDBOX_ID=%q cannot name a file (shared mode files recover-<SANDBOX_ID>)", sh.WorkerID)
 	}
 	if goos != "linux" {
 		return sh, fmt.Errorf("SH_WORKSPACE_SHARED=1 needs Linux: the jail bind-mounts workspace.img, "+
@@ -129,51 +157,154 @@ func onWelcome(pool vmpool.Pool, g *selffence.Guard, shared, requireLiveness boo
 	}
 }
 
-// fence is the guard's fence. It kills every VM first, on the trigger's goroutine, since
-// that waits for nothing; then, on its own goroutine so the trigger (an Exec's fsync, the
-// probe, a relay timer, the welcome hook) is never held, closes the pool and syncs the root,
-// each bounded by fenceCloseBound, and exits 75. Close is never called on the trigger's
-// goroutine: it waits for Execs in flight and for a running Adopt, either of which may be the
-// trigger, or hung on the storage that was lost. pool nil (a fence before vmpool.New) skips
-// the pool's steps; sharedRoot "" skips the syncfs.
-func fence(pool vmpool.Pool, sharedRoot string, after func(time.Duration, func()) selffence.Timer, exit func(int)) func(reason string) {
-	return func(reason string) {
-		log.Printf("microvm-worker: self-fence: %s", reason)
+// fenceOps is what a fence acts on besides the pool: seams for the tests.
+type fenceOps struct {
+	root  string      // the shared root, synced; "" skips the syncfs
+	mount sharedMount // cut on storage doubt when Cuttable
+	// cut is the forced unmount of a mount point (cutMount). It is entered and never waited on.
+	cut func(point string) error
+	// request files the recovery request (recoverRequest) with the fence's reason.
+	request func(reason string) error
+	// healthy is the guard's Healthy, nil = healthy: a storage loss latched while a relay-loss
+	// fence ran (a lease fsync in Close past its bound) makes it storage in doubt too.
+	healthy func() bool
+	after   func(time.Duration, func()) selffence.Timer
+	exit    func(int)
+}
+
+// fence is the guard's fence. It kills every VM first, on the trigger's goroutine, since that
+// waits for nothing; then, on its own goroutine so the trigger (an Exec's fsync, the probe, a
+// relay timer, the welcome hook) is never held, closes the pool and syncs the root, each bounded
+// by fenceCloseBound, and ends one of two ways (host failover §6.4, §6.7; plan 4b D5):
+//   - exit 75: a relay loss whose Close and syncfs both returned, the syncfs without an error, and
+//     no storage loss meanwhile. The storage was never in doubt; systemd restarts the worker.
+//   - exit 76: storage in doubt -- a storage loss (always: a probe, an fsync, Adopt), or a relay
+//     loss whose Close or syncfs passed its bound, or whose syncfs failed. The worker cuts the
+//     shared mount, files the recovery request, and exits; the unit's drop-in
+//     (RestartPreventExitStatus=76) and the gate keep it down until the host has recovered the
+//     mount.
+//
+// Close is never called on the trigger's goroutine: it waits for Execs in flight and for a
+// running Adopt, either of which may be the trigger, or hung on the storage that was lost.
+// pool nil (a fence before vmpool.New) skips the pool's steps.
+func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
+	return func(tr selffence.Trigger) {
+		log.Printf("microvm-worker: self-fence: %v", tr)
 		if pool != nil {
 			log.Printf("microvm-worker: self-fence: killed %d VM process group(s)", pool.Kill())
 		}
 		go func() {
+			var doubt []string
+			if tr.Kind != selffence.RelayLost {
+				doubt = append(doubt, tr.String())
+			}
 			if pool != nil {
-				bounded(after, "closing the pool", func() {
+				if !bounded(o.after, "closing the pool", func() {
 					if err := pool.Close(); err != nil {
 						log.Printf("microvm-worker: self-fence: close: %v", err)
 					}
-				})
+				}) {
+					doubt = append(doubt, fmt.Sprintf("closing the pool did not finish within %v", fenceCloseBound))
+				}
 			}
-			if sharedRoot != "" {
-				bounded(after, "syncfs of "+sharedRoot, func() {
-					if err := syncfs(sharedRoot); err != nil {
-						log.Printf("microvm-worker: self-fence: syncfs %s: %v", sharedRoot, err)
-					}
-				})
+			if o.root != "" {
+				var serr error
+				// serr is read only once the step has returned (bounded's done); syncfs is read
+				// here, not by a step that may outlive the fence.
+				doSync := syncfs
+				if !bounded(o.after, "syncfs of "+o.root, func() { serr = doSync(o.root) }) {
+					doubt = append(doubt, fmt.Sprintf("syncfs of %s did not finish within %v", o.root, fenceCloseBound))
+				} else if serr != nil {
+					log.Printf("microvm-worker: self-fence: syncfs %s: %v", o.root, serr)
+					doubt = append(doubt, fmt.Sprintf("syncfs of %s: %v", o.root, serr))
+				}
 			}
-			log.Printf("microvm-worker: self-fence: exiting %d", fenceExitCode)
-			exit(fenceExitCode)
+			if o.healthy != nil && !o.healthy() && tr.Kind == selffence.RelayLost {
+				doubt = append(doubt, "storage lost while the fence ran")
+			}
+			if len(doubt) == 0 {
+				log.Printf("microvm-worker: self-fence: flushed; exiting %d", fenceExitCode)
+				o.exit(fenceExitCode)
+				return
+			}
+			reason := strings.Join(doubt, "; ")
+			if tr.Kind == selffence.RelayLost {
+				reason = tr.String() + "; " + reason
+			}
+			storageInDoubt(o, reason)
 		}()
 	}
 }
 
-// bounded runs step on its own goroutine and returns when it does, or when fenceCloseBound
-// passes, leaving it running: a step hung on dead storage cannot be interrupted.
-func bounded(after func(time.Duration, func()) selffence.Timer, what string, step func()) {
+// storageInDoubt is the fence's end on storage doubt: enter the cut, file the request, exit 76.
+// The cut runs on its own goroutine and is never waited on: umount2 on a dead mount can block,
+// and the exit must not. It is entered before the exit. Whatever the cut answers changes
+// nothing: EBUSY, the usual answer while this worker's VMs and files hold the mount, still sent
+// the MNT_FORCE abort (plan 4b Task 8); the agent's recovery cuts again and detaches the rest.
+func storageInDoubt(o fenceOps, reason string) {
+	log.Printf("microvm-worker: self-fence: storage in doubt: %s", reason)
+	if o.mount.Cuttable {
+		entered := make(chan struct{})
+		go func() {
+			close(entered)
+			switch err := o.cut(o.mount.Point); {
+			case err == nil:
+				log.Printf("microvm-worker: self-fence: forced unmount of %s: unmounted", o.mount.Point)
+			case errors.Is(err, syscall.EBUSY):
+				log.Printf("microvm-worker: self-fence: forced unmount of %s: busy; the abort was sent", o.mount.Point)
+			default:
+				log.Printf("microvm-worker: self-fence: forced unmount of %s: %v", o.mount.Point, err)
+			}
+		}()
+		<-entered
+	} else {
+		log.Printf("microvm-worker: self-fence: %s (%s) is not cut here; the host's recovery cuts it", o.mount.Point, o.mount.FSType)
+	}
+	if err := o.request(reason); err != nil {
+		log.Printf("microvm-worker: self-fence: recovery request not filed: %v (the restart is still prevented)", err)
+	}
+	log.Printf("microvm-worker: self-fence: exiting %d", fenceRecoverExitCode)
+	o.exit(fenceRecoverExitCode)
+}
+
+// recoverRequest is the fence's request writer: dir/recover-<worker>, JSON {worker, reason, at}
+// (at in epoch seconds), the form sbx-shared-root.sh recover reads and sbx-shared-recover.path
+// fires on. dir is tmpfs (/run), so the write never blocks on the shared root.
+func recoverRequest(dir, worker string, now func() time.Time) func(reason string) error {
+	return func(reason string) error {
+		b, err := json.Marshal(struct {
+			Worker string `json:"worker"`
+			Reason string `json:"reason"`
+			At     int64  `json:"at"`
+		}{worker, reason, now().Unix()})
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(filepath.Join(dir, "recover-"+worker), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(append(b, '\n'))
+		return errors.Join(werr, f.Close())
+	}
+}
+
+// bounded runs step on its own goroutine and reports whether it returned before fenceCloseBound
+// passed; past the bound it is left running: a step hung on dead storage cannot be interrupted.
+func bounded(after func(time.Duration, func()) selffence.Timer, what string, step func()) bool {
 	done, expired := make(chan struct{}), make(chan struct{})
 	go func() { defer close(done); step() }()
 	t := after(fenceCloseBound, func() { close(expired) })
 	defer t.Stop()
 	select {
 	case <-done:
+		return true
 	case <-expired:
 		log.Printf("microvm-worker: self-fence: %s did not finish within %v; going on without it", what, fenceCloseBound)
+		return false
 	}
 }
 
@@ -181,11 +312,8 @@ func bounded(after func(time.Duration, func()) selffence.Timer, what string, ste
 // vmpool.New (spec order: WaitHealthy, RunProbes, then New). A fence with no pool yet only
 // syncs and exits, and the pool setPool hands over afterwards is killed at once.
 type lateFence struct {
-	root  string
-	after func(time.Duration, func()) selffence.Timer
-	exit  func(int)
-
 	mu    sync.Mutex
+	ops   fenceOps // its mount and healthy are set after the storage wait (setMount, setHealthy)
 	pool  vmpool.Pool
 	fired bool
 
@@ -194,17 +322,24 @@ type lateFence struct {
 	endFenced context.CancelFunc
 }
 
-func newLateFence(root string, after func(time.Duration, func()) selffence.Timer, exit func(int)) *lateFence {
-	l := &lateFence{root: root, after: after, exit: exit}
+func newLateFence(o fenceOps) *lateFence {
+	l := &lateFence{ops: o}
 	l.fenced, l.endFenced = context.WithCancel(context.Background())
 	return l
 }
+
+// setMount is the shared root's mount, found after the storage wait (before RunProbes, so before
+// any fence can fire).
+func (l *lateFence) setMount(m sharedMount) { l.mu.Lock(); l.ops.mount = m; l.mu.Unlock() }
+
+// setHealthy is the guard's Healthy, which exists only once the guard (built on l.fence) does.
+func (l *lateFence) setHealthy(h func() bool) { l.mu.Lock(); l.ops.healthy = h; l.mu.Unlock() }
 
 // errFenced is gate's refusal to dial once the fence has fired.
 var errFenced = errors.New("self-fence in progress; not attaching")
 
 // gate wraps serveOnce's dial so a fenced worker is not attached (final review M4): during
-// the fence's up to 2 x fenceCloseBound before exit 75, a re-attach would have the relay write
+// the fence's up to 2 x fenceCloseBound before its exit, a re-attach would have the relay write
 // presence and route work to a worker that is killing its VMs and will not serve it. The
 // stream open when the fence fires is ended, as the welcome bound ends one: by cancelling the
 // stream's own context.
@@ -246,14 +381,14 @@ var (
 // fatalf is log.Fatalf for a start-up step after the guard exists, until the pool has been
 // probed. Once the fence has fired it logs and blocks instead: the fence has killed the
 // launcher, so the step (Probe's restore, say) fails because of it, and exiting 1 here would
-// race the fence's exit 75 and usually win. Nil-safe: unshared there is no fence.
+// race the fence's exit 75 or 76 and usually win. Nil-safe: unshared there is no fence.
 func (l *lateFence) fatalf(format string, args ...any) {
 	if l != nil {
 		l.mu.Lock()
 		fired := l.fired
 		l.mu.Unlock()
 		if fired {
-			log.Printf(format+" (self-fence in progress; waiting for its exit %d)", append(args, fenceExitCode)...)
+			log.Printf(format+" (self-fence in progress; waiting for its exit)", args...)
 			blockForever()
 			return
 		}
@@ -261,19 +396,19 @@ func (l *lateFence) fatalf(format string, args ...any) {
 	fatalf(format, args...)
 }
 
-func (l *lateFence) fence(reason string) {
+func (l *lateFence) fence(tr selffence.Trigger) {
 	l.mu.Lock()
 	l.fired = true
-	p := l.pool
+	p, o := l.pool, l.ops
 	l.mu.Unlock()
 	l.endFenced()
-	fence(p, l.root, l.after, l.exit)(reason)
+	fence(p, o)(tr)
 }
 
 // shutdownGate is vmpool's OnStorageLost once graceful shutdown may have begun. Close's
 // shutdown bound can cut a healthy fsync, which vmpool reports as storage lost; after a
 // SIGTERM the process is exiting anyway, so that is logged rather than turned into a fence
-// and exit 75. A fence already running is unaffected.
+// and exit 76. A fence already running is unaffected.
 type shutdownGate struct {
 	lost func(reason string)
 	down atomic.Bool
@@ -449,14 +584,31 @@ func detach(ctx context.Context, g *selffence.Guard) {
 	}
 }
 
+// errNoSharedMount: the shared root is on no mount the worker can read from /proc/self/mountinfo.
+var errNoSharedMount = errors.New("cannot find the shared root's mount")
+
+// procMountinfo is the mount table findMount reads; a variable for a test.
+var procMountinfo = "/proc/self/mountinfo"
+
+// sharedMountOf is the mount that holds root, from procMountinfo.
+func sharedMountOf(root string) (sharedMount, error) {
+	f, err := os.Open(procMountinfo)
+	if err != nil {
+		return sharedMount{}, err
+	}
+	defer func() { _ = f.Close() }()
+	return findMount(f, root)
+}
+
 // realAfter is time.AfterFunc as a selffence.Timer.
 func realAfter(d time.Duration, f func()) selffence.Timer { return time.AfterFunc(d, f) }
 
 // startShared is main's shared-mode start-up, before vmpool.New and in this order: detach
 // the jail mounts a previous process left, so no bind mount of it still reaches the shared
-// root; wait until the root answers a probe; then probe it for the life of ctx. It returns
-// the guard and the fence the pool is handed to once New returns, or ctx.Err() when ctx
-// ends during the wait.
+// root; wait until the root answers a probe; find the mount that holds it (what a fence cuts);
+// then probe it for the life of ctx. It returns the guard and the fence the pool is handed to
+// once New returns, or ctx.Err() when ctx ends during the wait, or a mount it cannot place the
+// root on.
 func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostname string) (*selffence.Guard, *lateFence, error) {
 	n, err := vmpool.SweepJailMounts(chrootBase)
 	switch {
@@ -467,7 +619,13 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	case n > 0:
 		log.Printf("microvm-worker: jail mount sweep under %s: detached %d left by a previous process", chrootBase, n)
 	}
-	lf := newLateFence(root, realAfter, os.Exit)
+	lf := newLateFence(fenceOps{
+		root:    root,
+		cut:     cutMount,
+		request: recoverRequest(sh.StateDir, sh.WorkerID, time.Now),
+		after:   realAfter,
+		exit:    os.Exit,
+	})
 	g := selffence.New(selffence.Config{
 		SelfFenceAfter: sh.SelfFenceAfter,
 		ProbeEvery:     sh.ProbeEvery,
@@ -475,10 +633,18 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 		// fixed name, so it races with no other host.
 		ProbePath: filepath.Join(root, ".probe-"+hostname),
 	}, lf.fence)
+	lf.setHealthy(g.Healthy)
 	log.Printf("microvm-worker: shared workspace root %s: waiting for a storage probe to succeed", root)
 	if err := g.WaitHealthy(ctx); err != nil {
 		return nil, nil, err
 	}
+	// After the wait: the root has just answered, so resolving it does not hang on it.
+	mnt, err := sharedMountOf(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", errNoSharedMount, err)
+	}
+	log.Printf("microvm-worker: %s", mnt.describe(root))
+	lf.setMount(mnt)
 	go g.RunProbes(ctx)
 	return g, lf, nil
 }

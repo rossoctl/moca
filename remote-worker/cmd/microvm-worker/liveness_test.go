@@ -219,7 +219,7 @@ func wiredAttach(t *testing.T, sh sharedSettings, p *fakePool, a *fakeAfter) (*f
 	t.Helper()
 	g, _ := guardOn(&fakeAfter{})
 	f := &attachFake{opened: make(chan struct{}, 1)}
-	w := wireAttach(sh, p, g, newLateFence("", a.after, func(int) {}), a.after, f.dial)
+	w := wireAttach(sh, p, g, newLateFence(fenceOps{after: a.after, exit: func(int) {}}), a.after, f.dial)
 	sess := session.New(session.Config{
 		SandboxID: "sbx-1", OnWelcome: w.onWelcome, Liveness: w.liveness, OnFrame: w.onFrame, Serving: w.serving,
 	}, &countRunner{})

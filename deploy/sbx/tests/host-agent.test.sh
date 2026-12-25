@@ -175,8 +175,13 @@ list-units)
     printf '%s loaded active running worker\n' "$u"
   done
   ;;
-# start-skipped-<unit>: the start succeeds and the unit stays inactive (its ExecCondition said no).
-start) [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1; [[ -f "$MOCK_STATE/start-skipped-$2" ]] || touch "$MOCK_STATE/active-$2" ;;
+# start-skipped-<unit>: the start succeeds and the unit stays inactive (its ExecCondition said no);
+# start-exited-<unit>: it succeeds, ran, and the unit has exited already (inactive, conditions met).
+start)
+  [[ ! -f "$MOCK_STATE/fail-start-$2" ]] || exit 1
+  [[ -f "$MOCK_STATE/start-skipped-$2" || -f "$MOCK_STATE/start-exited-$2" ]] || touch "$MOCK_STATE/active-$2" ;;
+# show -p ConditionResult --value UNIT: no only for a start its conditions skipped.
+show) if [[ "$*" == *ConditionResult* && -f "$MOCK_STATE/start-skipped-${!#}" ]]; then echo no; elif [[ "$*" == *ConditionResult* ]]; then echo yes; fi ;;
 stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
@@ -1008,7 +1013,8 @@ list-units)
   ;;
 start)
   [[ " $* " != *" --wait "* && " $* " != *" --block "* ]] || sleep 40
-  [[ -f "$MOCK_STATE/start-skipped-${!#}" ]] || touch "$MOCK_STATE/active-${!#}" ;;
+  [[ -f "$MOCK_STATE/start-skipped-${!#}" || -f "$MOCK_STATE/start-exited-${!#}" ]] || touch "$MOCK_STATE/active-${!#}" ;;
+show) if [[ "$*" == *ConditionResult* && -f "$MOCK_STATE/start-skipped-${!#}" ]]; then echo no; elif [[ "$*" == *ConditionResult* ]]; then echo yes; fi ;;
 stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
 esac
 MOCK
@@ -2312,7 +2318,15 @@ swo || fail 'the skipped start run failed'
 ! grep -q '"agent":"started","worker":"sbx_gs1"' "$TMP/out" && ! jq -e 'select(.buildId == "sha256:gs1")' "$TMP/state/worker-reports" >/dev/null 2>&1 ||
   fail 'a start its gate skipped was reported attached'
 grep '"agent":"held"' "$TMP/out" | jq -e '.workers == ["sbx_gs1"]' >/dev/null || fail "a start its gate skipped is not held: $(cat "$TMP/out")"
-rm -f "$TMP/state/start-skipped-sbx-worker@sbx_gs1.service" "$TMP/shared-state/.agent-held"
+grep -qxF 'systemctl show -p ConditionResult --value sbx-worker@sbx_gs1.service' "$MOCK_LOG" || fail 'the skip was not read from ConditionResult'
+rm -f "$TMP/state/start-skipped-sbx-worker@sbx_gs1.service" "$TMP/shared-state/.agent-held" "$TMP/state/worker-reports"
+# A start that ran and whose worker has exited already (inactive, its conditions met: a crash, or a
+# fence's exit) is a start, not a skip: reported attached, not held.
+touch "$TMP/state/start-exited-sbx-worker@sbx_gs1.service"
+swo || fail 'the exited start run failed'
+grep -q '"agent":"started","worker":"sbx_gs1"' "$TMP/out" || fail "a start that ran and exited was not reported started: $(cat "$TMP/out")"
+! grep -q '"agent":"held"' "$TMP/out" || fail "a start that ran and exited was held as a skip: $(cat "$TMP/out")"
+rm -f "$TMP/state/start-exited-sbx-worker@sbx_gs1.service" "$TMP/state/active-sbx-worker@sbx_gs1.service"
 printf '{"state":"stale","since":11,"reason":"recovery_stuck"}\n' >"$TMP/state/shared-status"
 # Any value but empty or 0 is shared (the janitor's fail-safe rule).
 sed 's/^SH_WORKSPACE_SHARED=1$/SH_WORKSPACE_SHARED=yes/' "$TMP/workers/sbx_gs1.env" >"$TMP/gs1.env" && mv "$TMP/gs1.env" "$TMP/workers/sbx_gs1.env"

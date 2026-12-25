@@ -25,7 +25,7 @@
 #      are stopped: nothing stopped them writing. Nothing mounted (the worker's own cut unmounted
 #      it, or a local filesystem holds SBX_SHARED): no cut;
 #   3. stop the writers, without blocking: every shared worker (its env file in
-#      $SBX_ENV_DIR/workers says SH_WORKSPACE_SHARED=1), and sbx-host-agent.service when a --once run
+#      $SBX_ENV_DIR/workers has SH_WORKSPACE_SHARED neither empty nor 0, the agent's rule), and sbx-host-agent.service when a --once run
 #      holds $SBX_SRV/.dist.lock (its publish writes the shared root);
 #   4. wait up to SBX_SHARED_STALE_S (default 60, 1-600) by the clock for their cgroups (the
 #      worker's slice sbx.slice/sbx-<id>.slice, which holds its VMs too) to say `populated 0`. The wait
@@ -283,13 +283,14 @@ GATE_ON_REFUSE=''
 
 # The shared workers: one id a line.
 shared_workers() {
-  local f id
+  local f id v
   for f in "$ENV_DIR"/workers/*.env; do
     [[ -f "$f" ]] || continue
     id="${f##*/}"
     id="${id%.env}"
     [[ "$id" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    [[ "$(env_value SH_WORKSPACE_SHARED "$f")" == 1 ]] && printf '%s\n' "$id"
+    v="$(env_value SH_WORKSPACE_SHARED "$f")"
+    [[ -n "$v" && "$v" != 0 ]] && printf '%s\n' "$id"
   done
   return 0
 }

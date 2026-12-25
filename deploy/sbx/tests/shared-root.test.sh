@@ -245,8 +245,14 @@ requests_left() { local f n=0; for f in "$SBX_SHARED_STATE"/recover-*; do [[ ! -
 setup
 echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"
 printf '{"worker":"w2","reason":"fsync bound","at":2}' >"$SBX_SHARED_STATE/recover-w2"
+# Shared is the agent's rule: SH_WORKSPACE_SHARED neither empty nor 0. w4's yes is stopped, w5's 0 not.
+printf 'SH_WORKSPACE_SHARED=yes\n' >"$SBX_ENV_DIR/workers/w4.env"
+printf 'SH_WORKSPACE_SHARED=0\n' >"$SBX_ENV_DIR/workers/w5.env"
 sr recover || fail "recover exited $?"
 [[ "$(state)" == ok ]] || fail "a full recovery did not reach ok: $(state)"
+grep -qxF 'systemctl stop --no-block sbx-worker@w4.service' "$MOCK_LOG" || fail "SH_WORKSPACE_SHARED=yes was not stopped as shared: $(cat "$MOCK_LOG")"
+! grep -q 'sbx-worker@w5' "$MOCK_LOG" || fail 'SH_WORKSPACE_SHARED=0 was stopped'
+rm -f "$SBX_ENV_DIR/workers/w4.env" "$SBX_ENV_DIR/workers/w5.env"
 cut="$(line_of "umount -f $MP")"
 [[ -n "$cut" ]] || fail "no umount -f of the mount point: $(cat "$MOCK_LOG")"
 stop1="$(line_of 'systemctl stop')"

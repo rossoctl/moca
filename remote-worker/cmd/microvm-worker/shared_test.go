@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -109,9 +114,9 @@ func (p *fakePool) callList() []string {
 func guardOn(a *fakeAfter) (*selffence.Guard, func() []string) {
 	var mu sync.Mutex
 	var reasons []string
-	g := selffence.New(selffence.Config{AfterFunc: a.after}, func(r string) {
+	g := selffence.New(selffence.Config{AfterFunc: a.after}, func(tr selffence.Trigger) {
 		mu.Lock()
-		reasons = append(reasons, r)
+		reasons = append(reasons, tr.Detail)
 		mu.Unlock()
 	})
 	return g, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), reasons...) }
@@ -391,65 +396,302 @@ func TestAdoptFailureThroughTheWatchFences(t *testing.T) {
 	}
 }
 
-func TestFenceClosesThenExits75(t *testing.T) {
-	a := &fakeAfter{}
-	p := &fakePool{}
-	exited := make(chan int, 1)
-	fence(p, "", a.after, func(c int) { exited <- c })("x")
-	if c := <-exited; c != 75 {
-		t.Fatalf("exit(%d), want 75", c)
-	}
-	if got := p.callList(); len(got) != 2 || got[0] != "kill" || got[1] != "close" {
-		t.Fatalf("pool calls = %q, want kill then close", got)
-	}
+// fenceRig is a fence's fakes. The cut and the request record into the pool's call list, so the
+// order of kill, close, cut and request is one list; syncfs is the package variable, swapped.
+type fenceRig struct {
+	a       *fakeAfter
+	p       *fakePool
+	exited  chan int
+	cutIn   chan string   // told of each cut entered, with its point
+	cutHold chan struct{} // nil: the cut returns at once
+	cutErr  error
+	reasons chan string // each request's reason
+	reqErr  error
+	healthy atomic.Bool
+}
 
-	// Close blocking: the call returns at once, and firing the bound still reaches exit(75).
-	a2 := &fakeAfter{armed: make(chan struct{}, 4)}
-	p2 := &fakePool{closeHold: make(chan struct{})}
-	defer close(p2.closeHold)
-	exited2 := make(chan int, 1)
-	fence(p2, "", a2.after, func(c int) { exited2 <- c })("relay lost")
-	// fence has returned, with Close still running; its bound is armed on the fence's own
-	// goroutine.
-	<-a2.armed
-	if a2.timers[0].d != fenceCloseBound {
-		t.Fatalf("bound = %v, want fenceCloseBound", a2.timers[0].d)
+func newFenceRig(t *testing.T) *fenceRig {
+	r := &fenceRig{
+		a: &fakeAfter{armed: make(chan struct{}, 8)}, p: &fakePool{}, exited: make(chan int, 1),
+		cutIn: make(chan string, 1), reasons: make(chan string, 1),
 	}
-	select {
-	case c := <-exited2:
-		t.Fatalf("exit(%d) before the bound, with Close still running", c)
-	default:
-	}
-	a2.fire(0)
-	if c := <-exited2; c != 75 {
-		t.Fatalf("exit(%d), want 75", c)
-	}
-	if got := p2.callList(); len(got) == 0 || got[0] != "kill" {
-		t.Fatalf("pool calls = %q, want kill first", got)
+	r.healthy.Store(true)
+	prev := syncfs
+	syncfs = func(string) error { return nil }
+	t.Cleanup(func() { syncfs = prev })
+	return r
+}
+
+func (r *fenceRig) ops(root string, cuttable bool) fenceOps {
+	return fenceOps{
+		root:  root,
+		mount: sharedMount{Point: "/srv/cx", FSType: "ceph", Cuttable: cuttable},
+		cut: func(point string) error {
+			r.p.record("cut " + point)
+			r.cutIn <- point
+			if r.cutHold != nil {
+				<-r.cutHold
+			}
+			return r.cutErr
+		},
+		request: func(reason string) error {
+			r.p.record("request")
+			r.reasons <- reason
+			return r.reqErr
+		},
+		healthy: r.healthy.Load,
+		after:   r.a.after,
+		exit:    func(c int) { r.exited <- c },
 	}
 }
 
-// TestFenceSyncsTheRootWithinItsBound: after Close, syncfs runs on the shared root, and a
-// syncfs hung on dead storage is cut by the same bound.
-func TestFenceSyncsTheRootWithinItsBound(t *testing.T) {
-	synced, hold := make(chan string, 1), make(chan struct{})
-	defer close(hold)
-	prev := syncfs
-	syncfs = func(root string) error { synced <- root; <-hold; return nil }
-	t.Cleanup(func() { syncfs = prev })
+var (
+	relayLost   = selffence.Trigger{Kind: selffence.RelayLost, Detail: "relay lost for 1m0s"}
+	storageLost = selffence.Trigger{Kind: selffence.StorageLost, Detail: "storage probe: EIO"}
+)
 
-	a := &fakeAfter{armed: make(chan struct{}, 4)}
-	p := &fakePool{}
-	exited := make(chan int, 1)
-	fence(p, "/srv/shared", a.after, func(c int) { exited <- c })("storage probe: EIO")
-	<-a.armed // Close's bound
-	<-a.armed // syncfs's bound, armed once Close returned
-	if root := <-synced; root != "/srv/shared" {
+// A relay loss whose two bounded steps both return is a clean flush: exit 75, as before, with
+// no cut and no request (one worker's relay loss never takes the host's mount down).
+func TestFenceRelayLossFlushedExits75(t *testing.T) {
+	r := newFenceRig(t)
+	synced := make(chan string, 1)
+	syncfs = func(root string) error { synced <- root; return nil }
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(relayLost)
+	if c := <-r.exited; c != fenceExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceExitCode)
+	}
+	if root := <-synced; root != "/srv/cx/workspaces/w1" {
 		t.Fatalf("syncfs(%q), want the shared root", root)
 	}
-	a.fire(1)
-	if c := <-exited; c != 75 {
-		t.Fatalf("exit(%d), want 75", c)
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close"}) {
+		t.Fatalf("calls = %q, want kill then close, and no cut or request", got)
+	}
+}
+
+// Close blocking: the fence returns at once (the trigger is never held), Close's bound is
+// fenceCloseBound, and its expiry is storage in doubt: cut, request, exit 76.
+func TestFenceCloseBoundExits76(t *testing.T) {
+	r := newFenceRig(t)
+	r.p.closeHold = make(chan struct{})
+	defer close(r.p.closeHold)
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(relayLost)
+	<-r.a.armed
+	if d := r.a.timer(0).d; d != fenceCloseBound {
+		t.Fatalf("bound = %v, want fenceCloseBound", d)
+	}
+	select {
+	case c := <-r.exited:
+		t.Fatalf("exit(%d) before the bound, with Close still running", c)
+	default:
+	}
+	r.a.fire(0)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if reason := <-r.reasons; !strings.Contains(reason, "relay lost for 1m0s") || !strings.Contains(reason, "closing the pool did not finish") {
+		t.Fatalf("request reason %q, want the trigger and the step that timed out", reason)
+	}
+}
+
+// A relay loss whose syncfs passes its bound leaves the kernel writing back (spec §6.4's first
+// open risk): the fence enters the cut before it exits, files the request and exits 76.
+func TestFenceSyncfsBoundCutsAndExits76(t *testing.T) {
+	r := newFenceRig(t)
+	hold := make(chan struct{})
+	defer close(hold)
+	syncfs = func(string) error { <-hold; return nil }
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(relayLost)
+	<-r.a.armed // Close's bound
+	<-r.a.armed // syncfs's
+	r.a.fire(1)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "cut /srv/cx", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, the cut entered, then the request", got)
+	}
+	if reason := <-r.reasons; !strings.Contains(reason, "syncfs of /srv/cx/workspaces/w1 did not finish") {
+		t.Fatalf("request reason %q, want the syncfs that timed out", reason)
+	}
+}
+
+// A syncfs that answers with an error, or storage lost while the fence ran (a lease's fsync in
+// Close passing its bound latches the guard), is storage in doubt too: never a clean 75.
+func TestFenceRelayLossWithStorageDoubtExits76(t *testing.T) {
+	r := newFenceRig(t)
+	syncfs = func(string) error { return errors.New("EIO") }
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(relayLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("syncfs error: exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if reason := <-r.reasons; !strings.Contains(reason, "syncfs of /srv/cx/workspaces/w1: EIO") {
+		t.Fatalf("request reason %q", reason)
+	}
+
+	r = newFenceRig(t)
+	r.healthy.Store(false)
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(relayLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("storage lost during the fence: exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if reason := <-r.reasons; !strings.Contains(reason, "storage lost while the fence ran") {
+		t.Fatalf("request reason %q", reason)
+	}
+}
+
+// A storage loss runs the same bounded steps (a lease's data may still land), then always cuts,
+// requests and exits 76.
+func TestFenceStorageLossCutsAndExits76(t *testing.T) {
+	r := newFenceRig(t)
+	r.healthy.Store(false) // the guard latched it before fencing
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "cut /srv/cx", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, cut, request", got)
+	}
+	if p := <-r.cutIn; p != "/srv/cx" {
+		t.Fatalf("cut(%q), want the mount point", p)
+	}
+	if reason := <-r.reasons; reason != "storage lost: storage probe: EIO" {
+		t.Fatalf("request reason %q", reason)
+	}
+}
+
+// The cut is entered and never waited on: a cut held in the kernel does not delay the exit, and
+// one that answers EBUSY (the worker's own VMs and files hold the mount: Task 8) is the abort sent,
+// not a failure that changes anything.
+func TestFenceNeverWaitsForTheCut(t *testing.T) {
+	r := newFenceRig(t)
+	r.cutHold = make(chan struct{})
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
+	<-r.cutIn
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d) with the cut held, want %d", c, fenceRecoverExitCode)
+	}
+	close(r.cutHold)
+
+	for _, cerr := range []error{syscall.EBUSY, errors.New("EINVAL")} {
+		r = newFenceRig(t)
+		r.cutErr = cerr
+		fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
+		if c := <-r.exited; c != fenceRecoverExitCode {
+			t.Fatalf("cut answering %v: exit(%d), want %d", cerr, c, fenceRecoverExitCode)
+		}
+		if got := r.p.callList(); !slices.Contains(got, "request") {
+			t.Fatalf("cut answering %v: no request (%q)", cerr, got)
+		}
+	}
+}
+
+// A mount the worker does not cut (not ceph or nfs, or /): the request is still filed and the
+// exit is still 76; recovery's own umount -f is the cut.
+func TestFenceUncuttableMountRequestsWithoutCut(t *testing.T) {
+	r := newFenceRig(t)
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", false))(storageLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, request and no cut", got)
+	}
+}
+
+// A request that cannot be written is logged and the exit is still 76: the restart is prevented
+// (RestartPreventExitStatus=76), and the agent's check finds a closed gate with no worker left.
+func TestFenceRequestFailureStillExits76(t *testing.T) {
+	r := newFenceRig(t)
+	r.reqErr = errors.New("ENOSPC")
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+}
+
+// TestFenceOutcomeByTrigger: what each way a shared worker learns of trouble ends in, on the guard
+// and the fence as startShared wires them.
+//   - The stream ended, by the liveness watch (errLivenessLost), the gRPC keepalive (Unavailable)
+//     or the relay: main's loop calls detach whatever the error, and T_self ends in RelayLost. With
+//     the flush done that is 75: the storage was never in doubt.
+//   - A failed storage probe, and an end-of-Exec fsync that failed or passed its bound (vmpool's
+//     OnStorageLost, through the shutdown gate; a late success is dropped there, never trusted):
+//     StorageLost, 76.
+//   - A relay loss whose syncfs passed its bound: 76 (TestFenceSyncfsBoundCutsAndExits76).
+func TestFenceOutcomeByTrigger(t *testing.T) {
+	wired := func(t *testing.T, probe func(string) error) (*fenceRig, *selffence.Guard) {
+		r := newFenceRig(t)
+		lf := newLateFence(r.ops("/srv/cx/workspaces/w1", true))
+		lf.setPool(r.p)
+		g := selffence.New(selffence.Config{AfterFunc: r.a.after, ProbePath: "/srv/cx/workspaces/w1/.probe-h", Probe: probe}, lf.fence)
+		lf.setHealthy(g.Healthy)
+		return r, g
+	}
+	t.Run("stream ended (errLivenessLost, keepalive): 75", func(t *testing.T) {
+		r, g := wired(t, nil)
+		g.Attached()
+		detach(context.Background(), g)
+		<-r.a.armed
+		r.a.fire(0) // T_self
+		if c := <-r.exited; c != fenceExitCode {
+			t.Fatalf("exit(%d), want %d", c, fenceExitCode)
+		}
+		if slices.Contains(r.p.callList(), "request") {
+			t.Fatal("a clean relay loss filed a recovery request")
+		}
+	})
+	t.Run("failed storage probe: 76", func(t *testing.T) {
+		r, g := wired(t, func(string) error { return errors.New("EIO") })
+		go g.RunProbes(context.Background())
+		if c := <-r.exited; c != fenceRecoverExitCode {
+			t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+		}
+	})
+	t.Run("end-of-Exec fsync past its bound: 76", func(t *testing.T) {
+		r, g := wired(t, nil)
+		s := &shutdownGate{lost: g.StorageLost}
+		s.storageLost("fsync /srv/cx/workspaces/w1/k/workspace.img: timeout after 30s")
+		if c := <-r.exited; c != fenceRecoverExitCode {
+			t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+		}
+		if reason := <-r.reasons; !strings.Contains(reason, "timeout after 30s") {
+			t.Fatalf("request reason %q", reason)
+		}
+	})
+}
+
+// TestRecoverRequestFile: SH_SHARED_STATE_DIR/recover-<SANDBOX_ID>, {worker, reason, at} as
+// sbx-shared-root.sh reads it, replacing an older request of the same worker.
+func TestRecoverRequestFile(t *testing.T) {
+	dir := t.TempDir()
+	req := recoverRequest(dir, "sbx_w1", func() time.Time { return time.Unix(1766700000, 0) })
+	if err := os.WriteFile(filepath.Join(dir, "recover-sbx_w1"), []byte(strings.Repeat("x", 200)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := req("storage lost: storage probe: EIO"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "recover-sbx_w1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Worker string `json:"worker"`
+		Reason string `json:"reason"`
+		At     int64  `json:"at"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("request %q does not parse: %v", b, err)
+	}
+	if got.Worker != "sbx_w1" || got.Reason != "storage lost: storage probe: EIO" || got.At != 1766700000 {
+		t.Fatalf("request = %+v", got)
+	}
+	// A state directory not there yet (the agent has not run since boot) is made.
+	if err := recoverRequest(filepath.Join(dir, "new"), "sbx_w1", time.Now)("x"); err != nil {
+		t.Fatalf("request into a missing directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new", "recover-sbx_w1")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -457,12 +699,11 @@ func TestFenceSyncsTheRootWithinItsBound(t *testing.T) {
 // fence can run with no pool. It exits without one, and a pool that New hands over afterwards
 // is killed at once.
 func TestFenceBeforeThePoolExistsKillsItOnArrival(t *testing.T) {
-	a := &fakeAfter{}
-	exited := make(chan int, 1)
-	lf := newLateFence("", a.after, func(c int) { exited <- c })
-	lf.fence("storage probe: EIO")
-	if c := <-exited; c != 75 {
-		t.Fatalf("exit(%d), want 75", c)
+	r := newFenceRig(t)
+	lf := newLateFence(r.ops("", true))
+	lf.fence(storageLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
 	p := &fakePool{}
 	lf.setPool(p)
@@ -470,17 +711,19 @@ func TestFenceBeforeThePoolExistsKillsItOnArrival(t *testing.T) {
 		t.Fatalf("pool calls after a fence that ran first = %q, want kill", got)
 	}
 
-	// The ordinary order: the pool is set first, and the fence uses it.
-	lf2 := newLateFence("", a.after, func(c int) { exited <- c })
-	p2 := &fakePool{}
-	lf2.setPool(p2)
-	if got := p2.callList(); len(got) != 0 {
+	// The ordinary order: the pool is set first, and the fence uses it; the mount set after the
+	// storage wait is the one cut.
+	r2 := newFenceRig(t)
+	lf2 := newLateFence(r2.ops("", false))
+	lf2.setPool(r2.p)
+	lf2.setMount(sharedMount{Point: "/srv/other", FSType: "nfs4", Cuttable: true})
+	if got := r2.p.callList(); len(got) != 0 {
 		t.Fatalf("setPool before any fence called %q", got)
 	}
-	lf2.fence("relay lost")
-	<-exited
-	if got := p2.callList(); len(got) != 2 || got[0] != "kill" || got[1] != "close" {
-		t.Fatalf("pool calls = %q, want kill then close", got)
+	lf2.fence(storageLost)
+	<-r2.exited
+	if got := r2.p.callList(); !slices.Equal(got, []string{"kill", "close", "cut /srv/other", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, the set mount cut, request", got)
 	}
 }
 
@@ -523,9 +766,14 @@ func TestSharedEnvReadsSettings(t *testing.T) {
 		"SH_STORAGE_PROBE_SECONDS":     "5",
 		"SH_EXEC_FSYNC_SECONDS":        "20",
 		"SH_WELCOME_SECONDS":           "7",
+		"SH_SHARED_STATE_DIR":          "/tmp/sbx-shared",
+		"SANDBOX_ID":                   "sbx_w1",
 	})
 	if err != nil {
 		t.Fatalf("shared settings: %v", err)
+	}
+	if sh.StateDir != "/tmp/sbx-shared" || sh.WorkerID != "sbx_w1" {
+		t.Fatalf("state dir %q, worker %q; want /tmp/sbx-shared and sbx_w1", sh.StateDir, sh.WorkerID)
 	}
 	if !sh.Shared || !cfg.SharedWorkspaces {
 		t.Fatalf("SH_WORKSPACE_SHARED=1: settings %+v, cfg.SharedWorkspaces=%v", sh, cfg.SharedWorkspaces)
@@ -550,6 +798,9 @@ func TestSharedEnvReadsSettings(t *testing.T) {
 		sh.WelcomeBound != 10*time.Second {
 		t.Fatalf("defaults %+v, exec fsync %v; want 60s/10s/30s/10s", sh, n.ExecFsyncTimeout)
 	}
+	if sh.StateDir != "/run/sbx/shared" || sh.WorkerID != "sbx-microvm-1" {
+		t.Fatalf("default state dir %q, worker %q; want /run/sbx/shared and main's SANDBOX_ID default", sh.StateDir, sh.WorkerID)
+	}
 
 	if _, _, err := read(map[string]string{"SH_WORKSPACE_SHARED": "1", "SH_VMM": "cloud-hypervisor"}); err == nil {
 		t.Fatal("SH_WORKSPACE_SHARED=1 with SH_VMM=cloud-hypervisor was accepted")
@@ -560,6 +811,8 @@ func TestSharedEnvReadsSettings(t *testing.T) {
 		{"SH_STORAGE_PROBE_SECONDS": "x"},
 		{"SH_WELCOME_SECONDS": "-1"},
 		{"SH_WELCOME_SECONDS": "9223372037"},
+		{"SH_SHARED_STATE_DIR": "run/sbx/shared"},
+		{"SH_WORKSPACE_SHARED": "1", "SANDBOX_ID": "../w"},
 	} {
 		if _, _, err := read(bad); err == nil {
 			t.Fatalf("%v was accepted", bad)
@@ -592,14 +845,14 @@ func TestStartupFailureAfterAFenceWaitsForTheFence(t *testing.T) {
 	if fataled != 1 || blocked != 0 {
 		t.Fatalf("no shared fence: fatal=%d block=%d, want a fatal", fataled, blocked)
 	}
-	exited := make(chan int, 1)
-	lf := newLateFence("", (&fakeAfter{}).after, func(c int) { exited <- c })
+	r := newFenceRig(t)
+	lf := newLateFence(r.ops("", true))
 	lf.fatalf("microvm-worker: %v", errors.New("probe"))
 	if fataled != 2 || blocked != 0 {
 		t.Fatalf("unfired fence: fatal=%d block=%d, want a fatal", fataled, blocked)
 	}
-	lf.fence("storage probe: EIO")
-	<-exited
+	lf.fence(storageLost)
+	<-r.exited
 	lf.fatalf("microvm-worker: %v", errors.New("probe: launcher killed"))
 	if fataled != 2 || blocked != 1 {
 		t.Fatalf("fired fence: fatal=%d block=%d, want a block", fataled, blocked)
@@ -731,9 +984,8 @@ func TestReattachWithoutWelcomeServesNothing(t *testing.T) {
 // TestFenceStopsTheDialLoop (final review M4): the fence ends the attach open when it fires,
 // and no later pass of the loop dials: a fenced worker never looks live to a relay again.
 func TestFenceStopsTheDialLoop(t *testing.T) {
-	a := &fakeAfter{}
-	exited := make(chan int, 1)
-	lf := newLateFence("", a.after, func(c int) { exited <- c })
+	r := newFenceRig(t)
+	lf := newLateFence(r.ops("", true))
 	f := &attachFake{opened: make(chan struct{}, 1)}
 	token := func() (string, error) { return "t", nil }
 	done := make(chan error, 1)
@@ -745,11 +997,11 @@ func TestFenceStopsTheDialLoop(t *testing.T) {
 		done <- err
 	}()
 	<-f.opened
-	lf.fence("relay lost")
+	lf.fence(relayLost)
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("attach open at the fence ended with %v, want its context cancelled", err)
 	}
-	<-exited
+	<-r.exited
 	_, err, _ := serveOnce(context.Background(), token, lf.gate(f.dial), func(context.Context, pb.SandboxWorker_AttachClient) error {
 		t.Fatal("served a stream after the fence")
 		return nil

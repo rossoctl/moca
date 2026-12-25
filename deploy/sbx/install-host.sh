@@ -338,8 +338,10 @@ record() { mkdir -p "$SBX_ENV_DIR"; touch "$SBX_ENV_DIR/manifest"; grep -qxF "$1
 # start, its own auto-restart included, while a unit whose restart is queued counts as activating and
 # skips its Condition= lines (systemd v254+), so a worker that exits 75 or crashes behind a closed
 # gate would be back 5 s later. An ExecCondition that exits 1 skips the start: the unit is inactive,
-# neither failed nor restarted, and StartLimitBurst is not charged. /usr/bin/test is coreutils' (the
-# units name every binary by its absolute path).
+# neither failed nor restarted. The skip does charge StartLimitBurst (systemd tests the start limit
+# before ExecCondition runs), so a worker whose start is tried behind a closed gate 5 times in 300 s
+# lands in start-limit-hit; the agent never tries one while it reads the gate closed (gate_holds).
+# /usr/bin/test is coreutils' (the units name every binary by its absolute path).
 write_gate_dropin() {
   local d="$SBX_UNIT_DIR/sbx-worker@$1.service.d"
   install -d -m 0755 "$d"
@@ -1758,15 +1760,17 @@ install_host_agent() {
   install -m 0755 "$SCRIPT_DIR/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
   record "host-agent $SBX_LIBEXEC_DIR/sbx-shared-root.sh"
   # The start gate for the shared workers installed before it (an install without the script wrote
-  # none): each worker the manifest lists whose env file says SH_WORKSPACE_SHARED=1. The daemon-reload
-  # below loads it; it gates from the worker's next start, which this does not force.
-  local wenv wid
+  # none): each worker the manifest lists whose env file's SH_WORKSPACE_SHARED is neither empty nor 0
+  # (the agent's and --check's rule, the janitor's fail-safe one). The daemon-reload below loads it;
+  # it gates from the worker's next start, which this does not force.
+  local wenv wid wsh
   for wenv in "$SBX_ENV_DIR"/workers/*.env; do
     [[ -f "$wenv" ]] || continue
     wid="${wenv##*/}"; wid="${wid%.env}"
     [[ "$wid" =~ ^[A-Za-z0-9_]+$ ]] || continue
     grep -q "^worker sbx-worker@$wid " "$SBX_ENV_DIR/manifest" 2>/dev/null || continue
-    grep -qx 'SH_WORKSPACE_SHARED=1' "$wenv" || continue
+    wsh="$(env_value SH_WORKSPACE_SHARED "$wenv")"
+    [[ -n "$wsh" && "$wsh" != 0 ]] || continue
     # Written again when there (the current text); said when new.
     if [[ -f "$SBX_UNIT_DIR/sbx-worker@$wid.service.d/shared.conf" ]]; then write_gate_dropin "$wid"; continue; fi
     write_gate_dropin "$wid"

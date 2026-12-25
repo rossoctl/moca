@@ -1076,8 +1076,8 @@ func main() {
 	})
 	// Unshared, the guard is never attached and vmpool never reports storage lost, so its
 	// fence cannot run; it only answers StorageHealthy, true.
-	g := selffence.New(selffence.Config{}, func(reason string) {
-		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %s", reason)
+	g := selffence.New(selffence.Config{}, func(tr selffence.Trigger) {
+		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %v", tr)
 	})
 	var lf *lateFence
 	// The hostname names this host's storage probe (shared mode) and is recorded in each
@@ -1090,6 +1090,9 @@ func main() {
 		}
 		chrootBase := env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase)
 		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, chrootBase, hostname); err != nil {
+			if errors.Is(err, errNoSharedMount) {
+				log.Fatalf("microvm-worker: %v", err)
+			}
 			log.Printf("microvm-worker: stopped before the shared root answered a probe: %v", err)
 			return
 		}
@@ -1107,7 +1110,7 @@ func main() {
 	cfg.OnStorageLost = lost.storageLost
 	cfg.StorageHealthy = g.Healthy
 	// From here to Probe a failure is lf.fatalf: after a shared-mode fence it waits for the
-	// fence's exit 75 rather than exit 1 because of the VMs the fence killed.
+	// fence's exit (75 or 76) rather than exit 1 because of the VMs the fence killed.
 	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
 	if err != nil {
 		lf.fatalf("microvm-worker: %v", err)
@@ -1310,7 +1313,7 @@ func main() {
 		Liveness:      wiring.liveness,
 		OnFrame:       wiring.onFrame,
 		Serving:       wiring.serving,
-		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
+		SandboxID:     env(get, "SANDBOX_ID", defaultSandboxID),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
 		Trust:         env(get, "SANDBOX_TRUST", "untrusted"),
 		Capabilities:  vmpool.HelloCapabilities(cfg, man.Capabilities),
@@ -1332,7 +1335,7 @@ func main() {
 	// SH_DIAG_STATS_ADDR. cmd/worker logs the same thing as capacity=%d. #305's own thesis
 	// is that a run whose slots came from a typo must not look like a run that chose them.
 	log.Printf("microvm-worker: relay=%s sandbox_id=%s tls=%v vmm=%s D=%d guest=%dMiB budget=%dMiB slots=%d standby_headroom=%s mem_floor=%dMiB workspace_idle=%s %s labels=%v",
-		relayAddr, env(get, "SANDBOX_ID", "sbx-microvm-1"), useTLS, cfg.VMM,
+		relayAddr, env(get, "SANDBOX_ID", defaultSandboxID), useTLS, cfg.VMM,
 		cfg.StandbyDepth, cfg.GuestRAMBytes>>20, cfg.MaxCommittedBytes>>20, maxConcurrent,
 		standbyHeadroomLabel(cfg), cfg.HostMemFloorBytes>>20,
 		effectiveWorkspaceIdle(cfg), leaseBanner(cfg), labels)

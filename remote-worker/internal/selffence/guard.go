@@ -2,8 +2,8 @@
 // take its workspaces over (spec §6.3). Once a cut-off host is evicted, its sandboxes may move,
 // so this host must have stopped by then. Two things trigger that: the relay gone, after it was
 // once attached, for SelfFenceAfter; and the shared root failing a probe, or not answering one
-// within its bound. Either calls the fence, once; what the fence does (close the pool, syncfs,
-// exit) is the caller's.
+// within its bound. Either calls the fence, once, told which (Trigger); what the fence does (close
+// the pool, syncfs, cut the mount, exit 75 or 76) is the caller's.
 package selffence
 
 import (
@@ -32,6 +32,37 @@ type Config struct {
 	Probe          func(path string) error           // nil = write 8 bytes, fsync, close
 }
 
+// Kind is what fired a fence.
+type Kind int
+
+const (
+	// RelayLost: the relay was gone for SelfFenceAfter after an attach. Every way a stream ends
+	// (the liveness watch, the gRPC keepalive, the relay closing it) reaches the fence only so,
+	// through Detached; it says nothing of the storage.
+	RelayLost Kind = iota + 1
+	// StorageLost: the shared root failed or did not answer a probe, an fsync (an Exec's end, a
+	// lease's) failed or passed its bound, or Adopt failed (StorageLost). The storage is in doubt.
+	StorageLost
+)
+
+func (k Kind) String() string {
+	switch k {
+	case RelayLost:
+		return "relay lost"
+	case StorageLost:
+		return "storage lost"
+	}
+	return fmt.Sprintf("Kind(%d)", int(k))
+}
+
+// Trigger is what the fence is told: the kind, and the trigger's own words.
+type Trigger struct {
+	Kind   Kind
+	Detail string
+}
+
+func (t Trigger) String() string { return t.Kind.String() + ": " + t.Detail }
+
 // logf writes the guard's log lines. A variable, so a test can read them.
 var logf = log.Printf
 
@@ -39,7 +70,7 @@ var logf = log.Printf
 // lost. Its methods are safe for concurrent use.
 type Guard struct {
 	cfg   Config
-	fence func(reason string)
+	fence func(Trigger)
 	// fired is won by the first trigger, which runs fence. Not a sync.Once: Once holds its lock
 	// across fence, and the fence ends in exit, so every later trigger (an exec settling after
 	// the loss, say) would block until exit instead of returning to clean up.
@@ -56,7 +87,7 @@ type Guard struct {
 }
 
 // New returns a Guard that calls fence on the first loss.
-func New(cfg Config, fence func(reason string)) *Guard {
+func New(cfg Config, fence func(Trigger)) *Guard {
 	if cfg.SelfFenceAfter <= 0 {
 		cfg.SelfFenceAfter = DefaultSelfFenceAfter
 	}
@@ -109,7 +140,7 @@ func (g *Guard) relayExpired(gen uint64) {
 	}
 	g.relay = nil
 	g.mu.Unlock()
-	g.fenceOnce(relayLostReason(g.cfg.SelfFenceAfter))
+	g.fenceOnce(Trigger{RelayLost, relayLostReason(g.cfg.SelfFenceAfter)})
 }
 
 func relayLostReason(d time.Duration) string { return fmt.Sprintf("relay lost for %v", d) }
@@ -117,14 +148,14 @@ func relayLostReason(d time.Duration) string { return fmt.Sprintf("relay lost fo
 // StorageLost latches Healthy false and fences now.
 func (g *Guard) StorageLost(reason string) {
 	g.lost.Store(true)
-	g.fenceOnce(reason)
+	g.fenceOnce(Trigger{StorageLost, reason})
 }
 
 // Healthy reports false once storage was lost; nothing makes it true again.
 func (g *Guard) Healthy() bool { return !g.lost.Load() }
 
-func (g *Guard) fenceOnce(reason string) {
+func (g *Guard) fenceOnce(tr Trigger) {
 	if g.fired.CompareAndSwap(false, true) {
-		g.fence(reason)
+		g.fence(tr)
 	}
 }

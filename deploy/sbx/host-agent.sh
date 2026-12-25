@@ -1641,8 +1641,11 @@ start_unit() {
   slots=$((slots - 1))
   if systemctl start "$unit"; then
     # A start the unit's ExecCondition skipped (the gate closed since the status was read) returns 0
-    # with the unit inactive: held, its slot given back, not reported attached.
-    if [[ -n "${SBX_SHARED:-}" ]] && shared_worker "$1" && ! systemctl is-active --quiet "$unit"; then
+    # with the unit inactive: held, its slot given back, not reported attached. ConditionResult says
+    # no only for that skip: a worker that ran and has exited already (a crash, a fence) is inactive
+    # too, and is a start.
+    if [[ -n "${SBX_SHARED:-}" ]] && shared_worker "$1" &&
+      [[ "$(systemctl show -p ConditionResult --value "$unit" 2>/dev/null || true)" == no ]]; then
       slots=$((slots + 1))
       [[ " $HELD " == *" $1 "* ]] || HELD="${HELD:+$HELD }$1"
       return 0
