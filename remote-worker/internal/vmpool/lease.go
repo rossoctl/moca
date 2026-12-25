@@ -973,10 +973,18 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 		return nil
 	}
 	v.reason = reason
-	if reason == LeaseEndHostDrained && p.maint != nil {
+	if reason == LeaseEndHostDrained {
+		if p.maint == nil {
+			// Never: only a maintenance drain cuts with host_drained, and it stays set once its lease
+			// ends began. Fail closed: no host_drained without both syncs, so the lease is left open
+			// (a detach) for the next worker to end.
+			log.Printf("vmpool: lease for %q cut host_drained with no maintenance drain; left open", rp.key)
+			return v
+		}
 		// The maintenance drain's end (drain.go): the guest is synced whatever the lease's level,
 		// and the end is written only once that sync and the host's fsync have both returned
-		// (drainEndVictim). Until then the state file keeps the open lease.
+		// (drainEndVictim). Until then the state file keeps the open lease. pending.Add is under
+		// p.mu with the detach (which closes l.gone): runDrain's pending.Wait relies on it.
 		v.sync, v.drain, v.drainLease, v.sessions = true, p.maint, l, sessions
 		p.maint.pending.Add(1)
 		return v

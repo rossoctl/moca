@@ -334,3 +334,43 @@ func TestDrainDoubtIsTheGuardsFence(t *testing.T) {
 		t.Fatalf("request reason %q, want the drain's syncfs", reason)
 	}
 }
+
+// wiredDrain is a drainer wired as main wires it, on a fence rig's lateFence and guard.
+func wiredDrain(t *testing.T) (*fenceRig, *selffence.Guard, *maintDrainer) {
+	r := newFenceRig(t)
+	lf := newLateFence(r.ops("/srv/cx/workspaces/w1", true))
+	lf.setPool(r.p)
+	g := selffence.New(selffence.Config{AfterFunc: r.a.after}, lf.fence)
+	armGuard(lf, g)
+	return r, g, maintDrainerFor(&drainFake{st: drainedStatus}, g, lf, "/srv/cx/workspaces/w1", r.a.after)
+}
+
+// Wired: the host's gate closed during the syncfs (a peer's cut) is read after the flush, as the
+// fence does: never drained, and the fence's exit 76.
+func TestDrainGateClosedDuringTheSyncfsIsAFence(t *testing.T) {
+	r, _, d := wiredDrain(t)
+	syncfs = func(string) error { r.gate.Store(false); return nil }
+	if got := drainReq(controlMux(nil, d), http.MethodPost, "/drain", `{"graceSeconds":0}`).Body.String(); !strings.HasPrefix(got, `{"state":"draining"`) {
+		t.Fatalf("answer = %q, want draining, never drained", got)
+	}
+	if c := testwait.Recv(t, r.exited, "the fence's exit"); c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if reason := <-r.reasons; !strings.Contains(reason, "maintenance drain: the host's shared-root gate closed") {
+		t.Fatalf("request reason %q, want the drain's gate check", reason)
+	}
+}
+
+// Wired: a relay-loss fence (exit 75) that fired during the drain leaves it never drained.
+func TestDrainAfterARelayLossFenceIsNeverDrained(t *testing.T) {
+	r, g, d := wiredDrain(t)
+	g.Attached()
+	g.Detached() // arms the relay-loss timer, the rig's first
+	r.a.fire(0)
+	if c := testwait.Recv(t, r.exited, "the relay-loss fence's exit"); c != fenceExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceExitCode)
+	}
+	if got := drainReq(controlMux(nil, d), http.MethodPost, "/drain", `{"graceSeconds":0}`).Body.String(); !strings.HasPrefix(got, `{"state":"draining"`) {
+		t.Fatalf("answer after a relay-loss fence = %q, want draining, never drained", got)
+	}
+}

@@ -72,8 +72,14 @@ func (p *pool) DrainIfIdle() DrainAnswer {
 func (p *pool) undoDrain(seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.draining || seq != p.drainSeq || p.maint != nil {
-		return // re-armed, or a maintenance drain's mark: it has no undo timer
+	if !p.draining || seq != p.drainSeq {
+		return // re-armed
+	}
+	if m := p.maint; m != nil {
+		// The maintenance drain holds the mark, with no undo timer; but an undo of that drain
+		// finds this mark already expired, and does not restore it.
+		m.idleMarkExpired = true
+		return
 	}
 	p.draining = false
 	p.drainTimer = nil
@@ -130,9 +136,12 @@ type maintDrain struct {
 	// from then on UndoDrain refuses. cut is set if that was the grace with work still in flight:
 	// a per-Exec Exec still counted then fails at its destroy (ErrDrainCut).
 	closing, cut bool
-	start        chan struct{} // closed with closing
-	quit         chan struct{} // closed by UndoDrain or Close
-	done         bool
+	// idleMark is a drain-if-idle mark set when the drain began, which UndoDrain restores unless
+	// its own undo timer fired meanwhile (idleMarkExpired, undoDrain).
+	idleMark, idleMarkExpired bool
+	start                     chan struct{} // closed with closing
+	quit                      chan struct{} // closed by UndoDrain or Close
+	done                      bool
 	// pending counts the host_drained victims whose syncs have not settled (drainEndVictim).
 	pending                   sync.WaitGroup
 	ended, leftOpen, execsCut int
@@ -149,7 +158,7 @@ func (p *pool) Drain(grace time.Duration) DrainStatus {
 	if p.closed {
 		return DrainStatus{State: DrainStateDrained, Since: p.clk.Now()}
 	}
-	m := &maintDrain{since: p.clk.Now(), start: make(chan struct{}), quit: make(chan struct{})}
+	m := &maintDrain{since: p.clk.Now(), start: make(chan struct{}), quit: make(chan struct{}), idleMark: p.draining}
 	p.maint = m
 	// No undo timer: a drain-if-idle undo armed earlier finds p.maint set and does nothing.
 	p.draining = true
@@ -161,21 +170,27 @@ func (p *pool) Drain(grace time.Duration) DrainStatus {
 }
 
 // UndoDrain implements Pool: it ends a maintenance drain whose lease ends have not begun, and
-// reports whether the pool serves (true with no drain at all). A drain-if-idle mark is not its
-// to clear.
+// reports whether the pool now serves. A drain-if-idle mark is not its to clear: one set before
+// the drain and not yet expired is restored, with its own undo timer, and then UndoDrain answers
+// false, as it does with no maintenance drain while such a mark refuses.
 func (p *pool) UndoDrain() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	m := p.maint
 	if m == nil {
-		return !p.closed
+		return !p.closed && !p.draining
 	}
 	if m.closing {
 		return false
 	}
 	m.grace.Stop()
 	close(m.quit)
-	p.maint, p.draining = nil, false
+	p.maint = nil
+	p.draining = m.idleMark && !m.idleMarkExpired
+	if p.draining {
+		log.Printf("vmpool: maintenance drain undone; the drain-if-idle mark set before it still refuses")
+		return false
+	}
 	log.Printf("vmpool: maintenance drain undone: serving again")
 	return true
 }
@@ -278,6 +293,10 @@ func (p *pool) runDrain(m *maintDrain) {
 		}()
 	}
 	wg.Wait()
+	// pending covers the ends a cut Exec's unwind is still syncing: drainLease returned at l.gone,
+	// which detachLeaseLocked closes in the same p.mu section as endLeaseLocked's pending.Add, and
+	// the deferred unpin takes p.mu again before wg.Done. So every Add happens before this Wait:
+	// keep both (the Add under p.mu with the detach, the unpin before Done) if this changes.
 	m.pending.Wait()
 	p.mu.Lock()
 	m.done = true

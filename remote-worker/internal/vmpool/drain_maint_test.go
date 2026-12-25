@@ -385,3 +385,149 @@ func TestARepeatDrainKeepsTheFirstGrace(t *testing.T) {
 	release()
 	<-running
 }
+
+// The drain is not done while a cut lease Exec's unwind still syncs its guest: the end it records
+// is counted before drained is reported (runDrain's pending.Wait).
+func TestMaintDrainWaitsForACutLeaseEndStillSyncing(t *testing.T) {
+	p, lc, clk, _ := maintPool(t, nil)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExec("first", 1))
+	entered := holdRuns(lc.fakeLauncher, context.Canceled)
+	syncing, release := make(chan struct{}, 1), make(chan struct{})
+	lc.setSyncFn(func(Command) (Result, error) {
+		syncing <- struct{}{}
+		<-release
+		return Result{}, nil
+	})
+	running := execAsync(p, "k", leaseExec("second", 1))
+	<-entered
+	p.Drain(10 * time.Second)
+	clk.Advance(10 * time.Second)
+	testwait.Recv(t, syncing, "the cut lease's guest sync")
+	// Every drainLease goroutine has returned (l.gone closed at the unwind's detach), so a drain
+	// that did not wait for the end's sync would now report drained.
+	testwait.PollUntil(t, "the drain to wait on the end's sync, or to report drained", func() bool {
+		return testwait.GoroutinesIn("(*pool).runDrain.func1") == 0 &&
+			(testwait.WaitingIn("(*pool).runDrain") > 0 || drainStatusQuiet(p).State == DrainStateDrained)
+	})
+	if st := drainStatusQuiet(p); st.State != DrainStateDraining || st.LeasesEnded != 0 {
+		t.Fatalf("with the cut lease's sync held: %+v, want draining with no lease ended yet", st)
+	}
+	close(release)
+	<-running
+	if st := waitDrained(t, p); st.LeasesEnded != 1 || st.ExecsCut != 1 {
+		t.Fatalf("drained = %+v, want the cut lease ended host_drained", st)
+	}
+}
+
+// A drain whose only work in flight is a lease Exec that ends before the grace finishes then, not
+// at the grace: the Exec's unpin begins the lease ends.
+func TestMaintDrainEndsWhenALeaseExecFinishesBeforeTheGrace(t *testing.T) {
+	p, lc, _, _ := maintPool(t, nil)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExec("first", 1))
+	release, entered := hold(lc.fakeLauncher)
+	running := execAsync(p, "k", leaseExec("second", 1))
+	<-entered
+	p.Drain(time.Hour) // never reached
+	release()
+	if err := <-running; err != nil {
+		t.Fatalf("the lease Exec ending before the grace: %v, want it served", err)
+	}
+	if st := waitDrained(t, p); st.LeasesEnded != 1 || st.ExecsCut != 0 {
+		t.Fatalf("drained = %+v, want the lease ended and nothing cut", st)
+	}
+}
+
+// The host fsync of a drained lease is bounded by LeaseCloseSyncTimeout: one held past it leaves
+// the lease open and the drain ends.
+func TestMaintDrainBoundsTheLeaseFsync(t *testing.T) {
+	p, _, clk, spy := maintPool(t, nil)
+	mustSetMode(t, p, "k", ModeLease, 1)
+	mustExec(t, p, "k", leaseExec("one", 1))
+	fsyncing, release := make(chan struct{}, 1), make(chan struct{})
+	defer close(release)
+	spy.mu.Lock()
+	spy.fn = func(string) error { fsyncing <- struct{}{}; <-release; return nil }
+	spy.mu.Unlock()
+	p.Drain(time.Hour)
+	testwait.Recv(t, fsyncing, "the drain's host fsync")
+	clk.Advance(LeaseCloseSyncTimeout)
+	if st := waitDrained(t, p); st.LeasesEnded != 0 || st.LeasesLeftOpen != 1 {
+		t.Fatalf("drained = %+v, want the lease left open past the fsync's bound", st)
+	}
+	if s := loadLeaseState(p.cfg.WorkspaceRoot, "k"); s.Open == nil {
+		t.Fatalf("state file = %+v, want the lease still open", s)
+	}
+}
+
+// UndoDrain leaves a drain-if-idle mark set before the drain to its own undo timer, and answers
+// whether the pool serves: false while that mark refuses, true once it has expired.
+func TestUndoDrainRestoresAnEarlierDrainIfIdleMark(t *testing.T) {
+	t.Run("the mark still pending", func(t *testing.T) {
+		p, _, clk, _ := maintPool(t, nil)
+		p.DrainIfIdle()
+		unpin := pinRun(t, p, "held") // keeps the drain before its close
+		defer unpin()
+		p.Drain(time.Hour)
+		if p.UndoDrain() {
+			t.Fatal("UndoDrain = true with the drain-if-idle mark still refusing")
+		}
+		_, err := p.Exec(context.Background(), "a", Exec{Command: "per-exec"}, &capturingSink{})
+		assertDrainRefusal(t, err)
+		clk.Advance(DrainUndoAfter)
+		if _, err := p.Exec(context.Background(), "a", Exec{Command: "per-exec"}, &capturingSink{}); err != nil {
+			t.Fatalf("after the drain-if-idle undo: %v, want it served", err)
+		}
+	})
+	t.Run("the mark expired during the drain", func(t *testing.T) {
+		p, _, clk, _ := maintPool(t, nil)
+		p.DrainIfIdle()
+		unpin := pinRun(t, p, "held")
+		defer unpin()
+		p.Drain(time.Hour)
+		clk.Advance(DrainUndoAfter)
+		if !p.UndoDrain() {
+			t.Fatal("UndoDrain = false with the drain-if-idle mark expired")
+		}
+		if _, err := p.Exec(context.Background(), "a", Exec{Command: "per-exec"}, &capturingSink{}); err != nil {
+			t.Fatalf("after the undo: %v, want it served", err)
+		}
+	})
+	t.Run("no maintenance drain", func(t *testing.T) {
+		p, _, _, _ := maintPool(t, nil)
+		if !p.UndoDrain() {
+			t.Fatal("UndoDrain with nothing refusing = false, want true")
+		}
+		p.DrainIfIdle()
+		if p.UndoDrain() {
+			t.Fatal("UndoDrain with a drain-if-idle mark refusing = true, want false")
+		}
+	})
+}
+
+// pinRun pins key's run, as a lease-path wait does, so a drain sees work in flight and its lease
+// ends do not begin; the returned func unpins it.
+func pinRun(t *testing.T, p *pool, key string) func() {
+	t.Helper()
+	p.mu.Lock()
+	rp, _, err := p.runLocked(key)
+	if err == nil {
+		rp.pinned++
+	}
+	p.mu.unlockQuiet()
+	if err != nil {
+		t.Fatalf("runLocked(%q): %v", key, err)
+	}
+	return func() { p.unpin(rp) }
+}
+
+// The pin routeExec takes for a refused process-kind Exec is released by unpinKey, which begins
+// the lease ends as unpin does: a drain whose last work in flight was that pin ends then.
+func TestMaintDrainEndsAtTheLastUnpinKey(t *testing.T) {
+	p, _, _, _ := maintPool(t, nil)
+	pinRun(t, p, "k") // as routeExec's endFirst pin
+	p.Drain(time.Hour)
+	p.unpinKey("k")
+	waitDrained(t, p)
+}
