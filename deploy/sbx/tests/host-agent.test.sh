@@ -2237,7 +2237,7 @@ done
 printf '{"state":"ok","since":3,"reason":"","extra":1}\n' >"$TMP/state/shared-status"
 swo || fail 'the run with an extra field failed'
 jq -e '.sharedRoot == {"state":"ok","since":3}' "$INV" >/dev/null || fail "an empty reason or an extra field is reported: $(jq -c .sharedRoot "$INV")"
-# A status that fails or prints anything else: left out, an error line.
+# A status that fails or prints anything else: sharedRoot {state:"unknown",since,reason}, an error line.
 echo 1 >"$TMP/state/shared-status-rc"
 swo || fail 'the run with a failing status failed'
 unknown() { jq -e --arg r "$1" '(.sharedRoot | keys) == ["reason","since","state"] and .sharedRoot.state == "unknown" and (.sharedRoot.since | type) == "number" and (.sharedRoot.reason | contains($r))' "$INV" >/dev/null; }
@@ -2258,7 +2258,7 @@ swo || fail 'the run with a failing check failed'
 errs | grep -q '^shared root: sbx-shared-root.sh check exited 2' || fail "a failed check is not an error line: $(cat "$TMP/out")"
 jq -e '.sharedRoot.state == "ok"' "$INV" >/dev/null || fail 'a failed check left the status out'
 rm -f "$TMP/state/shared-check-rc"
-# No script: an error line, no sharedRoot, no shared worker started (below, the gate).
+# No script: an error line, sharedRoot unknown, no shared worker started (below, the gate).
 SBX_SHARED_ROOT_SCRIPT="$TMP/no-such-script" swo || fail 'the run with no script failed'
 errs | grep -qF "shared root: no sbx-shared-root.sh at $TMP/no-such-script" || fail "a missing script is not an error line: $(cat "$TMP/out")"
 unknown 'no sbx-shared-root.sh' || fail "no script is not reported unknown: $(jq -c .sharedRoot "$INV")"
@@ -2286,7 +2286,7 @@ jq -e '.sharedRoot.state == "ok"' "$INV" >/dev/null || fail 'the run with a stuc
 [[ "$(calls)" == 'check status status ' ]] || fail "the run with a stuck probe did not finish: $(calls)"
 exec 4>"$TMP/state/shared-check-stuck"; exec 4>&-
 rm -f "$TMP/state/shared-check-stuck"
-pass 'with SBX_SHARED each inventory runs sbx-shared-root.sh check in a scope of its own, with its settings, its lines passed through and a stuck child holding nothing, then reports its status as sharedRoot (reason kept, other fields dropped); a failed or unparsable status, an unknown state or no script leaves it out with an error line; a failed check is an error line; without SBX_SHARED nothing is called'
+pass 'with SBX_SHARED each inventory runs sbx-shared-root.sh check in a scope of its own, with its settings, its lines passed through and a stuck child holding nothing, then reports its status as sharedRoot (reason kept, other fields dropped); a failed or unparsable status, an unknown state or no script reports it unknown, with since and a reason, and an error line; a failed check is an error line; without SBX_SHARED nothing is called'
 
 # The gate: sbx_gs1 is shared, sbx_gu1 is not (SH_WORKSPACE_SHARED=0); both installed, both wanted.
 printf 'SH_WORKSPACE_ROOT=%s/workspaces/sbx_gs1\nSH_WORKSPACE_SHARED=1\n' "$SH" >"$TMP/workers/sbx_gs1.env"
