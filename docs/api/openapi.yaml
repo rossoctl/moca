@@ -256,8 +256,9 @@ components:
           description: |
             1.65.0, host_unavailable: when another host is expected to take the build over, epoch
             seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`, but for
-            (1.67.0) `draining`: when the drained build's move is due (the drain's since plus its
-            graceSeconds plus 90), kept with `stuck: drain_overdue` once that has passed
+            (1.67.0) `draining`: when the drained build's move is due (graceSeconds plus 90 from
+            the drain's since, or from when the control plane first released the build if later),
+            kept with `stuck: drain_overdue` once that has passed
         draining:
           type: boolean
           description: |

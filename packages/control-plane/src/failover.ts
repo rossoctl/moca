@@ -84,8 +84,9 @@ export type Decision =
 
 /**
  * What readiness and the mint's 503 read for a build: its last wait or stuck decision; or `drain`,
- * released by its draining `host` (plan 4c D7), its move due by `until` (epoch ms, the drain's
- * since + grace + DRAIN_CLOSE_S). A held build has none.
+ * released by its draining `host` (plan 4c D7), its move due by `until` (epoch ms: grace +
+ * DRAIN_CLOSE_S past the drain's since or this process's first release of it, the later; setDrain).
+ * A held build has none.
  */
 export type FailoverState =
   | { kind: 'wait'; until: number }
@@ -153,6 +154,7 @@ export class FailoverMemory {
   set(buildId: string, s: FailoverState): boolean {
     const old = this.states.get(buildId);
     this.states.set(buildId, s);
+    if (s.kind !== 'drain') this.firstReleaseS.delete(buildId);
     return (
       !old ||
       old.kind !== s.kind ||
@@ -162,26 +164,50 @@ export class FailoverMemory {
   delete(buildId: string): void {
     this.states.delete(buildId);
     this.loggedOverdue.delete(buildId);
+    this.firstReleaseS.delete(buildId);
   }
   /** Forgets every build but these: one whose record is gone has no state. */
   retain(buildIds: ReadonlySet<string>): void {
     for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.delete(id);
   }
-  /** Forgets every drain state of `host`'s (its undrain): its builds answer as before at once. */
-  dropDrains(host: string): void {
+  /**
+   * Forgets every drain state of `host`'s but `keep`'s: all of them at its undrain, so its builds
+   * answer as before at once; those its wanted answer no longer releases (held again, moved).
+   */
+  dropDrains(host: string, keep: ReadonlySet<string> = new Set()): void {
     for (const [id, s] of [...this.states])
-      if (s.kind === 'drain' && s.host === host) this.delete(id);
+      if (s.kind === 'drain' && s.host === host && !keep.has(id)) this.delete(id);
   }
   /**
-   * Sets a released build's drain state for the wanted answer that asks for its release, unless it
-   * holds an orphan's wait or stuck: the crash path's state wins until the sweep decides again
-   * (plan 4c D7).
+   * Sets a released build's drain state (plan 4c D7). Its move is due DRAIN_CLOSE_S past the grace
+   * from when the worker can first have been asked: the drain's since, or, later, when this process
+   * first released the build (a build held, then released late, or a drain failure retried by an
+   * edit, is not born overdue). That first release is kept while the state stays `drain`, and
+   * forgotten with it (moved, held, undrained, drain_failed, orphaned); a restart forgets it too,
+   * and the new process counts from its own first release. `force`: the sweep's own decision,
+   * which replaces a wait or stuck the crash path no longer holds; else (the wanted answer) the
+   * crash path's state wins until the sweep decides again. True when the kind changed.
    */
-  setDrain(buildId: string, host: string, r: { since: number; graceS: number }): boolean {
+  setDrain(
+    buildId: string,
+    host: string,
+    r: { since: number; graceS: number },
+    nowMs: number,
+    force = false,
+  ): boolean {
     const old = this.states.get(buildId);
-    if (old && old.kind !== 'drain') return false;
-    return this.set(buildId, { kind: 'drain', until: drainUntilMs(r), host });
+    if (!force && old && old.kind !== 'drain') return false;
+    const first = this.firstReleaseS.get(buildId) ?? Math.floor(nowMs / 1000);
+    const changed = this.set(buildId, {
+      kind: 'drain',
+      until: (Math.max(r.since, first) + r.graceS + DRAIN_CLOSE_S) * 1000,
+      host,
+    });
+    this.firstReleaseS.set(buildId, first);
+    return changed;
   }
+  /** buildId -> when this process first released it, epoch s, while its state is `drain`. */
+  private readonly firstReleaseS = new Map<string, number>();
 }
 
 /**
@@ -499,10 +525,6 @@ export function drainDecisions(i: {
   );
 }
 
-/** When a released build's move is due, epoch ms: the drain's since + grace + DRAIN_CLOSE_S. */
-export const drainUntilMs = (r: { since: number; graceS: number }): number =>
-  (r.since + r.graceS + DRAIN_CLOSE_S) * 1000;
-
 /**
  * The releases draining `host` is asked for now (plan 4c D3), from what this process knows: none
  * unless it drains and this process heard its inventory within HOST_SILENT_S (a silent host's
@@ -553,8 +575,8 @@ export function hostLives(deps: CpDeps): Map<string, HostLive> {
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-/** Epoch ms as an ISO time to the second, as the 503s write it. */
-const isoS = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+/** Epoch ms as an ISO time to the second, as the 503s and the sweep's lines write it. */
+export const isoOfMs = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
  * One sweep tick: read the owners, the host records and the catalog, decide, and apply each
@@ -612,14 +634,16 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
   // must still find the state.
   for (const [buildId, r] of drains) {
     // The sweep's own decision: it replaces a wait or stuck the crash path no longer holds.
-    if (mem.set(buildId, { kind: 'drain', until: drainUntilMs(r), host: r.host }))
+    const changed = mem.setDrain(buildId, r.host, r, nowMs, true);
+    const until = (mem.state(buildId) as { until: number }).until;
+    if (changed)
       console.error(
-        `failover: build ${buildId} is being drained off ${r.host}; due to move by ${isoS(drainUntilMs(r))}`,
+        `failover: build ${buildId} is being drained off ${r.host}; due to move by ${isoOfMs(until)}`,
       );
-    if (nowMs > drainUntilMs(r) && !mem.loggedOverdue.has(buildId)) {
+    if (nowMs > until && !mem.loggedOverdue.has(buildId)) {
       mem.loggedOverdue.add(buildId);
       console.error(
-        `failover: build ${buildId}'s drain off ${r.host} is overdue: due by ${isoS(drainUntilMs(r))}, not released`,
+        `failover: build ${buildId}'s drain off ${r.host} is overdue: due by ${isoOfMs(until)}, not released`,
       );
     }
   }

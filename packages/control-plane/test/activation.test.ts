@@ -3336,6 +3336,8 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
           takeoverDraining: true,
         });
         expect(w.builds[0].takeoverStuck).toBeUndefined();
+        now = until;
+        expect((await view()).builds[0].takeoverStuck).toBeUndefined();
         now = until + 1;
         expect((await view()).builds[0]).toMatchObject({
           takeoverAt: Math.ceil(until / 1000),

@@ -54,9 +54,11 @@ design §6.5). Additive:
   drain again (an edit, or an undrain and a new drain).
 - With `SH_FAILOVER=1`, a build the drain released answers the token mint, the sandbox create, the
   session create and the activation `503 host_unavailable` with a new `draining: true` and `until`
-  (the drain's `since` + `graceSeconds` + 90, epoch seconds), Retry-After 5, from the first wanted
-  answer that lists it in `drain` until its move lands, so no new token points at the draining
-  worker. It is answered from the control plane's memory with no Redis read, so before
+  (`graceSeconds` + 90 past the drain's `since` or, if later, past when the control plane first
+  released the build, epoch seconds; a control-plane restart counts from its own first release),
+  Retry-After 5, from the first wanted answer that lists it in `drain` until its move lands, so no
+  new token points at the draining worker. A build the next answer holds again (back in `run`), or
+  whose release is refused for a hold, answers as before at once. It is answered from the control plane's memory with no Redis read, so before
   `redis_unavailable`. Past `until` with no release it adds a new `stuck` reason,
   `drain_overdue`, with Retry-After 30. A build the drain holds running is never answered so. The
   build's readiness reads `unavailable`, `host_unavailable`, with `takeoverAt` (when the move is

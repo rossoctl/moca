@@ -1075,8 +1075,11 @@ async function releaseOwnership(
   // a build for. Refused rather than assumed.
   if (!d)
     return refuse('missing', 'no release decision for it: not a host-managed build held here');
-  if (d.kind === 'hold')
+  if (d.kind === 'hold') {
+    // Held: back in `run` at its next answer, served as before from now on (ruling 2).
+    if (deps.failover?.state(buildId)?.kind === 'drain') deps.failover.delete(buildId);
     return refuse(d.reason, `held (${d.reason}${d.detail ? `: ${d.detail}` : ''})`);
+  }
   const liveMs = (deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S) * 1000;
   const r = await owners.release(buildId, host, ownerEpoch, d.to, nowMs, liveMs);
   if (r !== 'moved') return refuse(r, `the ownership release answered ${r}`);
@@ -2357,7 +2360,10 @@ async function pinsAndOwnersOf(
  * host, by build id. None unless the host drains, this process heard its inventory within
  * HOST_SILENT_S (a silent host's builds follow the crash path) and the ownership records were read
  * (`owners`); a failed read of the host records releases nothing this pass, logged. Every hold
- * leaves its build where placement puts it.
+ * leaves its build where placement puts it. `decided`: false when a read failed (the ownership
+ * records, with worker tokens on, or the host records), so the answer cannot tell a release from a
+ * hold this pass: the caller keeps the drain states it has rather than reopen the mint to a
+ * worker that may be draining.
  */
 async function drainReleasesOf(
   deps: CpDeps,
@@ -2365,11 +2371,17 @@ async function drainReleasesOf(
   mine: HostState | undefined,
   docs: readonly TemplateDoc[],
   owners: Map<string, BuildOwner> | undefined,
-): Promise<Map<string, Extract<DrainDecision, { kind: 'release' }>>> {
+): Promise<{
+  releases: Map<string, Extract<DrainDecision, { kind: 'release' }>>;
+  decided: boolean;
+}> {
   const out = new Map<string, Extract<DrainDecision, { kind: 'release' }>>();
+  const none = { releases: out, decided: true };
   const nowMs = deps.now();
-  if (!mine?.drain || !owners || !deps.hostFence || !deps.hosts) return out;
-  if (nowMs - mine.at * 1000 > HOST_SILENT_S * 1000) return out;
+  if (!mine?.drain || !deps.hostFence || !deps.hosts) return none;
+  if (!owners)
+    return { releases: out, decided: !(deps.buildOwners && deps.config.workerTokens === true) };
+  if (nowMs - mine.at * 1000 > HOST_SILENT_S * 1000) return none;
   let hosts: HostRecords;
   try {
     hosts = await deps.hostFence.all();
@@ -2377,7 +2389,7 @@ async function drainReleasesOf(
     console.error(
       `drain: host records read failed: ${e instanceof Error ? e.message : String(e)}; nothing released this pass`,
     );
-    return out;
+    return { releases: out, decided: false };
   }
   for (const d of drainReleasesFor(deps, host, {
     owners,
@@ -2387,7 +2399,7 @@ async function drainReleasesOf(
     nowMs,
   }))
     out.set(d.buildId, d);
-  return out;
+  return none;
 }
 
 /**
@@ -2433,11 +2445,13 @@ async function wantedAnswer(
   const { pins, owners } = await pinsAndOwnersOf(deps, docs);
   const p = place(docs, views, nowS, busy, pins);
   // A draining host's builds it can move (plan 4c D3): listed in `drain` instead of any other list.
-  const releases = await drainReleasesOf(deps, host, mine, docs, owners);
+  const { releases, decided } = await drainReleasesOf(deps, host, mine, docs, owners);
   // From the answer that asks for a release on, the mint, the create and the activation answer the
   // build 503 host_unavailable with `draining` (plan 4c D7): set here, before the agent can act on
-  // it, not only at the sweep's next tick.
-  for (const r of releases.values()) deps.failover?.setDrain(r.buildId, host, r);
+  // it, not only at the sweep's next tick. A build this answer puts back in `run` (held again)
+  // answers as before at once (ruling 2); an answer that could not decide drops nothing.
+  for (const r of releases.values()) deps.failover?.setDrain(r.buildId, host, r, deps.now());
+  if (decided) deps.failover?.dropDrains(host, new Set(releases.keys()));
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.

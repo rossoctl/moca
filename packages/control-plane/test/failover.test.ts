@@ -1636,8 +1636,8 @@ describe("the sweep's drain state (plan 4c D7)", () => {
 
   const HANDLE = `b-${'1'.repeat(26)}`;
   const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
-  /** The drain's since + grace + DRAIN_CLOSE_S (90), epoch ms. */
-  const UNTIL = (NOW_S - 10 + 120 + 90) * 1000;
+  /** max(the drain's since, its first release here: now) + grace + DRAIN_CLOSE_S (90), epoch ms. */
+  const UNTIL = (NOW_S + 120 + 90) * 1000;
   const DRAINING = { kind: 'drain', until: UNTIL, host: 'host-a' };
 
   /**
@@ -1685,17 +1685,48 @@ describe("the sweep's drain state (plan 4c D7)", () => {
     return { d, clock, hosts, owners, fence, report };
   }
 
-  it('a released build gets the drain state, until since + grace + 90 s; a held one has none', async () => {
+  it('a released build gets the drain state, until its first release + grace + 90 s; a held one has none', async () => {
     const { d, report } = await drainingPlane();
     await sweepFailover(d);
     expect(d.failover!.state(BUILD)).toEqual(DRAINING);
     expect(lines()).toContain(
-      `failover: build ${BUILD} is being drained off host-a; due to move by 2025-09-04T15:36:40Z`,
+      `failover: build ${BUILD} is being drained off host-a; due to move by 2025-09-04T15:36:50Z`,
     );
     // Held (its agent cannot drain): no state, so it answers as before (ruling 2).
     await report('host-a', { drain: false });
     await sweepFailover(d);
     expect(d.failover!.state(BUILD)).toBeUndefined();
+  });
+
+  it('due from when this process first released it, never before the drain began; a hold forgets that', async () => {
+    const { d, clock, report } = await drainingPlane();
+    const tick = async (ms: number, drain = true) => {
+      clock.ms = ms;
+      await report('host-a', { drain });
+      await report('host-b');
+      await sweepFailover(d);
+    };
+    // Held for an hour, then released: due an hour later than the drain's since would say.
+    await tick(NOW_MS, false);
+    await tick(NOW_MS + 3_600_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 3_600_000 });
+    await tick(NOW_MS + 3_700_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 3_600_000 });
+    // Held again, then released again: due from the new release.
+    await tick(NOW_MS + 3_800_000, false);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    await tick(NOW_MS + 3_900_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 3_900_000 });
+    // A drain whose since is later than the first release (an undrain and a new drain): from since.
+    const later = { ...DRAIN, since: NOW_S + 4000 };
+    d.hosts!.setDrain('host-a', later);
+    await tick(NOW_MS + 3_950_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: (NOW_S + 4000 + 210) * 1000 });
+    // An orphan's wait in between forgets it too.
+    d.failover!.set(BUILD, { kind: 'wait', until: 1 });
+    d.hosts!.setDrain('host-a', DRAIN);
+    await tick(NOW_MS + 5_000_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 5_000_000 });
   });
 
   it('with SH_FAILOVER off, no state', async () => {
@@ -1795,6 +1826,7 @@ describe("the sweep's drain state (plan 4c D7)", () => {
 
   it('past its until with no release the state stands, logged overdue once', async () => {
     const { d, clock, report } = await drainingPlane();
+    await sweepFailover(d);
     clock.ms = UNTIL;
     await report('host-a');
     await report('host-b');
@@ -1806,7 +1838,7 @@ describe("the sweep's drain state (plan 4c D7)", () => {
     await sweepFailover(d);
     expect(d.failover!.state(BUILD)).toEqual(DRAINING);
     expect(lines().filter(overdue)).toEqual([
-      `failover: build ${BUILD}'s drain off host-a is overdue: due by 2025-09-04T15:36:40Z, not released`,
+      `failover: build ${BUILD}'s drain off host-a is overdue: due by 2025-09-04T15:36:50Z, not released`,
     ]);
   });
 });

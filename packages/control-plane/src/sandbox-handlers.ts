@@ -62,7 +62,12 @@ import {
   pinsOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
-import { DEFAULT_FAILOVER_MARGIN_S, DRAIN_RETRY_S, type FailoverState } from './failover.js';
+import {
+  DEFAULT_FAILOVER_MARGIN_S,
+  DRAIN_RETRY_S,
+  isoOfMs,
+  type FailoverState,
+} from './failover.js';
 import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
@@ -2893,7 +2898,7 @@ async function orphanRefusal(
       FIRST_USE_RETRY_S,
     );
   const until = Math.ceil(state.until / 1000);
-  const at = new Date(until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const at = isoOfMs(until * 1000);
   return new CpError(
     'host_unavailable',
     `${head}; another host is due to take it over at ${at}: retry after the wait`,
@@ -2902,9 +2907,6 @@ async function orphanRefusal(
     Math.max(1, Math.ceil((state.until - deps.now()) / 1000)) + FIRST_USE_RETRY_S,
   );
 }
-
-/** Epoch s as an ISO time to the second, as the 503s write it. */
-const isoOfS = (s: number) => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
  * `503 host_unavailable` with `draining: true` for a build its host's drain released (plan 4c D7),
@@ -2920,14 +2922,14 @@ function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs
   if (deps.now() > untilMs)
     return new CpError(
       'host_unavailable',
-      `${head}; its move, due at ${isoOfS(until)}, is overdue: retry after the wait`,
+      `${head}; its move, due at ${isoOfMs(until * 1000)}, is overdue: retry after the wait`,
       undefined,
       { ...body, stuck: 'drain_overdue' },
       FIRST_USE_RETRY_S,
     );
   return new CpError(
     'host_unavailable',
-    `${head}; it moves to another host by ${isoOfS(until)}: retry after the wait`,
+    `${head}; it moves to another host by ${isoOfMs(until * 1000)}: retry after the wait`,
     undefined,
     body,
     DRAIN_RETRY_S,

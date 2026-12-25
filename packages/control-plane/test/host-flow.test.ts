@@ -2834,8 +2834,11 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
     });
   });
   describe('the drain state the mint reads (plan 4c D7)', () => {
-    /** The drain's since + grace + DRAIN_CLOSE_S (90), epoch ms. */
-    const UNTIL = (NOW_S - 10 + 120 + 90) * 1000;
+    /**
+     * max(the drain's since, when this process first released the build: now) + grace +
+     * DRAIN_CLOSE_S (90), epoch ms.
+     */
+    const UNTIL = (NOW_S + 120 + 90) * 1000;
     const DRAINING = { kind: 'drain', until: UNTIL, host: 'host-1' };
     const create = (d: TestDeps) =>
       HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: ID } }), d);
@@ -2880,11 +2883,78 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(await codeOf(() => create(d))).toBe('template_not_active');
     });
 
-    it('a refused release keeps it', async () => {
+    it('a released build that becomes held drops its state at the next wanted answer: the create goes on', async () => {
       const { d, mem } = await withMemory();
       await wanted(d, 'host-1');
-      expect(await refusal(released(d, 1))).toBe('stale');
       expect(mem.state(HASH)).toEqual(DRAINING);
+      mem.set('elsewhere', { kind: 'drain', until: UNTIL, host: 'host-2' });
+      await sharedInventory(d, 'host-1', [HASH], { drain: false });
+      const w = await wanted(d, 'host-1');
+      expect(ids(w.drain)).toEqual([]);
+      expect(ids(w.run)).toContain(HASH);
+      expect(mem.state(HASH)).toBeUndefined();
+      expect(await codeOf(() => create(d))).not.toBe('host_unavailable');
+      // Another host's drain state is not this answer's to drop.
+      expect(mem.state('elsewhere')).toEqual({ ...DRAINING, host: 'host-2' });
+    });
+
+    it('a release refused for a hold drops its state at once', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      await sharedInventory(d, 'host-1', [HASH], { drain: false });
+      expect(await refusal(released(d))).toBe('agent_too_old');
+      expect(mem.state(HASH)).toBeUndefined();
+    });
+
+    it('keeps it when the answer could not decide: the host records or the ownership records unreadable', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      const all = vi.spyOn(d.hostFence!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([]);
+      expect(all).toHaveBeenCalled();
+      expect(mem.state(HASH)).toEqual(DRAINING);
+      vi.spyOn(d.buildOwners!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toEqual(DRAINING);
+      // Readable again: decided, released, the state as it was.
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      expect(mem.state(HASH)).toEqual(DRAINING);
+    });
+
+    it('an idle build held relay_unchecked, released late: due from its release, not born overdue', async () => {
+      const { d, owners, mem } = await withMemory({ lease: false, checked: false });
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([]);
+      expect(mem.state(HASH)).toBeUndefined();
+      // An hour later a relay epoch-checks an attach, which detaches: now it can be released.
+      at(d, 3600);
+      await sharedInventory(d, 'host-1', [HASH]);
+      await sharedInventory(d, 'host-2', [HASH]);
+      await checked(owners, HASH, 2);
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      expect(mem.state(HASH)).toEqual({ ...DRAINING, until: UNTIL + 3600_000 });
+      expect(await create(d).catch((x) => x)).toMatchObject({ retryAfterS: 5 });
+      // A later answer keeps the first release's due time.
+      at(d, 3700);
+      await sharedInventory(d, 'host-1', [HASH]);
+      await sharedInventory(d, 'host-2', [HASH]);
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toEqual({ ...DRAINING, until: UNTIL + 3600_000 });
+    });
+
+    it('a drain_failed retried by an edit of the drain: due from the retry', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toEqual(DRAINING);
+      at(d, 1000);
+      await sharedInventory(d, 'host-1', [HASH]);
+      await sharedInventory(d, 'host-2', [HASH]);
+      await report(d, { buildId: HASH, event: 'drain_failed', reason: 'no_answer' });
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toBeUndefined();
+      // The admin edits the drain (its since kept): the failure is forgotten, the build released again.
+      d.hosts!.setDrain('host-1', { ...DRAIN, reason: 'retry' });
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      expect(mem.state(HASH)).toEqual({ ...DRAINING, until: UNTIL + 1000_000 });
     });
 
     it('a drain_failed drops its state at once: the held build answers as before (ruling 2)', async () => {
