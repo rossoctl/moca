@@ -102,10 +102,12 @@ printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 stop)
   u="${!#}"
-  # $MOCK_STATE/provisioner-on-stop: the provisioner mounts the root afresh meanwhile (once).
+  # $MOCK_STATE/provisioner-on-stop: the provisioner mounts the root afresh meanwhile (once), on the
+  # number the file holds (0:948 when empty).
   if [[ -e "$MOCK_STATE/provisioner-on-stop" ]]; then
+    mm="$(cat "$MOCK_STATE/provisioner-on-stop")"
     rm -f "$MOCK_STATE/provisioner-on-stop"
-    echo "300 1 0:948 / $MOCK_MP rw,relatime - ceph mon:/vol rw,name=moca,secret=<hidden>" >>"$MI"
+    echo "300 1 ${mm:-0:948} / $MOCK_MP rw,relatime - ceph mon:/vol rw,name=moca,secret=<hidden>" >>"$MI"
   fi
   case "$u" in
   sbx-worker@*.service) id="${u#sbx-worker@}"; id="${id%.service}"
@@ -340,6 +342,18 @@ sr recover || fail "recover exited $?"
 grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail 'the jail bind of the old superblock was not detached'
 grep -qxF "mount -i -T $TMP/fstab -o noshare $MP" "$MOCK_LOG" || fail "no mount at the fstab's point: $(cat "$MOCK_LOG")"
 pass 'a cut that really unmounted: the old binds are detached and the root mounted at the configured point'
+
+# A cut that unmounted (0) frees the old number, and the kernel can hand it out at once: the
+# provisioner remounts during the wait on that same 0:947 and source. That fresh mount holds
+# SBX_SHARED and is not detached; the old jail bind, which does not, still is (#1455 review).
+setup
+echo 0 >"$MOCK_STATE/cut-rc"
+echo 0:947 >"$MOCK_STATE/provisioner-on-stop"
+sr recover || fail "recover exited $?"
+grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail 'the jail bind of the old superblock was not detached'
+! grep -qxF "umount -l $MP" "$MOCK_LOG" || fail "after a cut that unmounted, the provisioner's fresh mount on the reused number was detached: $(cat "$MOCK_LOG")"
+! grep -q '^mount ' "$MOCK_LOG" && [[ "$(state)" == ok ]] || fail "the provisioner's fresh mount was not the one accepted: $(state)"
+pass "after a cut that unmounted, a fresh mount that holds SBX_SHARED on the reused number (the provisioner's) is never detached"
 
 # --- what the detach takes: the old superblock's mounts only -------------------------------------
 # A pod's token tmpfs and another cluster's ceph mount that were given the same number (freed numbers

@@ -38,7 +38,9 @@
 #   5. detach: `umount -l` every mount of the old superblock, the latest first (jail binds, then the
 #      root): a network type, the old source and, when the root was still mounted at the cut, the old
 #      maj:min. All three, since the kernel reuses a freed anonymous number at once (Task 8: a good
-#      fresh mount came back as the same 0:947; a pod's token tmpfs can land on it too). With the root
+#      fresh mount came back as the same 0:947; a pod's token tmpfs can land on it too). A mount that
+#      holds SBX_SHARED is the old root only after a busy cut (32); after an unmount (0), or with the
+#      root gone at the cut, it is a fresh one (the provisioner's) and is left. With the root
 #      already gone, the source is the one last seen mounted ($STATE/.source, mountinfo's own
 #      string), or else the fstab's (a form the kernel may rewrite: mon hostnames resolved to
 #      ip:port). The number is never used to judge the new mount;
@@ -505,6 +507,10 @@ recover() {
       [[ "$t" =~ $NET_RE && "$src" == "$known" ]] || continue
       if [[ -n "$old_mm" ]]; then
         [[ "$mm" == "$old_mm" ]] || continue
+        # The cut unmounted (0): the old number is free and the provisioner's remount can be given
+        # it, so a mount that holds SBX_SHARED now is a fresh one. After 32 the old root is still at
+        # the point and is detached.
+        [[ "$cut_rc" != 0 ]] || ! holds "$pt" || continue
       else
         # The root was gone at the cut: a mount that holds SBX_SHARED now is a fresh one.
         ! holds "$pt" || continue
