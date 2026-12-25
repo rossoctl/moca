@@ -374,6 +374,45 @@ describe('orphanDecisions (host failover §6.4)', () => {
       },
     );
 
+    it.each(['stale', 'unreachable'] as const)(
+      "a fresh owner reporting %s is still stuck on the fence's refusal, never a move",
+      (state) => {
+        const orphanAt = NOW_MS - 10 * FENCE_MS;
+        for (const [reason, fence] of [
+          ['incomplete', { ...FENCE, freezeS: undefined }],
+          ['blocklist_off', { ...FENCE, blocklistOnTimeout: false }],
+        ] as const) {
+          const records = {
+            'host-a': shared(NOW_S - 5, fence, root(state)),
+            'host-b': shared(NOW_S),
+          };
+          expect(orphanDecisions(input({ records })), reason).toEqual([
+            { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+            { kind: 'stuck', buildId: BUILD, reason },
+          ]);
+          expect(orphanDecisions(input({ records, owner: { orphanAt } })), reason).toEqual([
+            { kind: 'stuck', buildId: BUILD, reason },
+          ]);
+        }
+      },
+    );
+
+    it.each(['stale', 'unreachable'] as const)(
+      'a fresh owner reporting %s is stuck relay_too_old without a live write from this release',
+      (state) => {
+        const records = reporting(root(state));
+        const stuck = { kind: 'stuck', buildId: BUILD, reason: 'relay_too_old' };
+        for (const owner of [{ liveV: undefined }, { liveV: 1 }]) {
+          expect(orphanDecisions(input({ records, owner }))).toEqual([
+            { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+            stuck,
+          ]);
+          const late = { ...owner, orphanAt: NOW_MS - 10 * FENCE_MS };
+          expect(orphanDecisions(input({ records, owner: late }))).toEqual([stuck]);
+        }
+      },
+    );
+
     it('a live marker still holds off the mark: the gated workers must have detached', () => {
       const records = reporting(root('stale'));
       expect(orphanDecisions(input({ records, owner: { liveAt: NOW_MS - 1000 } }))).toEqual([]);

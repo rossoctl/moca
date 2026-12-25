@@ -65,6 +65,11 @@ describe('fenceOf (host failover §6.4)', () => {
       ok: true,
       fenceS: 220,
     });
+    // With the liveness frame (detectS 15): max(60 + 6, 15 + 30 + 60 + 60) + 30 = 195.
+    expect(fenceOf(recs({ ...DEFAULTS, sessionAutocloseS: 60, detectS: 15 }), 30)).toEqual({
+      ok: true,
+      fenceS: 195,
+    });
     // 185 + 6 = 191 > 190: freezeS tips the Ceph side over the workers'.
     expect(fenceOf(recs({ ...DEFAULTS, sessionAutocloseS: 185 }), 30)).toEqual({
       ok: true,
@@ -77,6 +82,13 @@ describe('fenceOf (host failover §6.4)', () => {
       ok: true,
       fenceS: 350,
     });
+  });
+
+  it('takes the Ceph side per term, not per host: max autoclose + max freezeS', () => {
+    // 500 + 20 + 30 = 550; per host it would be max(500 + 6, 300 + 20) + 30 = 536.
+    const a = { ...DEFAULTS, sessionAutocloseS: 500, freezeS: 6 };
+    const b = { ...DEFAULTS, sessionAutocloseS: 300, freezeS: 20 };
+    expect(fenceOf(recs(a, b), 30)).toEqual({ ok: true, fenceS: 550 });
   });
 
   it('incomplete when any counted host lacks freezeS (an older worker or agent): no failover anywhere', () => {

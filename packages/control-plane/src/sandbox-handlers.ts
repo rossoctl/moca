@@ -2822,9 +2822,9 @@ async function unattachedBuild(
  * no state, the takeover time is orphanAt plus T_fence over the persisted fence reports; or, in the
  * sweep's order, the fence's refusal is the stuck reason, then `relay_too_old` for a record with no
  * live write from a relay at this release (relayCurrent). That fallback checks no move target: a
- * build with none reads as a wait until its sweep state says `no_failover_target`. A record that cannot be
- * read, the ownership record or the fence reports, is `503 redis_unavailable`: going on could
- * take the lease this check exists to prevent. A malformed ownership record is refused the same
+ * build with none reads as a wait until its sweep state says `no_failover_target` or
+ * `target_shared_root_not_ok`. A record that cannot be read, the ownership record or the fence
+ * reports, is `503 redis_unavailable`: going on could take the lease this check exists to prevent. A malformed ownership record is refused the same
  * way, with a message naming the record rather than Redis.
  */
 async function orphanRefusal(
