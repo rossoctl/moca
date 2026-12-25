@@ -68,8 +68,8 @@ case "$1" in
   exit "$rc" ;;
 -l)
   drop "$2"
-  [[ ! -e "$MOCK_STATE/provisioner" || "$2" != "$MP" ]] ||
-    echo "300 1 0:947 / $MP rw,relatime - ceph mon:/vol rw,name=moca,secret=<hidden>" >>"$MI"
+  [[ ! -e "$MOCK_STATE/provisioner" || "$2" != "$MOCK_MP" ]] ||
+    echo "300 1 0:947 / $MOCK_MP rw,relatime - ceph mon:/vol rw,name=moca,secret=<hidden>" >>"$MI"
   exit 0 ;;
 esac
 exit 1
@@ -102,6 +102,11 @@ printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 case "$1" in
 stop)
   u="${!#}"
+  # $MOCK_STATE/provisioner-on-stop: the provisioner mounts the root afresh meanwhile (once).
+  if [[ -e "$MOCK_STATE/provisioner-on-stop" ]]; then
+    rm -f "$MOCK_STATE/provisioner-on-stop"
+    echo "300 1 0:948 / $MOCK_MP rw,relatime - ceph mon:/vol rw,name=moca,secret=<hidden>" >>"$MI"
+  fi
   case "$u" in
   sbx-worker@*.service) id="${u#sbx-worker@}"; id="${id%.service}"
     [[ -e "$MOCK_STATE/stuck-$id" ]] || echo 'populated 0' >"$CG/sbx.slice/sbx-$id.slice/cgroup.events" ;;
@@ -129,6 +134,9 @@ printf 'dd %s\n' "$*" >>"$MOCK_LOG"
 { : >&9; } 2>/dev/null && echo 'fd 9 open in dd' >>"$MOCK_LOG"
 of=''
 for a in "$@"; do [[ "$a" != of=* ]] || of="${a#of=}"; done
+# $MOCK_STATE/stale-during-probe: check's 900 s rule marks the recovery stuck while it probes.
+[[ ! -e "$MOCK_STATE/stale-during-probe" ]] ||
+  echo '{"since":1,"reason":"recovery_stuck: test"}' >"$SBX_SHARED_STATE/stale"
 [[ ! -e "$MOCK_STATE/probe-fail" ]] || { echo "dd: fsync failed for '$of': Input/output error" >&2; exit 1; }
 if [[ -p "$MOCK_STATE/probe-hang" ]]; then
   echo $$ >"$MOCK_STATE/probe-hang"
@@ -162,6 +170,9 @@ if [[ "${!#}" == "$SBX_SHARED_STATE/ok" ]]; then
   n=0
   for f in "$SBX_SHARED_STATE"/recover-*; do [[ ! -e "$f" ]] || n=$((n + 1)); done
   echo "ok written with $n requests left" >>"$MOCK_LOG"
+  # $MOCK_STATE/stale-at-gate: check's lock-free recovery_stuck lands just as the gate is written.
+  [[ ! -e "$MOCK_STATE/stale-at-gate" ]] ||
+    echo '{"since":1,"reason":"recovery_stuck: at the gate"}' >"$SBX_SHARED_STATE/stale"
 fi
 exec /bin/mv "$@"
 MOCK
@@ -172,7 +183,8 @@ if [[ "$*" == +%s ]]; then echo $(($(cat "$MOCK_STATE/now-ds") / 10)); exit 0; f
 exec /bin/date "$@"
 MOCK
 chmod +x "$TMP/bin"/*
-export PATH="$TMP/bin:$PATH" MI CG MP
+# MOCK_MP, not MP: the script has a variable MP of its own, which its children inherit.
+export PATH="$TMP/bin:$PATH" MI CG MOCK_MP="$MP"
 
 # The provisioner's mount script, in the shape of the one it installs: a guard, then the key from
 # its own file into mount's options.
@@ -355,6 +367,17 @@ sr recover || fail "recover exited $?"
 ! grep -q "^umount" "$MOCK_LOG" || fail "a local filesystem holding SBX_SHARED was cut or detached: $(grep '^umount' "$MOCK_LOG")"
 pass 'a local filesystem holding SBX_SHARED is never cut or detached'
 
+# The root already gone at the start, and the provisioner mounts it afresh during the stop (same
+# source): that fresh mount holds SBX_SHARED, so it is not the old superblock's and is not detached.
+setup
+awk -v p="$MP" '$5 != p' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"
+touch "$MOCK_STATE/provisioner-on-stop"
+sr recover || fail "recover exited $?"
+grep -qxF "umount -l $TMP/jail/w1/root" "$MOCK_LOG" || fail 'the old jail bind was not detached'
+! grep -qxF "umount -l $MP" "$MOCK_LOG" || fail "the provisioner's fresh mount was detached as the old superblock's"
+! grep -q '^mount ' "$MOCK_LOG" && [[ "$(state)" == ok ]] || fail "the provisioner's fresh mount was not the one accepted: $(state)"
+pass "with the root already gone, a fresh mount that holds SBX_SHARED (the provisioner's) is never detached"
+
 # --- a cut that did not answer 0 or 32 --------------------------------------------------------------
 setup
 echo 1 >"$MOCK_STATE/cut-rc"
@@ -500,7 +523,25 @@ sr recover || fail "recover exited $?"
 [[ "$(state)" == stale ]] || fail "$(state)"
 ! grep -q '^umount\|^mount\|^systemctl stop' "$MOCK_LOG" || fail 'a recovery on a stale root acted'
 [[ "$(requests_left)" == 0 ]] || fail 'the requests on a stale root are left'
-pass 'a recovery on a stale root changes nothing but its requests: a reboot is the way out'
+# A bad setting on a stale root: stale stays (only a reboot ends it); the requests go.
+setup
+echo '{"since":7,"reason":"processes_left: sbx-worker@w1.service"}' >"$SBX_SHARED_STATE/stale"
+chmod 0644 "$TMP/fstab"
+rc=0; sr recover || rc=$?
+[[ "$rc" == 2 && "$(state)" == stale && "$(reason stale)" == processes_left* ]] || fail "a bad setting on a stale root: exit $rc, $(state) $(reason "$(state)")"
+[[ "$(requests_left)" == 0 ]] || fail 'a bad setting on a stale root kept the requests'
+# check's 900 s rule marks the recovery stuck (stale) while it probes, without the lock: the
+# recovery's passing probe does not open the gate over it.
+setup
+touch "$MOCK_STATE/stale-during-probe"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == stale && "$(reason stale)" == recovery_stuck* ]] || fail "a recovery overwrote a stale recovery_stuck: $(state)"
+[[ "$(requests_left)" == 0 ]] || fail 'requests left'
+setup
+touch "$MOCK_STATE/stale-at-gate"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == stale && "$(reason stale)" == "recovery_stuck: at the gate" ]] || fail "a stale written as the gate opened left the gate open: $(state)"
+pass 'a recovery on a stale root changes nothing but its requests: a reboot is the way out; nor does a bad setting, nor a recovery that check marked stuck meanwhile'
 
 # --- check ----------------------------------------------------------------------------------------
 setup

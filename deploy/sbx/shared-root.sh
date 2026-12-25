@@ -120,8 +120,6 @@ log() {
 }
 mode_owner() { stat -c '%a %u' "$1" 2>/dev/null || stat -f '%Lp %u' "$1"; }
 env_value() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -1 | cut -d= -f2-; }
-# unescape S: mountinfo's octal escapes (\040 a space, \011, \012, \134) decoded.
-unescape() { printf '%b' "${1//\\/\\0}"; }
 secs() { # secs NAME VALUE MAX MIN: VALUE, whole seconds in [MIN, MAX], or refuse
   [[ "$2" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (($2 >= $4 && $2 <= $3)) ||
     refuse "$1 must be whole seconds, $4 to $3, without a leading zero (it is '$2')"
@@ -168,9 +166,16 @@ fi
 
 # set_state STATE REASON: STATE's file, then the others removed. Every state but ok closes the gate
 # first; ok is written before recovering goes, so the gate is the last thing written. The since of a
-# state that already holds is kept.
+# state that already holds is kept. `stale` is never replaced: only a reboot (tmpfs) ends it. That
+# holds against check's lock-free recovery_stuck too: a recovery whose ok lands as check writes
+# stale finds stale after its write and takes the gate down again.
 set_state() {
   local s="$1" since tmp o
+  if [[ "$s" != stale && -e "$STATE/stale" ]]; then
+    rm -f "$STATE/ok" "$STATE/recovering" "$STATE/unreachable"
+    log stale why "kept: $s ($2) does not replace stale; a reboot is the way out"
+    return 0
+  fi
   since="$(since_of "$s")"
   [[ -n "$since" ]] || since="$(date +%s)"
   [[ "$s" == ok ]] || rm -f "$STATE/ok"
@@ -178,7 +183,12 @@ set_state() {
   jq -nc --argjson since "$since" --arg reason "$2" '{since: $since, reason: $reason}' >"$tmp"
   chmod 0644 "$tmp"
   mv -f "$tmp" "$STATE/$s"
-  for o in $STATES; do [[ "$o" == "$s" ]] || rm -f "$STATE/$o"; done
+  if [[ "$s" == ok && -e "$STATE/stale" ]]; then
+    rm -f "$STATE/ok" "$STATE/recovering" "$STATE/unreachable"
+    log stale why 'kept: stale was written as the gate opened; a reboot is the way out'
+    return 0
+  fi
+  for o in $STATES; do [[ "$o" == "$s" || "$o" == stale ]] || rm -f "$STATE/$o"; done
   log "$s" reason "$2"
 }
 requests() { local f; for f in "$STATE"/recover-*; do [[ ! -e "$f" ]] || printf '%s\n' "$f"; done; }
@@ -229,7 +239,9 @@ mounts() {
     read -r _ _ mm _ pt _ <<<"$line"
     rest="${line#* - }"
     read -r t src _ <<<"$rest"
-    pt="$(unescape "$pt")" src="$(unescape "$src")"
+    # Decoded only when escaped (no fork either way: mountinfo is read on every check).
+    [[ "$pt" != *\\* ]] || printf -v pt '%b' "${pt//\\/\\0}"
+    [[ "$src" != *\\* ]] || printf -v src '%b' "${src//\\/\\0}"
     [[ "$pt" != *$'\t'* && "$pt" != *$'\n'* ]] || continue
     printf '%s\t%s\t%s\t%s\n' "$mm" "$t" "$src" "$pt"
   done <"$SYS/proc/self/mountinfo"
