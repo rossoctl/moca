@@ -139,11 +139,21 @@
 # agent's sbx-shared-root.sh opens (once the shared root probes healthy) is open, systemd's own
 # auto-restart included, and systemd never restarts a worker whose fence left the storage in doubt
 # (exit 76; its recovery reopens the gate, and the agent starts it again). A skipped start is
-# neither a failure nor a restart. --host-agent adds it to the shared workers installed before it. It is written only once
-# $SBX_LIBEXEC_DIR/sbx-shared-root.sh is there (install-host.sh --host-agent installs it): without it
-# nothing would ever open the gate, so the worker runs ungated, as before, and a log line says to
-# install the host agent and then the worker again; a re-install without it removes the drop-in. It is
-# the manifest's `file <path>`, removed with the worker. With the gate closed (no
+# neither a failure nor a restart. --host-agent adds it to the shared workers installed before it. A
+# shared worker needs the host's recovery, which --host-agent installs in one go:
+# $SBX_LIBEXEC_DIR/sbx-shared-root.sh and its units sbx-shared-recover.path and .service. Without them
+# the install is refused before anything is written (final review I1): nothing would ever open the
+# gate, and a fence's cut of the host's mount, which the worker makes only on an armed host, would
+# have no recovery behind it. Install the host agent first, then the worker. The drop-in is the
+# manifest's `file <path>`, removed with the worker.
+#
+# Upgrades of the worker binary (SBX_WORKER_BIN, one for all the host's workers): on a host with
+# shared workers, stop every shared worker, then start them all on the new binary; never roll them
+# one at a time. A new worker's fence cuts the host's one shared mount, and an older peer beside it
+# does not read the gate after its fsyncs, so it could report done an Exec the cut dropped. A shared
+# install warns, and restarts nothing else, when another shared worker on this host still runs a
+# build other than SBX_WORKER_BIN (its /proc/<MainPID>/exe is not that file; SBX_PROC_DIR, default
+# /proc, is a test seam). With the gate closed (no
 # $SBX_SHARED_STATE/ok; SBX_SHARED_STATE, default /run/sbx/shared, is a test seam), systemd skips the
 # restart, so the install does not wait for an attach (it says so): the agent's first wanted run after
 # the gate opens starts the worker.
@@ -1083,6 +1093,13 @@ check_shared() {
     die "cannot read the device of SBX_SHARED ($shared) or SBX_SRV ($srv)"
   [[ "$shared_dev" != "$srv_dev" ]] ||
     die "SBX_SHARED='$SBX_SHARED' ($shared) is on the same filesystem as SBX_SRV ($srv): host failover spec §3 puts them on different storage, so that an older worker binary, which knows nothing of shared mode, fails closed at its own same-device check instead of writing the shared root unguarded"
+  # The host's recovery (see the header): a shared worker is never installed without it.
+  local f missing=()
+  for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
+    [[ -f "$f" ]] || missing+=("$f")
+  done
+  ((${#missing[@]} == 0)) ||
+    die "SBX_SHARED is set, but this host has no shared-root recovery (missing: ${missing[*]}): a shared worker's start gate would never open and a fence's cut would have no recovery behind it. Install the host agent first (install-host.sh --host-agent HOST_BUNDLE_DIR installs sbx-shared-root.sh and its two units), then install this worker again"
   W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
 
@@ -1351,16 +1368,15 @@ install_worker() {
     chmod 0644 "$dropin_dir/egress.conf"
   fi
   # The shared root's start gate (see the header), before the daemon-reload and the restart.
+  # check_shared refused a shared worker on a host without the recovery that opens it.
   local gate_conf="$dropin_dir/shared.conf" gated=''
-  if [[ -n "$SBX_SHARED" && -f "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" ]]; then
+  if [[ -n "$SBX_SHARED" ]]; then
     write_gate_dropin "$id"
     gated=1
   else
     rm -f "$gate_conf"
     [[ ! -f "$SBX_ENV_DIR/manifest" ]] || drop_manifest_lines -x -e "file $gate_conf"
     rmdir "$dropin_dir" 2>/dev/null || true
-    [[ -z "$SBX_SHARED" ]] ||
-      log "sbx-worker@$id runs in shared mode with no start gate: no $SBX_LIBEXEC_DIR/sbx-shared-root.sh, so it starts whatever the shared root's state and systemd restarts it after any fence; install the host agent first (install-host.sh --host-agent), then install this worker again"
   fi
   record "worker sbx-worker@$id $SBX_ENV_DIR/workers/$id.env $SBX_UNIT_DIR/sbx-$id.slice"
   systemctl daemon-reload || die "systemctl daemon-reload failed before starting sbx-worker@$id"
@@ -1383,6 +1399,7 @@ install_worker() {
   # restart with "start request repeated too quickly" until reset; a re-run after the fix is how an
   # operator brings it back (as deploy/microvm/setup-microvm.sh does).
   systemctl reset-failed "sbx-worker@$id.service" || true
+  [[ -z "$SBX_SHARED" ]] || warn_mixed_builds "$id"
   systemctl restart "sbx-worker@$id.service" || die "sbx-worker@$id failed to start; the reason is in: journalctl -u sbx-worker@$id"
   # An operator's install over an id the agent installed makes it the operator's, once its restart
   # succeeded: the agent lines and the agent's token file go, so the agent never takes it over,
@@ -1402,6 +1419,25 @@ install_worker() {
     record "agent-installed $id $W_DEFAULTS_SHA"
     trap - EXIT
   fi
+}
+
+# warn_mixed_builds ID: says so when another shared worker on this host runs a build other than
+# SBX_WORKER_BIN (see the header). It restarts nothing.
+warn_mixed_builds() {
+  local id="$1" wenv wid wsh pid old=()
+  for wenv in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$wenv" ]] || continue
+    wid="${wenv##*/}"; wid="${wid%.env}"
+    [[ "$wid" != "$id" ]] || continue
+    grep -q "^worker sbx-worker@$wid " "$SBX_ENV_DIR/manifest" 2>/dev/null || continue
+    wsh="$(env_value SH_WORKSPACE_SHARED "$wenv")"
+    [[ -n "$wsh" && "$wsh" != 0 ]] || continue
+    pid="$(systemctl show -p MainPID --value "sbx-worker@$wid.service" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    [[ "${SBX_PROC_DIR:-/proc}/$pid/exe" -ef "$SBX_WORKER_BIN" ]] || old+=("sbx-worker@$wid")
+  done
+  ((${#old[@]} == 0)) ||
+    log "WARNING: ${old[*]} on this host still run(s) another build than $SBX_WORKER_BIN, which sbx-worker@$id now starts: two builds on one host's shared root are unsafe once its gate is armed (an older worker does not read the gate after its fsyncs, so a newer one's fence cut could have it report done an Exec whose data was dropped). Stop every shared worker on this host, then start them all (the runbook's upgrade order); this install restarts nothing else"
 }
 
 operator_takeover() { # operator_takeover ID: an operator's install of ID drops the agent's lines and token
