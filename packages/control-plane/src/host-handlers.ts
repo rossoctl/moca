@@ -1019,6 +1019,7 @@ function reportable(y: TemplateBuild, host: string): void {
 async function releaseOwnership(
   deps: CpDeps,
   host: string,
+  docs: readonly TemplateDoc[],
   doc: TemplateDoc,
   target: TemplateBuild,
   ownerEpoch: number,
@@ -1044,12 +1045,16 @@ async function releaseOwnership(
   const lastS = Math.max(st.at, hosts.records.get(host)?.at ?? -Infinity);
   if (nowMs - lastS * 1000 > HOST_SILENT_S * 1000)
     return refuse('host_silent', `host ${host} has sent no inventory for ${HOST_SILENT_S} s`);
+  // Every record: a sibling carrying the same worker is judged by its own, as the wanted answer
+  // judges it (worker_shared). This build's may differ from `rec` if it moved between the reads;
+  // the release script's epoch check decides then.
+  const all = (await owners.all()).owners;
   const d = drainDecisions({
     host,
     drain: st.drain,
-    owners: new Map([[buildId, rec]]),
+    owners: all,
     hosts,
-    docs: [doc],
+    docs,
     live: hostLives(deps),
     draining: deps.hosts!.draining(),
     nowMs,
@@ -1361,7 +1366,15 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       return { status: 200, body: { recorded: null } };
     }
     if (event === 'released')
-      return releaseOwnership(deps, host, doc, target, b.ownerEpoch as number, b.idle === true);
+      return releaseOwnership(
+        deps,
+        host,
+        docs,
+        doc,
+        target,
+        b.ownerEpoch as number,
+        b.idle === true,
+      );
     // The worker answered busy to a preemption's drain-if-idle (self-serve templates §7.3): it
     // runs on, nothing moves, and it is not asked again for PREEMPT_BUSY_S. No lifecycle event, and
     // the agent re-sends it each run for a busy worker: no record (decision 4).

@@ -1,6 +1,6 @@
 import { nextTurn, until } from '@moca/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { MemoryBuildOwners, type BuildOwner } from '../src/build-owner.js';
+import { LIVE_V, MemoryBuildOwners, type BuildOwner } from '../src/build-owner.js';
 import {
   DRAIN_HOLDS,
   drainDecisions,
@@ -1380,11 +1380,15 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
   const FENCED = workerIdOf('t1', HANDLE);
   const fenced = (over: Partial<TemplateBuild> = {}) => docOf({ worker: FENCED, ...over });
   function dIn(over: Over = {}) {
-    const owner = over.owner === null ? undefined : { host: 'host-a', epoch: 3, ...over.owner };
+    // A relay of this release made the build's last live write (relayCurrent), its session gone.
+    const owner =
+      over.owner === null
+        ? undefined
+        : { host: 'host-a', epoch: 3, liveV: LIVE_V, liveVAt: NOW_MS - 60_000, ...over.owner };
     return {
       host: 'host-a',
       drain: DRAIN,
-      owners: new Map(owner ? [[BUILD, owner]] : []),
+      owners: new Map<string, BuildOwner>(owner ? [[BUILD, owner]] : []),
       hosts: {
         records: new Map(
           // host-a's persisted record a second older than its view: the view is the newer report.
@@ -1460,6 +1464,15 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
         'static_worker',
       ],
       [
+        {
+          owner: { liveV: undefined },
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'relay_unchecked',
+      ],
+      [
         { drainFailed: failed, drainCapable: false, live: { 'host-a': view({ shared: false }) } },
         'drain_failed',
       ],
@@ -1496,6 +1509,16 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
     expect(holdOf({ docs: [fenced()] })).toBe('release');
   });
 
+  it('holds a build no relay epoch-checked since its record was made or moved (relay_unchecked)', () => {
+    // An operator-installed worker on a static relay token, named from its handle: the relay admits
+    // it by that token alone, and writes no liveV mark.
+    expect(holdOf({ owner: { liveV: undefined, liveVAt: undefined } })).toBe('relay_unchecked');
+    // An older relay's mark, or an older relay's liveAt written after this release's mark.
+    expect(holdOf({ owner: { liveV: 1 } })).toBe('relay_unchecked');
+    expect(holdOf({ owner: { liveAt: NOW_MS - 1000 } })).toBe('relay_unchecked');
+    expect(holdOf({ owner: {} })).toBe('release');
+  });
+
   it("holds a build the agent failed to drain, with the agent's reason, until the drain is set again", () => {
     const ds = drainDecisions(
       dIn({ drainFailed: { [BUILD]: { reason: 'unit_failed: exit-code/76' } } }),
@@ -1519,10 +1542,11 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
     const docs = (over: Partial<TemplateBuild>) => [
       { ...fenced(), builds: [fenced().builds[0]!, twin(over)] },
     ];
+    const mark = { liveV: LIVE_V, liveVAt: NOW_MS - 60_000 };
     const owners = (b: BuildOwner) =>
       new Map([
-        [BUILD, { host: 'host-a', epoch: 3 }],
-        [OTHER, b],
+        [BUILD, { host: 'host-a', epoch: 3, ...mark }],
+        [OTHER, { ...mark, ...b }],
       ]);
     const holdsBoth = view({ holds: { [BUILD]: 't1', [OTHER]: 't1' } });
     const run = (o: Over, other: BuildOwner) => {

@@ -2334,7 +2334,17 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
    * Built by host-1, which owns it at epoch 2 and drains (grace 120); host-2 holds an assigned
    * copy. Leased by alice unless `lease: false`. Failover and worker tokens on.
    */
-  async function draining(o: { lease?: boolean; record?: boolean; drain?: boolean } = {}) {
+  /**
+   * A relay of this release epoch-checked an attach of the build and has since detached: its
+   * record carries the liveV mark (relayCurrent) and no live marker.
+   */
+  const checked = async (owners: MemoryBuildOwners, buildId: string, epoch: number) => {
+    expect(await owners.live(buildId, 'host-1', epoch, NOW_MS - 3_600_000)).toBe('ok');
+    await owners.clearLive(buildId, 'host-1', epoch);
+  };
+  async function draining(
+    o: { lease?: boolean; record?: boolean; drain?: boolean; checked?: boolean } = {},
+  ) {
     const d = await setup();
     const owners = new MemoryBuildOwners();
     const fence = new MemoryHostFenceStore();
@@ -2363,6 +2373,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
         await owners.markOrphan(HASH, e, 1e15, 0);
         await owners.move(HASH, e, e % 2 === 0 ? 'host-2' : 'host-1', 1e15, 0, 1e15);
       }
+      if (o.checked !== false) await checked(owners, HASH, 2);
     }
     await sharedInventory(d, 'host-1', [HASH]);
     await sharedInventory(d, 'host-2', [HASH]);
@@ -2444,6 +2455,40 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(await refusal(released(d))).toBe('static_worker');
     });
 
+    it('keeps in run an operator-installed worker named from its handle that no relay epoch-checked', async () => {
+      // A static relay token admits it without an epoch, and a static session writes no liveV mark.
+      const { d, owners } = await draining({ checked: false });
+      expect((await d.templates!.get(ID))!.builds[0]!.worker).toBe(WORKER);
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run)).toEqual([HASH]);
+      expect(await refusal(released(d))).toBe('relay_unchecked');
+      expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+      // Once a token-admitted attach is checked by the relay, it is released.
+      await checked(owners, HASH, 2);
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+    });
+
+    it('agrees with the wanted answer on a sibling that carries the same worker and is releasable', async () => {
+      const { d, owners } = await draining();
+      const OTHER = `sha256:${'e'.repeat(64)}`;
+      const handle = (await d.templates!.get(ID))!.builds[0]!.handle!;
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: [
+          ...cur!.builds,
+          { ...cur!.builds[0]!, buildId: OTHER, handle: `${handle.slice(0, 14)}${'f'.repeat(14)}` },
+        ],
+      }));
+      await sharedInventory(d, 'host-1', [HASH, OTHER]);
+      await sharedInventory(d, 'host-2', [HASH, OTHER]);
+      await owners.ensure(OTHER, 'host-1');
+      await checked(owners, OTHER, 0);
+      expect(ids((await wanted(d, 'host-1')).drain).sort()).toEqual([HASH, OTHER].sort());
+      // The report judges the sibling by its own record too: both released, so HASH moves.
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+    });
+
     it('keeps in run a build whose worker another, held build carries (worker_shared)', async () => {
       const { d, owners } = await draining();
       const OTHER = `sha256:${'e'.repeat(64)}`;
@@ -2462,7 +2507,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(w).not.toHaveProperty('drain');
       expect(ids(w.run)).toContain(HASH);
       expect(await refusal(released(d))).toBe('worker_shared');
-      expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+      expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
     });
 
     it('a non-draining host has no `drain` key, and its answer keeps its version', async () => {
@@ -2481,6 +2526,9 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(ids(first.run)).toEqual([HASH]);
       expect(first).not.toHaveProperty('drain');
       expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 0 });
+      // Healed, no relay has checked an attach at it yet: held (relay_unchecked) until one does.
+      expect(await wanted(d, 'host-1')).not.toHaveProperty('drain');
+      await checked(owners, HASH, 0);
       expect((await wanted(d, 'host-1')).drain).toEqual([
         expect.objectContaining({ buildId: HASH, ownerEpoch: 0 }),
       ]);
@@ -2568,7 +2616,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
     it('refuses from a host that is not draining, writing nothing', async () => {
       const { d, owners } = await draining({ drain: false });
       expect(await refusal(released(d))).toBe('not_draining');
-      expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+      expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
       expect(moves(d)).toEqual([]);
     });
 
@@ -2578,13 +2626,13 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
         await sharedInventory(d, 'host-2', [HASH]);
         d.hosts!.setDrain('host-2', DRAIN);
         expect(await refusal(released(d, 2, 'host-2'))).toBe('stale');
-        expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+        expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
       }
       {
         const { d, owners } = await draining();
         expect(await refusal(released(d, 1))).toBe('stale');
         expect(await refusal(released(d, 3))).toBe('stale');
-        expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+        expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
       }
       {
         const { d, owners } = await draining({ record: false });
@@ -2616,7 +2664,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
           sharedRoot: { state: 'ok', since: NOW_S - 3600 },
         });
         expect(await refusal(released(d))).toBe('shared_root_not_ok');
-        expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+        expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
       }
     });
 
@@ -2650,7 +2698,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
         expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
         await change(d);
         expect(await refusal(released(d))).toBe(reason);
-        expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+        expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
       }
     });
 
@@ -2765,7 +2813,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
         extra: { reason: 'drain_failed' },
         message: expect.stringContaining('unit_failed: failed/76'),
       });
-      expect(await owners.get(HASH)).toEqual({ host: 'host-1', epoch: 2 });
+      expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
       // A repeat of the same drain writes nothing and changes nothing: still held.
       await sharedInventory(d, 'host-1', [HASH]);
       expect(await wanted(d, 'host-1')).not.toHaveProperty('drain');

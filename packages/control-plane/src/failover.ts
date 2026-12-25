@@ -314,9 +314,12 @@ export function orphanDecisions(i: {
  * Why a build on a draining host is held running rather than released (plan 4c D3), in the order
  * drainDecisions checks them: crash takeover off (SH_FAILOVER) or worker tokens off (only an
  * epoch-carrying token fences the old host's attach); the build's worker not the one its handle
- * names (`static_worker`: registered with tokens off, or an operator-installed worker on static
- * relay tokens, which the relay admits without an epoch, so it would not refuse the old host's
- * attach after the move); the agent's `drain_failed` for it since the drain was last set; the host
+ * names (`static_worker`: registered with tokens off); no attach of the build epoch-checked by a
+ * relay of this release since its record was made or moved (`relay_unchecked`, relayCurrent, as
+ * the crash path's `relay_too_old`): an operator-installed worker on a static relay token is named
+ * from its handle too, but the relay admits it by that token with no epoch, so it would not refuse
+ * the old host's attach after the move, and a static session writes no liveV mark; the agent's
+ * `drain_failed` for it since the drain was last set; the host
  * not shared, or its agent unable to drain (no `limits.drain`); the host's own shared root not ok
  * by its newer report; no move target, or targets whose shared root is not ok (targetOf). Last,
  * after every build's own decision, `worker_shared`: another build carries the same worker and is
@@ -327,6 +330,7 @@ export const DRAIN_HOLDS = [
   'failover_off',
   'worker_tokens_off',
   'static_worker',
+  'relay_unchecked',
   'drain_failed',
   'not_shared',
   'agent_too_old',
@@ -412,6 +416,7 @@ export function drainDecisions(i: {
       else if (!i.workerTokens) hold('worker_tokens_off');
       else if (b.handle === undefined || b.worker !== workerIdOf(d.id, b.handle))
         hold('static_worker');
+      else if (!relayCurrent(o)) hold('relay_unchecked');
       else if (failed)
         out.push({ kind: 'hold', buildId, reason: 'drain_failed', detail: failed.reason });
       else if (!mine.shared) hold('not_shared');

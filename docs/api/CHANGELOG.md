@@ -37,7 +37,9 @@ design §6.5). Additive:
   `drain` list. An older agent's builds are all held on a draining host (`agent_too_old`).
 - The wanted answer's `drain` (`[{worker, buildId, ownerEpoch, graceSeconds, since}]`, absent when
   empty): of a draining host, each build it owns and holds that can move now (crash takeover and
-  worker tokens on, its worker the epoch-fenced one its handle names, no `drain_failed` for it
+  worker tokens on, its worker the one its handle names (`static_worker`), an attach of it
+  epoch-checked by a relay of this release since its record was made or moved (`relay_unchecked`:
+  an operator-installed worker on a static relay token never is), no `drain_failed` for it
   since the drain was set, the host shared with `limits.drain`, its shared root `ok`, a fresh,
   shared, not draining target with a verified copy and an `ok` root, and every other build of its
   worker released with it). A listed build is in no other list; every other build is held running
