@@ -812,8 +812,8 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
      one shared worker at a time on a shared host. A new worker's fence cuts the host's one shared
      mount, and an older worker beside it does not check the gate after its fsyncs: an fsync of the
      older one that spans the cut can return success, and its Exec is reported done with its data
-     dropped. `install-host.sh` warns (`WARNING: sbx-worker@<id> on this host still run(s) another
-build than ...`) when it starts a shared worker beside another that runs an older build; it
+     dropped. `install-host.sh` warns
+     (`WARNING: sbx-worker@<id> on this host still run(s) another build than ...`) when it starts a shared worker beside another that runs an older build; it
      restarts nothing else, so stop and start the rest yourself:
 
      ```bash
@@ -1052,7 +1052,10 @@ is rebooted, and nothing is lost by rebooting it: its builds have moved or will.
   leaves `recover-*` files waiting, and a check never opens the gate while one waits (fail-closed):
   `systemctl status sbx-shared-recover.path` shows it. Clear it with
   `sudo systemctl reset-failed sbx-shared-recover.path sbx-shared-recover.service`, then
-  `sudo systemctl start sbx-shared-recover.path`; the waiting request then fires.
+  `sudo systemctl start sbx-shared-recover.path`; the waiting request then fires. Until then the
+  host can read lost with no cut behind it: `check` reports `unreachable` before it files its
+  request, so the control plane may move the host's builds while no `umount -f` has run. Clear the
+  start limit before anything else when a host reads `unreachable` and no recovery is logged.
 - **A worker unit in `start-limit-hit`.** systemd counts a start skipped by the gate against
   `StartLimitBurst` (5 in 300 s), since it tests the limit before `ExecCondition=`. A worker whose
   restarts met a closed gate several times stays failed after the gate opens:
