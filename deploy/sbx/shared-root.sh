@@ -12,7 +12,9 @@
 # The state is one file in SBX_SHARED_STATE (default /run/sbx/shared, tmpfs: a reboot clears it):
 # ok (the gate: the shared workers' units start only while it exists), recovering, stale (a reboot
 # is the way out) or unreachable, each holding {"since":<epoch s>,"reason":"..."}. No file is
-# `unknown`, as is a host without SBX_SHARED.
+# `unknown`, as is a host without SBX_SHARED. Beside it, the recovery marker `armed` ({"since":N}),
+# written by every check and recover before any ok and never removed: a shared worker requires ok
+# once it exists (ensure_marker).
 #
 # recover, in this order (each step one JSON line, {"sharedRoot":<step>,...}):
 #   0. take the state lock (fd 9), waiting at most SBX_SHARED_PROBE_S + 10 s (a check holds it for
@@ -173,6 +175,10 @@ fi
 # stale finds stale after its write and takes the gate down again.
 set_state() {
   local s="$1" since tmp o
+  if [[ "$s" == ok ]] && ! ensure_marker; then
+    log error why "the recovery marker ($STATE/armed) cannot be written: the gate stays shut ($2)"
+    return 0
+  fi
   if [[ "$s" != stale && -e "$STATE/stale" ]]; then
     rm -f "$STATE/ok" "$STATE/recovering" "$STATE/unreachable"
     log stale why "kept: $s ($2) does not replace stale; a reboot is the way out"
@@ -192,6 +198,21 @@ set_state() {
   fi
   for o in $STATES; do [[ "$o" == "$s" || "$o" == stale ]] || rm -f "$STATE/$o"; done
   log "$s" reason "$2"
+}
+# ensure_marker: the recovery marker, $STATE/armed: this host runs shared-root recovery. A shared
+# worker arms its gate from it (it requires ok once the marker exists, read at each check), so it is
+# written on every recover and check with SBX_SHARED (status only reads), before anything else and
+# so before any ok; whole (a
+# temporary name, then a rename); and never removed (a reboot clears /run). Fails if it cannot be.
+ensure_marker() {
+  local tmp
+  [[ -f "$STATE/armed" && ! -L "$STATE/armed" ]] && return 0
+  tmp="$(mktemp "$STATE/.armed.XXXXXX")" || return 1
+  if ! { jq -nc --argjson since "$(date +%s)" '{since: $since}' >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATE/armed"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  [[ -f "$STATE/armed" && ! -L "$STATE/armed" ]]
 }
 requests() { local f; for f in "$STATE"/recover-*; do [[ ! -e "$f" ]] || printf '%s\n' "$f"; done; }
 drop_seen() { # drop_seen LIST: remove the request files LIST names (one a line)
@@ -216,6 +237,7 @@ if [[ -z "${SBX_SHARED:-}" ]]; then
   log off why 'SBX_SHARED is unset'
   exit 0
 fi
+ensure_marker || log error why "the recovery marker ($STATE/armed) cannot be written: the gate stays shut"
 [[ "$MODE" != recover ]] || GATE_ON_REFUSE=1
 [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE ]] || refuse "SBX_SHARED='$SBX_SHARED' must be a plain absolute path"
 [[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"

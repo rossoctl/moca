@@ -231,8 +231,9 @@ setup() {
   printf '{"worker":"w1","reason":"storage lost: probe EIO","at":1}' >"$SBX_SHARED_STATE/recover-w1"
 }
 sr() { "$BASH" "$SCRIPT" "$@" >"$TMP/out" 2>&1; }
-state() { # the one state file there is
+state() { # the one state file there is; an ok is never there without the recovery marker
   local s found=''
+  [[ ! -e "$SBX_SHARED_STATE/ok" || -f "$SBX_SHARED_STATE/armed" ]] || fail 'ok exists without the recovery marker (armed)'
   for s in ok recovering stale unreachable; do [[ ! -e "$SBX_SHARED_STATE/$s" ]] || found="$found$s "; done
   printf '%s' "${found% }"
 }
@@ -560,6 +561,32 @@ sr check || fail "check exited $?"
 [[ "$(state)" == ok ]] && ! grep -q '^dd ' "$MOCK_LOG" || fail 'check on ok probed or changed it'
 pass 'check: no state and a healthy probe gives ok; ok is left alone'
 
+# The recovery marker (armed): workers arm their gate from it. Every check and recover with
+# SBX_SHARED writes it, whole (a temporary name, then a rename), before anything else, so before any
+# ok (status only reads); and set_state never writes ok without it: a marker that cannot be written
+# leaves the gate shut.
+for mode in check recover; do
+  setup
+  rm -f "$SBX_SHARED_STATE"/recover-*
+  sr "$mode" || fail "$mode exited $?"
+  jq -e '.since | numbers' "$SBX_SHARED_STATE/armed" >/dev/null 2>&1 || fail "$mode wrote no recovery marker: $(ls -a "$SBX_SHARED_STATE")"
+  [[ -z "$(find "$SBX_SHARED_STATE" -name '.armed*')" ]] || fail "$mode left the marker's temporary file"
+done
+setup
+rm -f "$SBX_SHARED_STATE"/recover-*
+ln -s "$TMP/armed-sentinel" "$SBX_SHARED_STATE/armed"
+sr check || fail "check exited $?"
+[[ ! -e "$TMP/armed-sentinel" && -f "$SBX_SHARED_STATE/armed" && ! -L "$SBX_SHARED_STATE/armed" ]] ||
+  fail 'the recovery marker was written through its final name, not renamed into place'
+setup
+rm -f "$SBX_SHARED_STATE"/recover-*
+mkdir "$SBX_SHARED_STATE/armed" # cannot become the marker
+sr check || fail "check exited $?"
+[[ ! -e "$SBX_SHARED_STATE/ok" ]] || fail 'ok was written without the recovery marker'
+grep -q 'recovery marker' "$TMP/out" || fail "no line says why the gate stays shut: $(cat "$TMP/out")"
+rmdir "$SBX_SHARED_STATE/armed" 2>/dev/null || rm -rf "$SBX_SHARED_STATE/armed"
+pass 'the recovery marker: written whole by every run before any ok, kept once there, and ok is never written without it'
+
 # A worker's fence unlinked ok and filed its request (exit 76): check, finding no state or
 # unreachable, never reopens the gate while any request waits, however healthy the mount probes.
 # The recovery the request fires decides.
@@ -638,9 +665,16 @@ setup
 rm -f "$SBX_SHARED_STATE"/recover-*
 awk -v p="$MP" '$5 != p' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"
 for id in w1 w2; do echo 'populated 0' >"$CG/sbx.slice/sbx-$id.slice/cgroup.events"; done
+# A dangling symlink at the request's final name: a direct write would follow it (creating the
+# sentinel), a rename replaces it.
+ln -s "$TMP/agent-check-sentinel" "$SBX_SHARED_STATE/recover-agent-check"
+printf 'X' >"$SBX_SHARED_STATE/armed" # a marker already there is kept as it is
 sr check || fail "check exited $?"
+[[ "$(cat "$SBX_SHARED_STATE/armed")" == X ]] || fail 'the recovery marker was rewritten or removed'
 [[ "$(state)" == unreachable && "$(reason unreachable)" == not_mounted* ]] || fail "an absent mount: $(state) $(cat "$TMP/out")"
 [[ -f "$SBX_SHARED_STATE/recover-agent-check" ]] || fail 'check filed no recovery request for an absent mount'
+[[ ! -e "$TMP/agent-check-sentinel" && ! -L "$SBX_SHARED_STATE/recover-agent-check" ]] ||
+  fail "the agent's request was written through its final name, not renamed into place"
 jq -e '.worker == "" and (.reason | startswith("check: not_mounted")) and (.at | numbers)' "$SBX_SHARED_STATE/recover-agent-check" >/dev/null ||
   fail "the agent's request does not parse: $(cat "$SBX_SHARED_STATE/recover-agent-check")"
 [[ -z "$(find "$SBX_SHARED_STATE" -name '.recover-*')" ]] || fail "the request's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"

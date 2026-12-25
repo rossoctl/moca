@@ -46,7 +46,7 @@ const (
 	// sharedStateDir is the host's shared-root state, the gate (ok) and the recovery requests, on
 	// tmpfs: sbx-shared-root.sh's default SBX_SHARED_STATE, and the directory sbx-shared-recover.path
 	// watches. It is not a setting: a request filed anywhere else would fire no recovery. Tests
-	// inject their own through fenceOps and armGate.
+	// inject their own through fenceOps and newGate.
 	sharedStateDir = "/run/sbx/shared"
 	// fenceCutWait bounds the fence's wait, after the request, for its cut to return.
 	fenceCutWait = time.Second
@@ -305,28 +305,36 @@ func storageInDoubt(o fenceOps, reason string) {
 	o.exit(fenceRecoverExitCode)
 }
 
-// startGate is the host's shared-root gate, dir/ok, as this worker reads it. It is armed when ok
-// exists once the shared root has answered its first probe: the host runs shared-root recovery,
-// and this worker's unit passed its ExecCondition on it. Unarmed (a host without recovery
-// installed), it always reads open, and storage is judged by the probe alone, as before.
+// startGate is the host's shared-root gate as this worker reads it: dir/ok, armed by the recovery
+// marker dir/armed. sbx-shared-root.sh writes the marker on every run before it ever writes ok,
+// and nothing removes it (a reboot clears /run), so once recovery has run on this host, every
+// shared worker requires ok from its next check on -- one started before the marker (the
+// --host-agent backfill leaves running workers running), or one whose ok was unlinked between its
+// unit's ExecCondition and its first probe, included. The marker is read at each check and latched
+// once seen. With no marker (a host without recovery) the gate reads open, and the probe alone
+// judges storage, as before. The worker never creates either file or the directory.
 type startGate struct {
-	path  string
-	armed bool
+	ok, marker string
+	armed      atomic.Bool
 }
 
-func armGate(dir string) *startGate {
-	p := filepath.Join(dir, "ok")
-	_, err := os.Stat(p)
-	return &startGate{path: p, armed: err == nil}
+func newGate(dir string) *startGate {
+	return &startGate{ok: filepath.Join(dir, "ok"), marker: filepath.Join(dir, "armed")}
 }
 
-// open reports whether ok exists: a stat on tmpfs, cheap enough for every fsync's end. Any error
-// reads closed.
+// open reports whether storage may be trusted as far as the gate goes: unarmed, yes; armed, only
+// while ok exists. Stats on tmpfs, cheap enough for every fsync's end; an error on ok reads closed.
 func (s *startGate) open() bool {
-	if s == nil || !s.armed {
+	if s == nil {
 		return true
 	}
-	_, err := os.Lstat(s.path)
+	if !s.armed.Load() {
+		if _, err := os.Lstat(s.marker); err != nil {
+			return true
+		}
+		s.armed.Store(true)
+	}
+	_, err := os.Lstat(s.ok)
 	return err == nil
 }
 
@@ -335,7 +343,7 @@ func (s *startGate) close() error {
 	if s == nil {
 		return nil
 	}
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(s.ok); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -343,7 +351,8 @@ func (s *startGate) close() error {
 
 // recoverRequest is the fence's request writer: dir/recover-<worker>, JSON {worker, reason, at}
 // (at in epoch seconds), the form sbx-shared-root.sh recover reads and sbx-shared-recover.path
-// fires on. dir is tmpfs (/run), so the write never blocks on the shared root.
+// fires on. dir is tmpfs (/run), so the write never blocks on the shared root. dir is the host's
+// (sbx-shared-root.sh makes it): a missing one is an error, never created here.
 func recoverRequest(dir, worker string, now func() time.Time) func(reason string) error {
 	return func(reason string) error {
 		b, err := json.Marshal(struct {
@@ -354,8 +363,9 @@ func recoverRequest(dir, worker string, now func() time.Time) func(reason string
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
+		// The directory is the host's: no directory, no recovery on this host (and no ok either).
+		if _, err := os.Stat(dir); err != nil {
+			return fmt.Errorf("no shared-root state directory (no recovery on this host): %w", err)
 		}
 		// Written whole under a name recover-* does not match, then renamed: the path unit, and the
 		// recovery that reads it, never see a partial request.
@@ -743,9 +753,9 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	}
 	log.Printf("microvm-worker: %s", mnt.describe(root))
 	lf.setMount(mnt)
-	gate := armGate(sh.StateDir)
-	if !gate.armed {
-		log.Printf("microvm-worker: no shared-root gate at %s: this host runs no shared-root recovery; storage is judged by the probe alone", gate.path)
+	gate := newGate(sh.StateDir)
+	if _, err := os.Lstat(gate.marker); err != nil {
+		log.Printf("microvm-worker: no shared-root recovery marker at %s yet: until one appears the gate reads open and storage is judged by the probe alone", gate.marker)
 	}
 	lf.setGate(gate)
 	go g.RunProbes(ctx)

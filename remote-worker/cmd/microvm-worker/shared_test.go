@@ -665,44 +665,87 @@ func TestFenceRequestFailureStillExits76(t *testing.T) {
 	}
 }
 
-// TestStartGate: the host's ok file as the worker reads it. Armed when ok exists after the storage
-// wait (the host runs shared-root recovery); then open only while ok exists, so a peer's unlink is
-// seen at the next read. A host without the file (no recovery installed) is never armed and reads
-// open: the probe alone judges its storage, as before. close removes ok, and a missing ok is no
-// error.
+// TestStartGate: the host's gate as the worker reads it. It is armed by the recovery marker
+// (dir/armed, which sbx-shared-root.sh writes before it ever writes ok and nothing removes), read
+// at each check and latched once seen; armed, it is open only while ok exists. With no marker (a
+// host without recovery) it reads open and the probe alone judges storage, as before.
 func TestStartGate(t *testing.T) {
-	dir := t.TempDir()
-	ok := filepath.Join(dir, "ok")
-	if err := os.WriteFile(ok, []byte(`{"since":1,"reason":""}`), 0o644); err != nil {
-		t.Fatal(err)
+	write := func(t *testing.T, p string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(`{"since":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	g := armGate(dir)
-	if !g.armed || !g.open() {
-		t.Fatalf("armed=%v open=%v with ok present, want both", g.armed, g.open())
-	}
-	if err := os.Remove(ok); err != nil { // a peer's fence, or recovery
-		t.Fatal(err)
-	}
-	if g.open() {
-		t.Fatal("the gate reads open after a peer removed ok")
-	}
-	if err := g.close(); err != nil {
-		t.Fatalf("close with ok already gone: %v", err)
-	}
-	if err := os.WriteFile(ok, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(ok); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("close left ok: %v", err)
+	gone := func(t *testing.T, p string) {
+		t.Helper()
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	un := armGate(t.TempDir())
-	if un.armed || !un.open() {
-		t.Fatalf("no ok at start: armed=%v open=%v, want unarmed and open", un.armed, un.open())
-	}
+	t.Run("(c) no marker: open without ok", func(t *testing.T) {
+		dir := t.TempDir()
+		g := newGate(dir)
+		if !g.open() {
+			t.Fatal("no marker, no ok: the gate reads closed (a host without recovery would fence every fsync)")
+		}
+	})
+	t.Run("(a) a running worker arms when the marker appears", func(t *testing.T) {
+		dir := t.TempDir()
+		g := newGate(dir) // started before any recovery ran: no marker, no ok
+		if !g.open() {
+			t.Fatal("unarmed gate reads closed")
+		}
+		write(t, filepath.Join(dir, "armed")) // the backfill's agent ran sbx-shared-root.sh
+		write(t, filepath.Join(dir, "ok"))
+		if !g.open() {
+			t.Fatal("armed with ok present: closed")
+		}
+		gone(t, filepath.Join(dir, "ok")) // a peer's fence, before its cut
+		if g.open() {
+			t.Fatal("armed, ok unlinked by a peer: the gate reads open")
+		}
+		gone(t, filepath.Join(dir, "armed")) // latched: a marker once seen stays
+		if g.open() {
+			t.Fatal("the arming did not latch")
+		}
+	})
+	t.Run("(b) ok unlinked before the first probe, the marker present", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "armed"))
+		g := newGate(dir) // ok went between the unit's ExecCondition and here
+		if g.open() {
+			t.Fatal("marker present, no ok: the gate reads open")
+		}
+	})
+	t.Run("close", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "ok"))
+		g := newGate(dir)
+		if err := g.close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "ok")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("close left ok: %v", err)
+		}
+		if err := g.close(); err != nil {
+			t.Fatalf("close with ok already gone: %v", err)
+		}
+	})
+	t.Run("(d) the worker never creates the state directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "shared")
+		g := newGate(dir)
+		_ = g.open()
+		if err := g.close(); err != nil {
+			t.Fatalf("close with no directory: %v", err)
+		}
+		if err := recoverRequest(dir, "sbx_w1", time.Now)("x"); err == nil {
+			t.Fatal("a request with no state directory (no recovery on this host) was filed")
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the worker created %s: %v", dir, err)
+		}
+	})
 	var nilGate *startGate
 	if !nilGate.open() || nilGate.close() != nil {
 		t.Fatal("a nil gate must read open and close as a no-op")
@@ -715,14 +758,16 @@ func TestStartGate(t *testing.T) {
 // unlink, so the Exec is not reported done.
 func TestStorageHealthyReadsTheGate(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "ok"), nil, 0o644); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"armed", "ok"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	r := newFenceRig(t)
 	lf := newLateFence(r.ops("", true))
 	g := selffence.New(selffence.Config{AfterFunc: r.a.after}, func(selffence.Trigger) {}) // the fence is not under test
 	lf.setHealthy(g.Healthy)
-	lf.setGate(armGate(dir))
+	lf.setGate(newGate(dir))
 	h := lf.storageHealthy
 	if !h() {
 		t.Fatal("healthy guard, ok present: unhealthy")
@@ -801,7 +846,14 @@ func TestFenceOutcomeByTrigger(t *testing.T) {
 func TestRecoverRequestFile(t *testing.T) {
 	dir := t.TempDir()
 	req := recoverRequest(dir, "sbx_w1", func() time.Time { return time.Unix(1766700000, 0) })
-	if err := os.WriteFile(filepath.Join(dir, "recover-sbx_w1"), []byte(strings.Repeat("x", 200)), 0o644); err != nil {
+	// A temporary file left longer by an earlier attempt is truncated, not appended to.
+	if err := os.WriteFile(filepath.Join(dir, ".recover-sbx_w1.tmp"), []byte(strings.Repeat("x", 200)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The final name is never opened for writing: a dangling symlink there would be followed by a
+	// direct write (creating the sentinel), while a rename replaces it.
+	sentinel := filepath.Join(t.TempDir(), "sentinel")
+	if err := os.Symlink(sentinel, filepath.Join(dir, "recover-sbx_w1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := req("storage lost: storage probe: EIO"); err != nil {
@@ -830,12 +882,11 @@ func TestRecoverRequestFile(t *testing.T) {
 	if m, _ := filepath.Glob(filepath.Join(dir, ".*")); len(m) != 0 {
 		t.Fatalf("a temporary file was left: %q", m)
 	}
-	// A state directory not there yet (the agent has not run since boot) is made.
-	if err := recoverRequest(filepath.Join(dir, "new"), "sbx_w1", time.Now)("x"); err != nil {
-		t.Fatalf("request into a missing directory: %v", err)
+	if _, err := os.Stat(sentinel); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the request was written through its final name, not renamed into place")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "new", "recover-sbx_w1")); err != nil {
-		t.Fatal(err)
+	if fi, err := os.Lstat(filepath.Join(dir, "recover-sbx_w1")); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("the request is not a regular file: %v %v", fi, err)
 	}
 }
 
