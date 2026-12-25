@@ -19,7 +19,7 @@ import {
   type HostRecord,
   type SharedRoot,
 } from '../src/host-fence.js';
-import { HostRegistry, type HostState } from '../src/host-handlers.js';
+import { HostRegistry, workerIdOf, type HostState } from '../src/host-handlers.js';
 import {
   TEMPLATE_DOC_SCHEMA,
   type TemplateBuild,
@@ -1373,7 +1373,12 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
     failover?: boolean;
     workerTokens?: boolean;
     drainCapable?: boolean;
+    drainFailed?: Record<string, { reason: string }>;
   };
+  /** The build's epoch-fenced worker id: the one its handle names (workerIdOf). */
+  const HANDLE = `b-${'1'.repeat(26)}`;
+  const FENCED = workerIdOf('t1', HANDLE);
+  const fenced = (over: Partial<TemplateBuild> = {}) => docOf({ worker: FENCED, ...over });
   function dIn(over: Over = {}) {
     const owner = over.owner === null ? undefined : { host: 'host-a', epoch: 3, ...over.owner };
     return {
@@ -1387,9 +1392,10 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
         ),
         malformed: [],
       },
-      docs: over.docs ?? [docOf()],
+      docs: over.docs ?? [fenced()],
       live: new Map(Object.entries(over.live ?? { 'host-a': view(), 'host-b': view() })),
       draining: new Set(over.draining ?? ['host-a']),
+      drainFailed: over.drainFailed ?? {},
       nowMs: NOW_MS,
       silentS: HOST_SILENT_S,
       failover: over.failover ?? true,
@@ -1409,7 +1415,7 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
       {
         kind: 'release',
         buildId: BUILD,
-        worker: 't1_b1',
+        worker: FENCED,
         epoch: 3,
         to: 'host-b',
         graceS: 120,
@@ -1420,19 +1426,42 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
 
   it('names the first failing condition, in order (each row also breaks every later one)', () => {
     const noTarget = { 'host-a': view({ sharedRoot: STALE }) };
+    const failed = { [BUILD]: { reason: 'cgroup_left' } };
+    const unfenced = [docOf({ worker: 'sbx_t1_3d3e705ff379' })];
     const rows: [Over, (typeof DRAIN_HOLDS)[number]][] = [
       [
         {
           failover: false,
           workerTokens: false,
+          docs: unfenced,
+          drainFailed: failed,
           drainCapable: false,
           live: { 'host-a': view({ shared: false }) },
         },
         'failover_off',
       ],
       [
-        { workerTokens: false, drainCapable: false, live: { 'host-a': view({ shared: false }) } },
+        {
+          workerTokens: false,
+          docs: unfenced,
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
         'worker_tokens_off',
+      ],
+      [
+        {
+          docs: unfenced,
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'static_worker',
+      ],
+      [
+        { drainFailed: failed, drainCapable: false, live: { 'host-a': view({ shared: false }) } },
+        'drain_failed',
       ],
       [
         { drainCapable: false, live: { 'host-a': view({ shared: false, sharedRoot: STALE }) } },
@@ -1453,7 +1482,76 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
       ],
     ];
     for (const [over, reason] of rows) expect(holdOf(over)).toBe(reason);
-    expect([...new Set(rows.map(([, r]) => r))].sort()).toEqual([...DRAIN_HOLDS].sort());
+    // worker_shared is judged after every build's own decision (below).
+    expect([...new Set(rows.map(([, r]) => r)), 'worker_shared'].sort()).toEqual(
+      [...DRAIN_HOLDS].sort(),
+    );
+  });
+
+  it('holds a build whose worker is not the one its handle names: no epoch fences it (static_worker)', () => {
+    // A worker registered with tokens off (sbx_<template>_<digest12>), an operator-installed one on
+    // static relay tokens, a build with no handle: the relay would not refuse the old host's attach.
+    for (const b of [{ worker: 'sbx_t1_3d3e705ff379' }, { worker: 't1_b1' }, { handle: undefined }])
+      expect(holdOf({ docs: [fenced(b)] })).toBe('static_worker');
+    expect(holdOf({ docs: [fenced()] })).toBe('release');
+  });
+
+  it("holds a build the agent failed to drain, with the agent's reason, until the drain is set again", () => {
+    const ds = drainDecisions(
+      dIn({ drainFailed: { [BUILD]: { reason: 'unit_failed: exit-code/76' } } }),
+    );
+    expect(ds).toEqual([
+      { kind: 'hold', buildId: BUILD, reason: 'drain_failed', detail: 'unit_failed: exit-code/76' },
+    ]);
+    // Another build's failure holds nothing here.
+    expect(holdOf({ drainFailed: { 'sha256:other': { reason: 'no_answer' } } })).toBe('release');
+  });
+
+  it('holds every release whose worker another build carries that is not released too (worker_shared)', () => {
+    // Two builds of t1 whose handles agree in the 12 hex characters a worker id keeps: one worker.
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    const twin = (over: Partial<TemplateBuild>) => ({
+      ...fenced().builds[0]!,
+      handle: `b-${'1'.repeat(12)}${'2'.repeat(14)}`,
+      buildId: OTHER,
+      ...over,
+    });
+    const docs = (over: Partial<TemplateBuild>) => [
+      { ...fenced(), builds: [fenced().builds[0]!, twin(over)] },
+    ];
+    const owners = (b: BuildOwner) =>
+      new Map([
+        [BUILD, { host: 'host-a', epoch: 3 }],
+        [OTHER, b],
+      ]);
+    const holdsBoth = view({ holds: { [BUILD]: 't1', [OTHER]: 't1' } });
+    const run = (o: Over, other: BuildOwner) => {
+      const i = dIn({ live: { 'host-a': holdsBoth, 'host-b': holdsBoth }, ...o });
+      i.owners = owners(other);
+      return drainDecisions(i).map((d) => [d.buildId, d.kind === 'hold' ? d.reason : d.kind]);
+    };
+    // Both released: the worker goes with both.
+    expect(run({ docs: docs({}) }, { host: 'host-a', epoch: 1 })).toEqual([
+      [BUILD, 'release'],
+      [OTHER, 'release'],
+    ]);
+    // The twin is held (its own drain failed): the release becomes a hold.
+    expect(
+      run(
+        { docs: docs({}), drainFailed: { [OTHER]: { reason: 'no_answer' } } },
+        { host: 'host-a', epoch: 1 },
+      ),
+    ).toEqual([
+      [BUILD, 'worker_shared'],
+      [OTHER, 'drain_failed'],
+    ]);
+    // The twin is owned by another host, or retired (not judged at all): held too.
+    expect(run({ docs: docs({}) }, { host: 'host-b', epoch: 1 })).toEqual([
+      [BUILD, 'worker_shared'],
+    ]);
+    expect(run({ docs: docs({ status: 'retired' }) }, { host: 'host-a', epoch: 1 })).toEqual([
+      [BUILD, 'worker_shared'],
+    ]);
   });
 
   it("holds on any shared root of the host's but ok, by its newer report", () => {

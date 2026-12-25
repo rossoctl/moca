@@ -11,7 +11,7 @@ import {
   type SharedRoot,
   type SharedRootState,
 } from './host-fence.js';
-import { heldBy } from './host-handlers.js';
+import { heldBy, workerIdOf } from './host-handlers.js';
 import type { HostDrainRecord } from './host-limits.js';
 import type { TemplateDoc } from './template-catalog.js';
 
@@ -313,18 +313,27 @@ export function orphanDecisions(i: {
 /**
  * Why a build on a draining host is held running rather than released (plan 4c D3), in the order
  * drainDecisions checks them: crash takeover off (SH_FAILOVER) or worker tokens off (only an
- * epoch-carrying token fences the old host's attach); the host not shared, or its agent unable to
- * drain (no `limits.drain`); the host's own shared root not ok by its newer report; no move target,
- * or targets whose shared root is not ok (targetOf). A drain never stops a build it cannot move.
+ * epoch-carrying token fences the old host's attach); the build's worker not the one its handle
+ * names (`static_worker`: registered with tokens off, or an operator-installed worker on static
+ * relay tokens, which the relay admits without an epoch, so it would not refuse the old host's
+ * attach after the move); the agent's `drain_failed` for it since the drain was last set; the host
+ * not shared, or its agent unable to drain (no `limits.drain`); the host's own shared root not ok
+ * by its newer report; no move target, or targets whose shared root is not ok (targetOf). Last,
+ * after every build's own decision, `worker_shared`: another build carries the same worker and is
+ * not released with it, so draining the worker would stop that build too. A drain never stops a
+ * build it cannot move.
  */
 export const DRAIN_HOLDS = [
   'failover_off',
   'worker_tokens_off',
+  'static_worker',
+  'drain_failed',
   'not_shared',
   'agent_too_old',
   'shared_root_not_ok',
   'no_failover_target',
   'target_shared_root_not_ok',
+  'worker_shared',
 ] as const;
 export type DrainHold = (typeof DRAIN_HOLDS)[number];
 
@@ -358,7 +367,8 @@ export type DrainDecision =
       graceS: number;
       since: number;
     }
-  | { kind: 'hold'; buildId: string; reason: DrainHold };
+  /** Held: `detail` is the agent's own reason, for a `drain_failed`. */
+  | { kind: 'hold'; buildId: string; reason: DrainHold; detail?: string };
 
 /**
  * Release or hold (plan 4c D3), for each registered, host-managed build whose ownership record
@@ -383,6 +393,8 @@ export function drainDecisions(i: {
   failover: boolean;
   workerTokens: boolean;
   drainCapable: boolean;
+  /** The agent's `drain_failed` reports since the drain was last set (HostState.drainFailed). */
+  drainFailed: Readonly<Record<string, { reason: string }>>;
 }): DrainDecision[] {
   const out: DrainDecision[] = [];
   const mine = i.live.get(i.host);
@@ -395,8 +407,13 @@ export function drainDecisions(i: {
       if (o?.host !== i.host || mine?.holds[buildId] === undefined) continue;
       seen.add(buildId);
       const hold = (reason: DrainHold) => out.push({ kind: 'hold', buildId, reason });
+      const failed = i.drainFailed[buildId];
       if (!i.failover) hold('failover_off');
       else if (!i.workerTokens) hold('worker_tokens_off');
+      else if (b.handle === undefined || b.worker !== workerIdOf(d.id, b.handle))
+        hold('static_worker');
+      else if (failed)
+        out.push({ kind: 'hold', buildId, reason: 'drain_failed', detail: failed.reason });
       else if (!mine.shared) hold('not_shared');
       else if (!i.drainCapable) hold('agent_too_old');
       else if (rootOf(i.hosts.records.get(i.host), mine) !== 'ok') hold('shared_root_not_ok');
@@ -424,7 +441,19 @@ export function drainDecisions(i: {
           });
       }
     }
-  return out;
+  // One worker can carry two builds (two of one template whose handles agree in the characters
+  // its id keeps): it is drained only when every build it carries, in any state, is released with
+  // it, or the drain would stop a held build under its sandboxes (and its id could then run on two
+  // hosts with no epoch between them).
+  const released = new Set(out.filter((x) => x.kind === 'release').map((x) => x.buildId));
+  const tainted = new Set<string>();
+  for (const d of i.docs)
+    for (const b of d.builds) if (!released.has(b.buildId)) tainted.add(b.worker);
+  return out.map((x) =>
+    x.kind === 'release' && tainted.has(x.worker)
+      ? { kind: 'hold', buildId: x.buildId, reason: 'worker_shared' }
+      : x,
+  );
 }
 
 /** The fresh-host views the failover rules read (HostLive), from the in-memory host registry. */

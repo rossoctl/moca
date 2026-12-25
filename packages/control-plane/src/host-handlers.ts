@@ -294,9 +294,11 @@ export interface HostState {
   drain?: HostDrainRecord;
   /**
    * buildId -> the agent's last `drain_failed` for it (plan 4c D5): its reason as sent (cut to
-   * DRAIN_FAILED_MAX characters) and when. For the operator view; never provenance. A repeat moves
-   * its time. Kept across inventories while the host drains; dropped by an undrain and by the
-   * build's release.
+   * DRAIN_FAILED_MAX characters) and when. It holds the build (drainDecisions, `drain_failed`): back
+   * in `run`, running, until the drain is set again. In this process only, as `refused` is: kept
+   * across inventories while the host drains, dropped by any change of the drain (setDrain: an
+   * undrain, an admin's edit); a control-plane restart forgets it, and the drain is tried again.
+   * For the operator view; never provenance. A repeat moves its time.
    */
   drainFailed?: Record<string, { reason: string; at: number }>;
 }
@@ -388,9 +390,10 @@ export class HostRegistry {
     else this.drained.delete(id);
     const st = this.hosts.get(id);
     if (!st) return;
-    // An undrain forgets the agent's drain failures: they were about a drain that is over.
+    // Any change of the drain (an undrain, a new drain, an admin's edit of its grace or reason)
+    // forgets the agent's drain failures: the builds they held are tried again (plan 4c ruling 3).
     const { drainFailed: _f, ...rest } = st;
-    this.hosts.set(id, this.withDrain(id, dr ? st : rest));
+    this.hosts.set(id, this.withDrain(id, rest));
   }
   /** A host's drain, if it is draining: known before its first inventory, from the hosts store. */
   drain(id: string): HostDrainRecord | undefined {
@@ -1054,9 +1057,15 @@ async function releaseOwnership(
     failover: deps.config.failover === true,
     workerTokens: deps.config.workerTokens === true,
     drainCapable: st.limits.drain === true,
+    drainFailed: st.drainFailed ?? {},
   }).find((x) => x.buildId === buildId);
-  if (!d) return refuse('missing', 'it is no host-managed build');
-  if (d.kind === 'hold') return refuse(d.reason, `held (${d.reason})`);
+  // Not reached: the build is registered, its record names this host and the host holds it (an
+  // inventory holds manifest hashes only, so it is host-managed), which is all drainDecisions lists
+  // a build for. Refused rather than assumed.
+  if (!d)
+    return refuse('missing', 'no release decision for it: not a host-managed build held here');
+  if (d.kind === 'hold')
+    return refuse(d.reason, `held (${d.reason}${d.detail ? `: ${d.detail}` : ''})`);
   const liveMs = (deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S) * 1000;
   const r = await owners.release(buildId, host, ownerEpoch, d.to, nowMs, liveMs);
   if (r !== 'moved') return refuse(r, `the ownership release answered ${r}`);
@@ -1069,7 +1078,6 @@ async function releaseOwnership(
     deps.hosts!.forget(w);
   }
   if (st.refused) delete st.refused[buildId];
-  if (st.drainFailed) delete st.drainFailed[buildId];
   const epoch = ownerEpoch + 1;
   console.error(
     `drain: build ${buildId} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}`,
@@ -2360,6 +2368,7 @@ async function drainReleasesOf(
     failover: deps.config.failover === true,
     workerTokens: deps.config.workerTokens === true,
     drainCapable: mine.limits.drain === true,
+    drainFailed: mine.drainFailed ?? {},
   }))
     if (d.kind === 'release') out.set(d.buildId, d);
   return out;
@@ -2409,7 +2418,6 @@ async function wantedAnswer(
   const p = place(docs, views, nowS, busy, pins);
   // A draining host's builds it can move (plan 4c D3): listed in `drain` instead of any other list.
   const releases = await drainReleasesOf(deps, host, mine, docs, owners);
-  const drainWorkers = new Set([...releases.values()].map((r) => r.worker));
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.
@@ -2520,20 +2528,20 @@ async function wantedAnswer(
   // is sticky to the host running a worker, so placed here is the host whose inventory shows it
   // running, else placement's choice.
   // Best effort, per build (healOwners): the answer, which never reads the records, stands.
-  // The heal covers the `drain` builds as it does `run`'s (their records exist, so it writes none).
+  // Not the `drain` builds: each was released for a record that names this host, so none is missing.
   if (deps.buildOwners) {
     await healOwners(
       deps.buildOwners,
-      [...run.map((e) => e.buildId as string), ...releases.keys()].filter((id) =>
-        builtHere.has(id),
-      ),
+      run.map((e) => e.buildId as string).filter((id) => builtHere.has(id)),
       host,
     );
   }
   // One worker id can serve two builds (two builds of one template from one image): a worker in
   // `run` for one (wanted or graced) is never in `stop` for the other, or every poll would stop and
   // restart it. A retired build in `remove` shares no worker with a build in `run` (liveSnapshots).
-  const runs = new Set([...run.map((e) => e.worker), ...drainWorkers]);
+  // A `drain` worker is in no `stop` either: drainDecisions releases a worker only with every
+  // build it carries (`worker_shared`), so no other build's entry names it.
+  const runs = new Set(run.map((e) => e.worker));
   const stops = stop.filter((e) => !runs.has(e.worker));
   const drain = [...releases.values()].map((r) => ({
     worker: r.worker,

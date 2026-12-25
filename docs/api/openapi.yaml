@@ -5784,10 +5784,14 @@ paths:
                       1.67.0 (host failover design §6.5): of a draining host, the builds to release:
                       each registered, host-managed build whose ownership record names this host
                       and that it holds, when crash takeover (SH_FAILOVER) and worker tokens are
-                      on, the host's last inventory says `limits.shared` and `limits.drain`, its
-                      shared root is `ok` by its newer report, and another fresh, shared, not
+                      on, its worker is the epoch-fenced one its handle names (not one registered
+                      with tokens off, or an operator-installed worker on static relay tokens),
+                      the agent has not reported `drain_failed` for it since the drain was last
+                      set, the host's last inventory says `limits.shared` and `limits.drain`, its
+                      shared root is `ok` by its newer report, another fresh, shared, not
                       draining host holding a verified copy of the build, with its shared root
-                      `ok`, can take it. A listed build is in no other list (not `run`, not
+                      `ok`, can take it, and every other build that worker carries is released
+                      with it. A listed build is in no other list (not `run`, not
                       `stop`), whether its worker runs or not. Any other build the host owns is
                       held: it stays where placement puts it (in `run` while leased), and keeps
                       serving; a drain never stops a worker it cannot move. A host this control
@@ -5874,10 +5878,15 @@ paths:
         repeat of a report that moved the build answers `stale`), after any other it may send it
         again once it has checked the stop again. `drain_failed` with a required `reason` (the
         agent's: `worker_too_old`, `no_answer`, `unit_failed: <result>/<status>`, `cgroup_left`;
-        any other is kept as given): the drain did not happen, nothing moves, the build is held on
-        the host. It writes no record (`recorded: null`); the control plane keeps the last one per
-        build, its reason cut to 200 characters, for the operator view, until the build is released
-        or the host undrained; a repeat moves its time.
+        any other is kept as given): the drain did not happen, nothing moves, and the build is held
+        (`drain_failed`): from the next wanted answer it is out of `drain` and back where placement
+        puts it (in `run` while leased, so the agent starts its worker again), and a `released`
+        for it is refused `drain_failed`, until the drain is set again (an admin's edit of the
+        drain's grace or reason, or an undrain and a new drain; repeating the same drain changes
+        nothing). It writes no record (`recorded: null`); the control plane keeps the last one per
+        build in memory, its reason cut to 200 characters, for the hold and the operator view; a
+        repeat moves its time. A control-plane restart forgets it, and the build is listed in
+        `drain` again.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5980,9 +5989,10 @@ paths:
             `build_in_use`: a `removed` for a retired build whose build id or worker a build
             neither retired nor rejected shares (the wanted state never lists it).
             `release_refused` (1.67.0): a `released` that moved nothing, with its `reason`: a hold
-            (`failover_off`, `worker_tokens_off`, `not_shared`, `agent_too_old`,
-            `shared_root_not_ok`, `no_failover_target`, `target_shared_root_not_ok`, as the `drain`
-            list judges), `not_draining`, `host_silent` (no inventory within 60 s), `live` (a relay
+            (`failover_off`, `worker_tokens_off`, `static_worker`, `drain_failed` (the message
+            carries the agent's reason), `not_shared`, `agent_too_old`, `shared_root_not_ok`,
+            `no_failover_target`, `target_shared_root_not_ok`, `worker_shared`, as the `drain` list
+            judges), `not_draining`, `host_silent` (no inventory within 60 s), `live` (a relay
             holds a live marker for the build), `stale` (the record names another host or epoch:
             the release happened, or the crash path moved it) or `missing` (no record)
           content:
@@ -5998,11 +6008,14 @@ paths:
                           [
                             failover_off,
                             worker_tokens_off,
+                            static_worker,
+                            drain_failed,
                             not_shared,
                             agent_too_old,
                             shared_root_not_ok,
                             no_failover_target,
                             target_shared_root_not_ok,
+                            worker_shared,
                             not_draining,
                             host_silent,
                             live,
