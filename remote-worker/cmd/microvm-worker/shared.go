@@ -190,6 +190,14 @@ type fenceOps struct {
 	// relay-loss fence that finds it closed after its flush (another worker's fence) is in doubt.
 	gateOpen  func() bool
 	closeGate func() error
+	// gateArmed is the gate's arming read at fence time (startGate.armedNow), nil = unarmed. Only
+	// an armed host cuts (final review I1): there every shared worker reads ok after each fsync, so
+	// a peer's fsync that spans the abort fails its Exec, and recovery remounts. An unarmed host has
+	// no recovery and its peers read no gate, so a cut would let a peer report done an Exec whose
+	// data the abort dropped: there the fence does not cut, as before plan 4b. (A pre-4b peer on an
+	// armed host reads no gate either: the upgrade order stops all of a host's shared workers
+	// together, so the two binaries never run side by side.)
+	gateArmed func() bool
 	after     func(time.Duration, func()) selffence.Timer
 	exit      func(int)
 }
@@ -203,7 +211,8 @@ type fenceOps struct {
 //     the worker.
 //   - exit 76: storage in doubt -- a storage loss (always: a probe, an fsync, Adopt), a freeze
 //     (always), or a relay loss whose Close or syncfs passed its bound, or whose syncfs failed. The
-//     worker cuts the shared mount, files the recovery request, and exits; the unit's drop-in
+//     worker cuts the shared mount (on an armed host only: gateArmed), files the recovery request,
+//     and exits; the unit's drop-in
 //     (RestartPreventExitStatus=76) and the gate keep it down until the host has recovered the
 //     mount.
 //
@@ -302,7 +311,8 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 //     the cut can return success for data the abort dropped (plan 4b Task 8), and each fsync's
 //     result is read with StorageHealthy after it returns, so one that returns after this unlink
 //     fails its Exec. And no start passes the unit's ExecCondition from here on.
-//  2. enter the cut, umount2(MNT_FORCE) of the mount holding the root, on its own goroutine. EBUSY,
+//  2. on an armed host only (gateArmed), enter the cut, umount2(MNT_FORCE) of the mount holding
+//     the root, on its own goroutine. Unarmed, no cut, as before plan 4b (see gateArmed). EBUSY,
 //     the usual answer while this worker's VMs and files hold the mount, still sent the MNT_FORCE
 //     abort; whatever it answers changes nothing (the agent's recovery cuts again).
 //  3. file the recovery request (a failure is logged: the gate is closed all the same, and the
@@ -319,7 +329,11 @@ func storageInDoubt(o fenceOps, reason string) {
 		}
 	}
 	var cutDone chan struct{}
-	if o.mount.Cuttable {
+	armed := o.gateArmed != nil && o.gateArmed()
+	switch {
+	case !armed:
+		log.Printf("microvm-worker: self-fence: %s is not cut: the host's shared-root gate is not armed (no recovery marker), so its peers would not read the cut", o.mount.Point)
+	case o.mount.Cuttable:
 		entered := make(chan struct{})
 		cutDone = make(chan struct{})
 		go func() {
@@ -335,7 +349,7 @@ func storageInDoubt(o fenceOps, reason string) {
 			}
 		}()
 		<-entered
-	} else {
+	default:
 		log.Printf("microvm-worker: self-fence: %s (%s) is not cut here; the host's recovery cuts it", o.mount.Point, o.mount.FSType)
 	}
 	if err := o.request(reason); err != nil {
@@ -378,14 +392,26 @@ func (s *startGate) open() bool {
 	if s == nil {
 		return true
 	}
-	if !s.armed.Load() {
-		if _, err := os.Lstat(s.marker); err != nil {
-			return true
-		}
-		s.armed.Store(true)
+	if !s.armedNow() {
+		return true
 	}
 	_, err := os.Lstat(s.ok)
 	return err == nil
+}
+
+// armedNow reports whether the marker has been seen, reading it now if not (and latching it).
+func (s *startGate) armedNow() bool {
+	if s == nil {
+		return false
+	}
+	if s.armed.Load() {
+		return true
+	}
+	if _, err := os.Lstat(s.marker); err != nil {
+		return false
+	}
+	s.armed.Store(true)
+	return true
 }
 
 // close unlinks ok; a missing ok is no error.
@@ -507,7 +533,7 @@ func armGuard(l *lateFence, g *selffence.Guard) {
 // setGate is the host's gate, armed after the storage wait (before RunProbes).
 func (l *lateFence) setGate(g *startGate) {
 	l.mu.Lock()
-	l.ops.gateOpen, l.ops.closeGate = g.open, g.close
+	l.ops.gateOpen, l.ops.closeGate, l.ops.gateArmed = g.open, g.close, g.armedNow
 	l.mu.Unlock()
 }
 
@@ -840,7 +866,7 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	lf.setMount(mnt)
 	gate := newGate(sh.StateDir)
 	if _, err := os.Lstat(gate.marker); err != nil {
-		log.Printf("microvm-worker: no shared-root recovery marker at %s yet: until one appears the gate reads open and storage is judged by the probe alone", gate.marker)
+		log.Printf("microvm-worker: no shared-root recovery marker at %s yet: until one appears the gate reads open, storage is judged by the probe alone, and a fence does not cut the mount", gate.marker)
 	}
 	lf.setGate(gate)
 	go g.RunProbes(ctx)

@@ -410,6 +410,7 @@ type fenceRig struct {
 	reqErr  error
 	healthy atomic.Bool
 	gate    atomic.Bool // the host's ok file: closeGate clears it, a test may as a peer would
+	armed   atomic.Bool // the host's recovery marker (gateArmed), true unless a test clears it
 }
 
 func newFenceRig(t *testing.T) *fenceRig {
@@ -419,6 +420,7 @@ func newFenceRig(t *testing.T) *fenceRig {
 	}
 	r.healthy.Store(true)
 	r.gate.Store(true)
+	r.armed.Store(true)
 	r.t = t
 	prev := syncfs
 	syncfs = func(string) error { return nil }
@@ -448,9 +450,10 @@ func (r *fenceRig) ops(root string, cuttable bool) fenceOps {
 			r.gate.Store(false)
 			return nil
 		},
-		gateOpen: r.gate.Load,
-		healthy:  r.healthy.Load,
-		after:    r.a.after,
+		gateOpen:  r.gate.Load,
+		gateArmed: r.armed.Load,
+		healthy:   r.healthy.Load,
+		after:     r.a.after,
 		exit: func(c int) {
 			// An exit 76 comes after the gate closed and the request was filed (or tried): neither may
 			// be left to a goroutine the exit could outrun.
@@ -645,6 +648,66 @@ func TestFenceUncuttableMountRequestsWithoutCut(t *testing.T) {
 	}
 	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "request"}) {
 		t.Fatalf("calls = %q, want kill, close, the gate closed, request and no cut", got)
+	}
+}
+
+// A host whose gate is not armed (no recovery marker: no sbx-shared-root.sh, or none run yet) has
+// no recovery, and its peers read no gate: a cut there would let a peer's fsync spanning the
+// abort return 0 and its Exec be reported done (final review I1). The fence keeps its other steps
+// (the unlink is harmless unarmed, the request is filed if it can be, exit 76) and does not cut,
+// as before plan 4b.
+func TestFenceOnAnUnarmedHostDoesNotCut(t *testing.T) {
+	r := newFenceRig(t)
+	r.armed.Store(false)
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, the unlink, the request and no cut", got)
+	}
+
+	// No gate at all (a fence before setGate) is unarmed too.
+	r = newFenceRig(t)
+	o := r.ops("/srv/cx/workspaces/w1", true)
+	o.gateArmed = nil
+	fence(r.p, o)(storageLost)
+	<-r.exited
+	if got := r.p.callList(); slices.Contains(got, "cut /srv/cx") {
+		t.Fatalf("calls = %q: a fence with no gate cut the mount", got)
+	}
+}
+
+// The arming is read at fence time, from the marker on disk: a worker whose gate was set before
+// the marker appeared (the --host-agent backfill leaves running workers running) cuts once it is
+// there, and one on a host that never got it does not.
+func TestFenceReadsTheMarkerAtFenceTime(t *testing.T) {
+	// A frozen fence goes straight to the cut, reading nothing of the gate before it.
+	frozen := selffence.Trigger{Kind: selffence.Frozen, Detail: "frozen for 10s"}
+	for _, c := range []struct {
+		marker bool
+		tr     selffence.Trigger
+	}{{false, storageLost}, {true, storageLost}, {false, frozen}, {true, frozen}} {
+		marker := c.marker
+		dir := t.TempDir()
+		r := newFenceRig(t)
+		lf := newLateFence(r.ops("", false))
+		lf.setPool(r.p)
+		lf.setMount(sharedMount{Point: "/srv/cx", FSType: "ceph", Cuttable: true})
+		lf.setGate(newGate(dir))                      // no marker yet
+		lf.ops.closeGate = r.ops("", false).closeGate // recorded, for the rig's exit check
+		if marker {
+			if err := os.WriteFile(filepath.Join(dir, "armed"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lf.fence(c.tr)
+		if code := <-r.exited; code != fenceRecoverExitCode {
+			t.Fatalf("marker %v, %v: exit(%d), want %d", marker, c.tr.Kind, code, fenceRecoverExitCode)
+		}
+		if cut := slices.Contains(r.p.callList(), "cut /srv/cx"); cut != marker {
+			t.Fatalf("marker %v, %v: calls = %q, want a cut only with the marker", marker, c.tr.Kind, r.p.callList())
+		}
 	}
 }
 
