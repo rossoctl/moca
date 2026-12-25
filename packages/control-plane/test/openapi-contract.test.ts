@@ -12,7 +12,7 @@ import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
 import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
-import { FAILOVER_REFUSALS, RELEASE_REFUSALS } from '../src/failover.js';
+import { FAILOVER_REFUSALS, HOST_UNAVAILABLE_STUCK, RELEASE_REFUSALS } from '../src/failover.js';
 import { SHARED_ROOT_REASON_MAX, SHARED_ROOT_STATES } from '../src/host-fence.js';
 import { DRAIN_FAILED_MAX } from '../src/host-handlers.js';
 
@@ -350,13 +350,23 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(missing, 'can answer 403 not_enrolled, but declares no 403').toEqual([]);
   });
 
-  it("documents EXACTLY the failover sweep's stuck reasons, on the error body and the build", () => {
+  it("documents EXACTLY the failover sweep's stuck reasons and drain_overdue, on the error body and the build", () => {
     const d = doc();
-    const sorted = [...FAILOVER_REFUSALS].sort();
+    const sorted = [...HOST_UNAVAILABLE_STUCK].sort();
+    expect(sorted).toEqual([...FAILOVER_REFUSALS, 'drain_overdue'].sort());
     expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(sorted);
     expect([...d.components.schemas.TemplateBuild.properties.takeoverStuck.enum].sort()).toEqual(
       sorted,
     );
+  });
+
+  it("documents a drained build's 503 `draining` and readiness `takeoverDraining` (1.67.0)", () => {
+    const d = doc();
+    expect(d.components.schemas.Error.properties.draining).toMatchObject({ type: 'boolean' });
+    expect(d.components.schemas.Error.properties.draining.description).toMatch(/^1\.67\.0/);
+    const t = d.components.schemas.TemplateBuild.properties.takeoverDraining;
+    expect(t).toMatchObject({ type: 'boolean' });
+    expect(t.description).toMatch(/^1\.67\.0/);
   });
 
   it("documents the inventory's sharedRoot states and fence.freezeS (1.66.0)", () => {

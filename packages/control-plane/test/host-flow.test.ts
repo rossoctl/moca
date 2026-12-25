@@ -13,6 +13,7 @@ import {
   wantedVersion,
   workerIdOf,
 } from '../src/host-handlers.js';
+import { FailoverMemory } from '../src/failover.js';
 import { MemoryHostFenceStore } from '../src/host-fence.js';
 import { WantedWake } from '../src/wanted-wake.js';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
@@ -2830,6 +2831,72 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       d.hosts!.setDrain('host-1', DRAIN);
       expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
       expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+    });
+  });
+  describe('the drain state the mint reads (plan 4c D7)', () => {
+    /** The drain's since + grace + DRAIN_CLOSE_S (90), epoch ms. */
+    const UNTIL = (NOW_S - 10 + 120 + 90) * 1000;
+    const DRAINING = { kind: 'drain', until: UNTIL, host: 'host-1' };
+    const create = (d: TestDeps) =>
+      HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: ID } }), d);
+    const withMemory = async (o: Parameters<typeof draining>[0] = {}) => {
+      const r = await draining(o);
+      r.d.failover = new FailoverMemory();
+      return { ...r, mem: r.d.failover };
+    };
+
+    it('the wanted answer that lists a build in `drain` sets its state first; a held one gets none', async () => {
+      const { d, mem } = await withMemory();
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      expect(mem.state(HASH)).toEqual(DRAINING);
+      expect(await create(d).catch((x) => x)).toMatchObject({
+        code: 'host_unavailable',
+        retryAfterS: 5,
+        extra: { draining: true, until: UNTIL / 1000 },
+      });
+      // The other host's answer sets nothing.
+      mem.delete(HASH);
+      await wanted(d, 'host-2');
+      expect(mem.state(HASH)).toBeUndefined();
+      // Held (its agent cannot drain): in `run`, no state.
+      await sharedInventory(d, 'host-1', [HASH], { drain: false });
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toBeUndefined();
+    });
+
+    it("never replaces an orphan's wait or stuck", async () => {
+      const { d, mem } = await withMemory();
+      mem.set(HASH, { kind: 'stuck', reason: 'incomplete' });
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toEqual({ kind: 'stuck', reason: 'incomplete' });
+    });
+
+    it('the release that moves the build drops its state at once: the create meets the target starting', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toEqual(DRAINING);
+      await released(d);
+      expect(mem.state(HASH)).toBeUndefined();
+      expect(await codeOf(() => create(d))).toBe('template_not_active');
+    });
+
+    it('a refused release keeps it', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      expect(await refusal(released(d, 1))).toBe('stale');
+      expect(mem.state(HASH)).toEqual(DRAINING);
+    });
+
+    it('a drain_failed drops its state at once: the held build answers as before (ruling 2)', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      mem.set('other', { kind: 'drain', until: UNTIL, host: 'host-1' });
+      await report(d, { buildId: HASH, event: 'drain_failed', reason: 'no_answer' });
+      expect(mem.state(HASH)).toBeUndefined();
+      expect(mem.state('other')).toEqual(DRAINING);
+      await wanted(d, 'host-1');
+      expect(mem.state(HASH)).toBeUndefined();
+      expect(await codeOf(() => create(d))).not.toBe('host_unavailable');
     });
   });
 });

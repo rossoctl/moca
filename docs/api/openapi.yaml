@@ -255,7 +255,17 @@ components:
           minimum: 0
           description: |
             1.65.0, host_unavailable: when another host is expected to take the build over, epoch
-            seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`
+            seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`, but for
+            (1.67.0) `draining`: when the drained build's move is due (the drain's since plus its
+            graceSeconds plus 90), kept with `stuck: drain_overdue` once that has passed
+        draining:
+          type: boolean
+          description: |
+            1.67.0, host_unavailable: true when the build's host is being drained for maintenance
+            and the build is released to move to another host (host failover spec §6.5): the move
+            is due by `until`, Retry-After 5. Past `until` with no release, `stuck: drain_overdue`
+            too, Retry-After 30. Absent otherwise. A build the drain holds running has no such
+            answer: it is served as before
         stuck:
           type: string
           enum:
@@ -267,6 +277,7 @@ components:
               relay_too_old,
               no_failover_target,
               target_shared_root_not_ok,
+              drain_overdue,
             ]
           description: |
             1.65.0, host_unavailable: why no other host can take the build over (a host's fence
@@ -276,7 +287,9 @@ components:
             upgrade, most likely an un-upgraded relay; or no fresh host holding a copy; or (1.66.0)
             `target_shared_root_not_ok`, every fresh host holding a copy reports its shared root
             other than `ok`); the build waits for its own host's return, or for such a host's
-            shared root to come back. Absent with `until`
+            shared root to come back. Absent with `until`; or (1.67.0) `drain_overdue`, with
+            `draining` and `until`: the drained build's move is past its due time and its host has
+            not released it (its agent may still be stopping the worker, or failing to)
     TurnGrants:
       type: object
       description: |
@@ -916,7 +929,8 @@ components:
         `takeoverStuck` when no other host can take it over. From the control plane's failover
         sweep, so until its first tick after a control-plane start (up to 15 s) a build marked
         before it may not show it yet; a token mint or a create answers `503 host_unavailable`
-        from the first request
+        from the first request. (1.67.0) Also a build its host's maintenance drain released, with
+        `takeoverAt` and `takeoverDraining` (host failover design §6.5), until its move lands
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)
@@ -1010,7 +1024,14 @@ components:
           minimum: 0
           description: |
             1.65.0, with `readinessReason: host_unavailable`: when another host is due to take the
-            build over, epoch seconds (the error body's `until`). Absent with `takeoverStuck`
+            build over, epoch seconds (the error body's `until`). Absent with `takeoverStuck`, but
+            for (1.67.0) a drained build past its due time (`takeoverStuck: drain_overdue`)
+        takeoverDraining:
+          type: boolean
+          description: |
+            1.67.0, with `readinessReason: host_unavailable`: true when the build's host is being
+            drained and the build is released to move (the error body's `draining`); `takeoverAt`
+            is when the move is due. Absent otherwise
         takeoverStuck:
           type: string
           enum:
@@ -1022,10 +1043,12 @@ components:
               relay_too_old,
               no_failover_target,
               target_shared_root_not_ok,
+              drain_overdue,
             ]
           description: |
             1.65.0, with `readinessReason: host_unavailable`: why no other host can take the build
-            over (the error body's `stuck`). Absent with `takeoverAt`
+            over (the error body's `stuck`). Absent with `takeoverAt`, but for (1.67.0)
+            `drain_overdue`, with `takeoverDraining` and `takeoverAt`
         capacity:
           type: [object, 'null']
           description: |
@@ -2361,7 +2384,7 @@ paths:
             policy's `maintenance` is set, so no activation is taken until an admin clears it. A
             session on an active template is created as ever. `host_unavailable` (1.65.0) with
             Retry-After, as the sandbox create: the template's build is orphaned on a lost host,
-            waiting for a takeover; no lease is taken
+            waiting for a takeover, or (1.67.0, `draining`) drained off its host; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4487,7 +4510,8 @@ paths:
             `maintenance` (1.40.0), with Retry-After: the policy's `maintenance` is set, so no
             activation is taken until an admin clears it; `host_unavailable` (1.65.0), with
             Retry-After, as the token mint: the build is orphaned on a lost host, waiting for a
-            takeover, and no lease is taken (it would point placement at the lost host)
+            takeover, or (1.67.0, `draining`) drained off its host, and no lease is taken (it
+            would point placement at a host that cannot run it)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6903,7 +6927,8 @@ paths:
             `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
             flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16), or
             `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is
-            orphaned on a lost host, waiting for a takeover; no lease is taken
+            orphaned on a lost host, waiting for a takeover, or (1.67.0, `draining`) drained off
+            its host; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -7149,7 +7174,11 @@ paths:
             activity mint: the sandbox's build is orphaned on a lost host (the deployment runs
             with SH_FAILOVER=1) and waits for another host to take it over. No lease is taken.
             Retry-After is the seconds to `until` (at least 1) plus 30, or 30 when `stuck`: a
-            wait (`mocactl` waits within the same 10 minutes)
+            wait (`mocactl` waits within the same 10 minutes). (1.67.0) With `draining: true` and
+            `until`: the build's host is being drained for maintenance and the build moves to
+            another host by `until`, Retry-After 5, answered from the control plane's memory
+            before any read (so before `redis_unavailable`); past `until` with no release,
+            `stuck: drain_overdue` too and Retry-After 30
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

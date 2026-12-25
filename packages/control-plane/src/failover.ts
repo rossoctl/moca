@@ -58,6 +58,20 @@ export const FAILOVER_REFUSALS = [
 ] as const;
 export type FailoverRefusal = (typeof FAILOVER_REFUSALS)[number];
 
+/**
+ * A drain's close bound past its grace, s (plan 4c D7): the leases' sync (20), the shared root's
+ * syncfs (30), the unit's stop (30) and an agent pass (10). A released build's move is due by the
+ * drain's since + graceSeconds + this.
+ */
+export const DRAIN_CLOSE_S = 90;
+/** The Retry-After of a draining build's 503, s: the move usually lands within an agent pass. */
+export const DRAIN_RETRY_S = 5;
+/**
+ * Every `stuck` of a `503 host_unavailable` and every `takeoverStuck`: the sweep's refusals, and
+ * `drain_overdue`, a drained build whose move is past its due time with no release (plan 4c D7).
+ */
+export const HOST_UNAVAILABLE_STUCK = [...FAILOVER_REFUSALS, 'drain_overdue'] as const;
+
 export type Decision =
   /** `root`: the owner is lost by its own report (stale or unreachable), not by its silence. */
   | { kind: 'mark'; buildId: string; epoch: number; root?: SharedRootState }
@@ -68,9 +82,15 @@ export type Decision =
   | { kind: 'wait'; buildId: string; until: number }
   | { kind: 'stuck'; buildId: string; reason: FailoverRefusal };
 
-/** What readiness and the mint's 503 (Task 5) read for a build: its last wait or stuck decision. */
+/**
+ * What readiness and the mint's 503 read for a build: its last wait or stuck decision; or `drain`,
+ * released by its draining `host` (plan 4c D7), its move due by `until` (epoch ms, the drain's
+ * since + grace + DRAIN_CLOSE_S). A held build has none.
+ */
 export type FailoverState =
-  { kind: 'wait'; until: number } | { kind: 'stuck'; reason: FailoverRefusal };
+  | { kind: 'wait'; until: number }
+  | { kind: 'stuck'; reason: FailoverRefusal }
+  | { kind: 'drain'; until: number; host: string };
 
 /**
  * A fresh-host view as the target rule reads it, from the in-memory registry (deps.hosts): its last
@@ -111,6 +131,8 @@ export class FailoverMemory {
   /** Hosts logged as unknown (no record, or a malformed one), and malformed owner records. */
   readonly loggedHosts = new Set<string>();
   readonly loggedOwners = new Set<string>();
+  /** Drained builds logged overdue (past their until with no release), while their state stands. */
+  readonly loggedOverdue = new Set<string>();
   /**
    * When this process's sweep started, epoch ms (startFailoverSweep, or the first tick): no host
    * reads as silent until HOST_SILENT_S after it, since this process could not hear the hosts before.
@@ -139,10 +161,26 @@ export class FailoverMemory {
   }
   delete(buildId: string): void {
     this.states.delete(buildId);
+    this.loggedOverdue.delete(buildId);
   }
   /** Forgets every build but these: one whose record is gone has no state. */
   retain(buildIds: ReadonlySet<string>): void {
-    for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.states.delete(id);
+    for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.delete(id);
+  }
+  /** Forgets every drain state of `host`'s (its undrain): its builds answer as before at once. */
+  dropDrains(host: string): void {
+    for (const [id, s] of [...this.states])
+      if (s.kind === 'drain' && s.host === host) this.delete(id);
+  }
+  /**
+   * Sets a released build's drain state for the wanted answer that asks for its release, unless it
+   * holds an orphan's wait or stuck: the crash path's state wins until the sweep decides again
+   * (plan 4c D7).
+   */
+  setDrain(buildId: string, host: string, r: { since: number; graceS: number }): boolean {
+    const old = this.states.get(buildId);
+    if (old && old.kind !== 'drain') return false;
+    return this.set(buildId, { kind: 'drain', until: drainUntilMs(r), host });
   }
 }
 
@@ -461,6 +499,43 @@ export function drainDecisions(i: {
   );
 }
 
+/** When a released build's move is due, epoch ms: the drain's since + grace + DRAIN_CLOSE_S. */
+export const drainUntilMs = (r: { since: number; graceS: number }): number =>
+  (r.since + r.graceS + DRAIN_CLOSE_S) * 1000;
+
+/**
+ * The releases draining `host` is asked for now (plan 4c D3), from what this process knows: none
+ * unless it drains and this process heard its inventory within HOST_SILENT_S (a silent host's
+ * builds follow the crash path); else drainDecisions' `release`s. The wanted answer and the sweep
+ * decide with it, so both list the same builds.
+ */
+export function drainReleasesFor(
+  deps: CpDeps,
+  host: string,
+  i: {
+    owners: Map<string, BuildOwner>;
+    hosts: HostRecords;
+    docs: readonly TemplateDoc[];
+    live: ReadonlyMap<string, HostLive>;
+    nowMs: number;
+  },
+): Extract<DrainDecision, { kind: 'release' }>[] {
+  const st = deps.hosts?.get(host);
+  if (!st?.drain || !deps.hosts) return [];
+  if (i.nowMs - st.at * 1000 > HOST_SILENT_S * 1000) return [];
+  return drainDecisions({
+    host,
+    drain: st.drain,
+    ...i,
+    draining: deps.hosts.draining(),
+    silentS: HOST_SILENT_S,
+    failover: deps.config.failover === true,
+    workerTokens: deps.config.workerTokens === true,
+    drainCapable: st.limits.drain === true,
+    drainFailed: st.drainFailed ?? {},
+  }).filter((d) => d.kind === 'release');
+}
+
 /** The fresh-host views the failover rules read (HostLive), from the in-memory host registry. */
 export function hostLives(deps: CpDeps): Map<string, HostLive> {
   return new Map<string, HostLive>(
@@ -478,6 +553,8 @@ export function hostLives(deps: CpDeps): Map<string, HostLive> {
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** Epoch ms as an ISO time to the second, as the 503s write it. */
+const isoS = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
  * One sweep tick: read the owners, the host records and the catalog, decide, and apply each
@@ -522,8 +599,30 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
     startedMs: mem.startedMs,
     draining: deps.hosts?.draining() ?? new Set(),
   });
-  const decided = new Set(decisions.map((d) => d.buildId));
-  for (const id of all.owners.keys()) if (!decided.has(id)) mem.delete(id);
+  // The crash path's decisions win: a build it marks, waits on, finds stuck or moves is not drained
+  // (plan 4c D7). Unreachable together today (a draining host that is silent or lost by its report
+  // releases nothing), so kept as the rule, not left to that.
+  const orphaned = new Set(decisions.filter((d) => d.kind !== 'clear').map((d) => d.buildId));
+  const drains = new Map<string, Extract<DrainDecision, { kind: 'release' }> & { host: string }>();
+  for (const host of deps.hosts?.draining() ?? [])
+    for (const r of drainReleasesFor(deps, host, { owners: all.owners, hosts, docs, live, nowMs }))
+      if (!orphaned.has(r.buildId)) drains.set(r.buildId, { ...r, host });
+  for (const id of all.owners.keys()) if (!orphaned.has(id) && !drains.has(id)) mem.delete(id);
+  // Set before any write below, never deleted and set again: a mint between two awaits of this tick
+  // must still find the state.
+  for (const [buildId, r] of drains) {
+    // The sweep's own decision: it replaces a wait or stuck the crash path no longer holds.
+    if (mem.set(buildId, { kind: 'drain', until: drainUntilMs(r), host: r.host }))
+      console.error(
+        `failover: build ${buildId} is being drained off ${r.host}; due to move by ${isoS(drainUntilMs(r))}`,
+      );
+    if (nowMs > drainUntilMs(r) && !mem.loggedOverdue.has(buildId)) {
+      mem.loggedOverdue.add(buildId);
+      console.error(
+        `failover: build ${buildId}'s drain off ${r.host} is overdue: due by ${isoS(drainUntilMs(r))}, not released`,
+      );
+    }
+  }
   // A build whose mark this tick did not land (owner live again, record moved) keeps no state.
   const unmarked = new Set<string>();
   for (const d of decisions) {
@@ -562,7 +661,8 @@ async function apply(
     }
     case 'clear':
       await owners.clearOrphan(d.buildId, d.epoch);
-      mem.delete(d.buildId);
+      // A build the drain released keeps its drain state (set by the tick before this write).
+      if (mem.state(d.buildId)?.kind !== 'drain') mem.delete(d.buildId);
       console.error(`failover: build ${d.buildId} no longer orphaned (owner ${o.host})`);
       return;
     case 'wait':

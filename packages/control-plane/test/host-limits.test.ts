@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
+import { FailoverMemory } from '../src/failover.js';
 import { HostRegistry, hostViewsOf } from '../src/host-handlers.js';
 import { INSTALLER_SUBJECT } from '../src/identity.js';
 import {
@@ -581,6 +582,23 @@ describe('PUT/DELETE /v1/hosts/{host}/drain: the maintenance drain (host failove
     // Nothing left to clear: a no-op, for any admin, as for the limits.
     expect(((await delDrain(d, granted)).body as Body).record).toBeNull();
     expect(drainAudits(d)).toHaveLength(2);
+  });
+
+  it("an undrain drops the host's drain states at once (plan 4c D7); an edit, or a refused undrain, keeps them", async () => {
+    const d = setup();
+    const mem = new FailoverMemory();
+    d.failover = mem;
+    await putDrain(d, {}, granted);
+    const DRAINING = { kind: 'drain', until: NOW_MS + 60_000, host: HOST } as const;
+    mem.set('b1', DRAINING);
+    mem.set('b2', { ...DRAINING, host: 'kvm-2' });
+    await putDrain(d, { graceSeconds: 60 }, granted);
+    expect(mem.state('b1')).toEqual(DRAINING);
+    await delDrain(d, granted).catch(() => {});
+    expect(mem.state('b1')).toEqual(DRAINING);
+    await delDrain(d, admin);
+    expect(mem.state('b1')).toBeUndefined();
+    expect(mem.state('b2')).toEqual({ ...DRAINING, host: 'kvm-2' });
   });
 
   it('refuses a non-admin before its body is judged, a bad body, a host not configured; clears one left from a removed host', async () => {

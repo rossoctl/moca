@@ -3212,6 +3212,142 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
         json: expect.objectContaining({ error: 'host_unavailable', stuck: 'no_report' }),
       });
     });
+
+    describe('503 host_unavailable with draining while the build is drained off its host (plan 4c D7)', () => {
+      /**
+       * stopped(), failover on, t1's build owned by host-1 and released by its drain: the sweep's
+       * state `drain` until 200 s from now. Every ownership and fence read throws: the drain is
+       * answered from memory.
+       */
+      const drained = async () => {
+        const { d, id } = await stopped();
+        d.config.failover = true;
+        d.buildOwners = new MemoryBuildOwners();
+        d.hostFence = new MemoryHostFenceStore();
+        d.failover = new FailoverMemory();
+        await d.buildOwners.ensure(hash('1'), 'host-1');
+        const until = now + 200_000;
+        d.failover.set(hash('1'), { kind: 'drain', until, host: 'host-1' });
+        const get = vi.spyOn(d.buildOwners, 'get').mockRejectedValue(new Error('ECONNRESET'));
+        vi.spyOn(d.hostFence, 'all').mockRejectedValue(new Error('ECONNRESET'));
+        return { d, id, until, get };
+      };
+      const create = (d: TestDeps) =>
+        HANDLERS.createSandbox!(ctx({ principal: alice, body: { template: 't1' } }), d);
+      const at = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+      it('the mint, the create and the activation answer it with until = the drain state, Retry-After 5, reading no record', async () => {
+        const { d, id, until, get } = await drained();
+        const leases = await leasesOf(d);
+        const chain = (await d.provenance!.chain('template/t1')).length;
+        const want = {
+          readiness: 'unavailable',
+          reason: 'host_unavailable',
+          draining: true,
+          until: Math.ceil(until / 1000),
+        };
+        // Attached, past the start-up grace: the hot path, which a drain is not.
+        d.failover!.settled = true;
+        for (const attached of [['sbx_t1'], []]) {
+          attachedNow = attached;
+          expect(await body503(d, id)).toEqual({
+            retryAfter: '5',
+            json: expect.objectContaining({ error: 'host_unavailable', ...want }),
+          });
+          expect((await body503(d, id)).json.stuck).toBeUndefined();
+          for (const call of [() => create(d), () => activate(d, 't1')])
+            expect(await call().catch((x) => x)).toMatchObject({
+              code: 'host_unavailable',
+              retryAfterS: 5,
+              message:
+                `template 't1' build ${hash('1')}'s host is being drained for maintenance; it ` +
+                `moves to another host by ${at(until)}: retry after the wait`,
+              extra: want,
+            });
+        }
+        // host_unavailable first: the record, which cannot be read, was never asked for.
+        expect(get).not.toHaveBeenCalled();
+        expect(await leasesOf(d)).toEqual(leases);
+        expect((await d.provenance!.chain('template/t1')).length).toBe(chain);
+      });
+
+      it('at its until it still drains; past it, stuck drain_overdue with draining and until kept, Retry-After 30', async () => {
+        const { d, id, until } = await drained();
+        now = until;
+        expect((await body503(d, id)).retryAfter).toBe('5');
+        now = until + 1;
+        expect(await body503(d, id)).toEqual({
+          retryAfter: '30',
+          json: expect.objectContaining({
+            error: 'host_unavailable',
+            draining: true,
+            until: Math.ceil(until / 1000),
+            stuck: 'drain_overdue',
+          }),
+        });
+        expect(await create(d).catch((x) => x)).toMatchObject({
+          code: 'host_unavailable',
+          retryAfterS: 30,
+          message:
+            `template 't1' build ${hash('1')}'s host is being drained for maintenance; its move, ` +
+            `due at ${at(until)}, is overdue: retry after the wait`,
+        });
+      });
+
+      it('a held build has no state: it mints and creates as before, never 503 (ruling 2)', async () => {
+        const { d, id, get } = await drained();
+        d.failover!.delete(hash('1'));
+        get.mockRestore();
+        vi.mocked(d.hostFence!.all).mockRestore();
+        d.failover!.settled = true;
+        attachedNow = ['sbx_t1'];
+        expect((await mint(d, id)).status).toBe(200);
+        expect((await create(d)).status).toBe(201);
+      });
+
+      it('with SH_FAILOVER off a drain state is not read: 409 template_not_active as before', async () => {
+        const { d, id } = await drained();
+        d.config.failover = false;
+        expect((await refusal(() => mint(d, id))).code).toBe('template_not_active');
+      });
+
+      it('after the move the build has no state: the create meets the target starting (409 template_not_active)', async () => {
+        const { d, get } = await drained();
+        get.mockRestore();
+        vi.mocked(d.hostFence!.all).mockRestore();
+        expect(await d.buildOwners!.release(hash('1'), 'host-1', 0, 'host-2', now, 90_000)).toBe(
+          'moved',
+        );
+        d.failover!.delete(hash('1'));
+        expect((await refusal(() => create(d))).code).toBe('template_not_active');
+      });
+
+      it('readiness: unavailable, host_unavailable, takeoverAt and takeoverDraining; past until, takeoverStuck drain_overdue too', async () => {
+        const { d, until, get } = await drained();
+        const view = async () =>
+          (await HANDLERS.getTemplate!(ctx({ principal: alice, params: { id: 't1' } }), d))
+            .body as Body;
+        const w = await view();
+        expect(w).toMatchObject({ readiness: 'unavailable', readinessReason: 'host_unavailable' });
+        expect(w.builds[0]).toMatchObject({
+          readiness: 'unavailable',
+          readinessReason: 'host_unavailable',
+          takeoverAt: Math.ceil(until / 1000),
+          takeoverDraining: true,
+        });
+        expect(w.builds[0].takeoverStuck).toBeUndefined();
+        now = until + 1;
+        expect((await view()).builds[0]).toMatchObject({
+          takeoverAt: Math.ceil(until / 1000),
+          takeoverDraining: true,
+          takeoverStuck: 'drain_overdue',
+        });
+        expect(get).not.toHaveBeenCalled();
+        // A wait has no takeoverDraining.
+        d.failover!.set(hash('1'), { kind: 'wait', until });
+        expect((await view()).builds[0].takeoverDraining).toBeUndefined();
+      });
+    });
   });
 });
 

@@ -163,7 +163,12 @@ async function changeDrain(
           'undraining a host requires an admin named in the settings (SH_ADMIN_SUBJECTS)',
         );
     },
-    (next) => deps.hosts?.setDrain(id, next),
+    (next) => {
+      deps.hosts?.setDrain(id, next);
+      // An undrain: its builds answer as before at once, not at the sweep's next tick (plan 4c D7).
+      // An edit keeps them draining; the sweep and the wanted answer recompute their due time.
+      if (!next) deps.failover?.dropDrains(id);
+    },
   );
   if (record) {
     // A held wanted read (#1281) answers again, with the placement the drain gives.

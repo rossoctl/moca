@@ -1625,3 +1625,188 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
     expect(drainDecisions(i)).toEqual([]);
   });
 });
+
+describe("the sweep's drain state (plan 4c D7)", () => {
+  let errors: MockInstance<typeof console.error>;
+  const lines = () => errors.mock.calls.map((c) => String(c[0]));
+  beforeEach(() => {
+    errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => errors.mockRestore());
+
+  const HANDLE = `b-${'1'.repeat(26)}`;
+  const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
+  /** The drain's since + grace + DRAIN_CLOSE_S (90), epoch ms. */
+  const UNTIL = (NOW_S - 10 + 120 + 90) * 1000;
+  const DRAINING = { kind: 'drain', until: UNTIL, host: 'host-a' };
+
+  /**
+   * host-a owns BUILD (its epoch-fenced worker, a relay of this release checked an attach of it,
+   * since detached), holds it and drains; host-b holds a copy. Both report now: shared, root ok,
+   * their agents able to drain. Failover and worker tokens on; the sweep past its grace unless
+   * `restarted`.
+   */
+  async function drainingPlane(o: { restarted?: boolean } = {}) {
+    const owners = new MemoryBuildOwners();
+    const fence = new MemoryHostFenceStore();
+    const docs = [docOf({ worker: workerIdOf('t1', HANDLE), handle: HANDLE })];
+    await owners.ensure(BUILD, 'host-a');
+    await owners.live(BUILD, 'host-a', 0, NOW_MS - 3_600_000);
+    await owners.clearLive(BUILD, 'host-a', 0);
+    const clock = { ms: NOW_MS };
+    const failover = new FailoverMemory();
+    failover.startedMs = o.restarted ? NOW_MS : NOW_MS - 3_600_000;
+    // A restarted process knows the drains from the hosts store before any inventory.
+    const hosts = new HostRegistry([], undefined, [['host-a', DRAIN]]);
+    const d: TestDeps = makeDeps({
+      config: { failover: true, workerTokens: true, ownerLiveS: LIVE_S, failoverMarginS: 30 },
+      buildOwners: owners,
+      hostFence: fence,
+      failover,
+      templates: { list: async () => docs, get: async () => null },
+      hosts,
+      now: () => clock.ms,
+    });
+    /** A host's inventory now, in memory and in Redis. */
+    const report = async (host: string, r: { root?: SharedRoot; drain?: boolean } = {}) => {
+      const at = Math.floor(clock.ms / 1000);
+      const st = hostState(at, { [BUILD]: 't1' });
+      hosts.set(host, {
+        ...st,
+        limits: { ...st.limits, drain: r.drain ?? true },
+        sharedRoot: r.root ?? OK,
+      });
+      await fence.put(host, shared(at, FENCE, r.root ?? OK));
+    };
+    if (!o.restarted) {
+      await report('host-a');
+      await report('host-b');
+    }
+    return { d, clock, hosts, owners, fence, report };
+  }
+
+  it('a released build gets the drain state, until since + grace + 90 s; a held one has none', async () => {
+    const { d, report } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    expect(lines()).toContain(
+      `failover: build ${BUILD} is being drained off host-a; due to move by 2025-09-04T15:36:40Z`,
+    );
+    // Held (its agent cannot drain): no state, so it answers as before (ruling 2).
+    await report('host-a', { drain: false });
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+  });
+
+  it('with SH_FAILOVER off, no state', async () => {
+    const { d } = await drainingPlane();
+    d.config = { ...d.config, failover: false };
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+  });
+
+  it('an undrain clears it at the next tick; dropDrains clears it at once, for that host only', async () => {
+    const { d, hosts } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    hosts.setDrain('host-a', undefined);
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    hosts.setDrain('host-a', DRAIN);
+    await sweepFailover(d);
+    d.failover!.set('other', { kind: 'drain', until: UNTIL, host: 'host-c' });
+    d.failover!.set('waiting', { kind: 'wait', until: UNTIL });
+    d.failover!.dropDrains('host-a');
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect(d.failover!.state('other')).toEqual({ kind: 'drain', until: UNTIL, host: 'host-c' });
+    expect(d.failover!.state('waiting')).toEqual({ kind: 'wait', until: UNTIL });
+  });
+
+  it("a draining host gone silent: the crash path's wait with the full T_fence, never the drain", async () => {
+    const { d, clock, owners, report } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    // host-a stops reporting; host-b goes on.
+    clock.ms = NOW_MS + 61_000;
+    await report('host-b');
+    await sweepFailover(d);
+    expect((await owners.get(BUILD))!.orphanAt).toBe(NOW_MS + 61_000);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 61_000 + FENCE_MS });
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 61_000 + FENCE_MS });
+  });
+
+  it('a draining host this process has not heard from for HOST_SILENT_S, though another replica has: no state (its holds and drain failures here are stale)', async () => {
+    const { d, clock, fence, report } = await drainingPlane();
+    clock.ms = NOW_MS + HOST_SILENT_S * 1000 + 1;
+    // Another replica heard host-a now: its persisted record is fresh, so it is not orphaned.
+    await fence.put('host-a', shared(Math.floor(clock.ms / 1000)));
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect((await d.buildOwners!.get(BUILD))!.orphanAt).toBeUndefined();
+  });
+
+  it('a draining host that reports its root stale is held, not drained: no state while a relay holds the build live, then the wait', async () => {
+    const { d, clock, owners, report } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    const stale: SharedRoot = { state: 'stale', since: NOW_S };
+    expect(await owners.live(BUILD, 'host-a', 0, NOW_MS)).toBe('ok');
+    await report('host-a', { root: stale });
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect((await owners.get(BUILD))!.orphanAt).toBeUndefined();
+    // The marker lapses: lost by its own report, the crash path owns it.
+    clock.ms = NOW_MS + LIVE_S * 1000;
+    await report('host-a', { root: stale });
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: clock.ms + FENCE_MS });
+  });
+
+  it('a leftover orphan mark on a draining host that reports: the mark is cleared and the drain state stands throughout', async () => {
+    const { d, owners } = await drainingPlane();
+    expect(await owners.markOrphan(BUILD, 0, NOW_MS - 1000, 0)).toBe('marked');
+    d.failover!.set(BUILD, DRAINING as never);
+    const clear = owners.clearOrphan.bind(owners);
+    const during: unknown[] = [];
+    vi.spyOn(owners, 'clearOrphan').mockImplementation(async (id, e) => {
+      during.push(d.failover!.state(BUILD));
+      return clear(id, e);
+    });
+    await sweepFailover(d);
+    expect(during).toEqual([DRAINING]);
+    expect((await owners.get(BUILD))!.orphanAt).toBeUndefined();
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+  });
+
+  it('after a restart: no state before the draining host reports, the drain state from its first inventory, in the grace too', async () => {
+    const { d, report } = await drainingPlane({ restarted: true });
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    await report('host-a');
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    expect(d.failover!.settled).toBe(false);
+  });
+
+  it('past its until with no release the state stands, logged overdue once', async () => {
+    const { d, clock, report } = await drainingPlane();
+    clock.ms = UNTIL;
+    await report('host-a');
+    await report('host-b');
+    await sweepFailover(d);
+    const overdue = (l: string) => l.includes('overdue');
+    expect(lines().filter(overdue)).toEqual([]);
+    clock.ms = UNTIL + 1;
+    await sweepFailover(d);
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    expect(lines().filter(overdue)).toEqual([
+      `failover: build ${BUILD}'s drain off host-a is overdue: due by 2025-09-04T15:36:40Z, not released`,
+    ]);
+  });
+});

@@ -52,6 +52,18 @@ design §6.5). Additive:
   `host_silent`, `live`, `stale` or `missing`. And `drain_failed` (`reason` required): no record;
   the build is held (back in `run`, its release refused `drain_failed`) until an admin sets the
   drain again (an edit, or an undrain and a new drain).
+- With `SH_FAILOVER=1`, a build the drain released answers the token mint, the sandbox create, the
+  session create and the activation `503 host_unavailable` with a new `draining: true` and `until`
+  (the drain's `since` + `graceSeconds` + 90, epoch seconds), Retry-After 5, from the first wanted
+  answer that lists it in `drain` until its move lands, so no new token points at the draining
+  worker. It is answered from the control plane's memory with no Redis read, so before
+  `redis_unavailable`. Past `until` with no release it adds a new `stuck` reason,
+  `drain_overdue`, with Retry-After 30. A build the drain holds running is never answered so. The
+  build's readiness reads `unavailable`, `host_unavailable`, with `takeoverAt` (when the move is
+  due), a new `takeoverDraining: true` and, overdue, `takeoverStuck: drain_overdue`. A build both
+  orphaned and drained (its host gone silent, or lost by its report) is orphaned: `until` is the
+  crash takeover's, and `draining` is absent. The code stays `host_unavailable`, so a client that
+  waits on it waits on a drain too.
 
 ## 1.66.0
 

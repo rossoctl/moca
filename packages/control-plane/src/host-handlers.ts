@@ -2,10 +2,16 @@ import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { BuildOwner, BuildOwners } from './build-owner.js';
-import { inventorySharedRoot, parseFence, type SharedRoot } from './host-fence.js';
+import {
+  inventorySharedRoot,
+  parseFence,
+  type HostRecords,
+  type SharedRoot,
+} from './host-fence.js';
 import {
   DEFAULT_OWNER_LIVE_S,
   drainDecisions,
+  drainReleasesFor,
   HOST_SILENT_S,
   hostLives,
   type DrainDecision,
@@ -1074,6 +1080,9 @@ async function releaseOwnership(
   const liveMs = (deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S) * 1000;
   const r = await owners.release(buildId, host, ownerEpoch, d.to, nowMs, liveMs);
   if (r !== 'moved') return refuse(r, `the ownership release answered ${r}`);
+  // Moved: no longer draining. It answers as any build of its new owner's at once (the target
+  // starting it), not at the sweep's next tick.
+  deps.failover?.delete(buildId);
   // It no longer runs here, as after `detached`, in both views placement reads.
   st.running = st.running.filter((x) => x !== buildId);
   const w = target.worker;
@@ -1363,6 +1372,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         ...st.drainFailed,
         [buildId]: { reason: [...String(b.reason)].slice(0, DRAIN_FAILED_MAX).join(''), at: nowS },
       };
+      // Held running from now on: its drain state goes at once, so it never answers 503 (ruling 2).
+      if (deps.failover?.state(buildId)?.kind === 'drain') deps.failover.delete(buildId);
       return { status: 200, body: { recorded: null } };
     }
     if (event === 'released')
@@ -2359,7 +2370,7 @@ async function drainReleasesOf(
   const nowMs = deps.now();
   if (!mine?.drain || !owners || !deps.hostFence || !deps.hosts) return out;
   if (nowMs - mine.at * 1000 > HOST_SILENT_S * 1000) return out;
-  let hosts;
+  let hosts: HostRecords;
   try {
     hosts = await deps.hostFence.all();
   } catch (e) {
@@ -2368,22 +2379,14 @@ async function drainReleasesOf(
     );
     return out;
   }
-  for (const d of drainDecisions({
-    host,
-    drain: mine.drain,
+  for (const d of drainReleasesFor(deps, host, {
     owners,
     hosts,
     docs,
     live: hostLives(deps),
-    draining: deps.hosts.draining(),
     nowMs,
-    silentS: HOST_SILENT_S,
-    failover: deps.config.failover === true,
-    workerTokens: deps.config.workerTokens === true,
-    drainCapable: mine.limits.drain === true,
-    drainFailed: mine.drainFailed ?? {},
   }))
-    if (d.kind === 'release') out.set(d.buildId, d);
+    out.set(d.buildId, d);
   return out;
 }
 
@@ -2431,6 +2434,10 @@ async function wantedAnswer(
   const p = place(docs, views, nowS, busy, pins);
   // A draining host's builds it can move (plan 4c D3): listed in `drain` instead of any other list.
   const releases = await drainReleasesOf(deps, host, mine, docs, owners);
+  // From the answer that asks for a release on, the mint, the create and the activation answer the
+  // build 503 host_unavailable with `draining` (plan 4c D7): set here, before the agent can act on
+  // it, not only at the sweep's next tick.
+  for (const r of releases.values()) deps.failover?.setDrain(r.buildId, host, r);
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.
