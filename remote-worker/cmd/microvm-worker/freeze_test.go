@@ -197,8 +197,14 @@ func TestWiredTSelfAtAThawIsAFrozenFence(t *testing.T) {
 	if reason := <-r.reasons; !strings.HasPrefix(reason, "frozen: ") || !strings.Contains(reason, "relay lost") {
 		t.Fatalf("request reason %q, want a frozen fence naming the relay loss that fired first", reason)
 	}
+	// The cut's buffer drained, so a second fence cannot block in the cut. It would run on the
+	// watch's goroutine, its kill first: recorded before the second tick is taken.
+	<-r.cutIn
 	ticks <- struct{}{} // the watch's tick sees the same gap
 	ticks <- struct{}{} // the first was handled
+	if got := r.p.callList(); len(slices.DeleteFunc(slices.Clone(got), func(c string) bool { return c != "kill" })) != 1 {
+		t.Fatalf("calls = %q after the watch's tick, want the one fence's single kill", got)
+	}
 	select {
 	case c := <-r.exited:
 		t.Fatalf("a second exit(%d)", c)
