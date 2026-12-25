@@ -807,14 +807,41 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
 
 6. **The upgrade order: the host bundle, then the control plane, and the relay before any
    `SH_RELAY_LIVENESS=1`.** Upgrade each shared host's bundle (worker, agent, shared-root script and
-   units, together; then restart the workers, item 4) before the control plane. A control plane
-   upgraded first reads a report without `freezeS` as missing a term, so every build that would
-   fail over is `stuck: incomplete` until every shared host reports it: no build moves, none moves
-   early. While the control plane rolls, keep one replica or the sweep off (`SH_FAILOVER` unset):
-   an older replica still waits 330 s, does not count a `stale` host as lost, and moves to a host
-   whatever its shared root says. Set `SH_RELAY_LIVENESS=1` on a worker only once every relay runs
-   this release: a worker that requires the frame refuses an older relay, re-dials and never
-   serves through it.
+   units, together; then restart the workers, item 4) before the control plane.
+   - **On each host, stop every shared worker, then start them all on the new binary.** Never roll
+     one shared worker at a time on a shared host. A new worker's fence cuts the host's one shared
+     mount, and an older worker beside it does not check the gate after its fsyncs: an fsync of the
+     older one that spans the cut can return success, and its Exec is reported done with its data
+     dropped. `install-host.sh` warns (`WARNING: sbx-worker@<id> on this host still run(s) another
+build than ...`) when it starts a shared worker beside another that runs an older build; it
+     restarts nothing else, so stop and start the rest yourself:
+
+     ```bash
+     units=$(sudo grep -l '^SH_WORKSPACE_SHARED=1$' /etc/sbx/workers/*.env |
+       sed 's#.*/\(.*\)\.env$#sbx-worker@\1.service#')
+     sudo systemctl stop $units && sudo systemctl start $units
+     ```
+
+     The start runs only while the gate is open; the agent's next wanted run starts any it skipped.
+
+     `install-host.sh` refuses a shared worker (`SBX_SHARED` set) on a host without the shared-root
+     recovery (`sbx-shared-root.sh` and `sbx-shared-recover.path` and `.service`, which
+     `install-host.sh --host-agent` installs): install the host agent first. A worker on a host
+     that never ran the shared-root script (no `/run/sbx/shared/armed`) does not cut the mount at
+     its fence, as before this release.
+
+   - **Then the control plane, promptly.** A control plane upgraded first reads a report without
+     `freezeS` as missing a term, so every build that would fail over is `stuck: incomplete` until
+     every shared host reports it: no build moves, none moves early. While the control plane rolls,
+     keep one replica or the sweep off (`SH_FAILOVER` unset): an older replica still waits 330 s,
+     does not count a `stale` host as lost, and moves to a host whatever its shared root says. While
+     the control plane is still older and the hosts are new, the wait stays 330 s and ignores
+     `freezeS`: the freeze bound then holds only inside the 30 s margin, of which the freeze term
+     uses 6 s. That is safe, with less margin than designed, so upgrade the control plane soon after
+     the hosts.
+   - **The relay before any `SH_RELAY_LIVENESS=1`.** Set it on a worker only once every relay runs
+     this release: a worker that requires the frame refuses an older relay, re-dials and never
+     serves through it.
 
 7. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
    Upgrade the relay to this release first: only it drops a checked session whose live writes stop
@@ -964,8 +991,9 @@ their Execs in flight fail as in a relay drop, and recovery stops them. A clean 
 **The recovery.** The request starts `sbx-shared-recover.service`
 (`journalctl -u sbx-shared-recover -o cat`, one `{"sharedRoot":<step>,...}` line per step), which
 runs `sbx-shared-root.sh recover` in the host's mount namespace: close the gate (`recovering`),
-`umount -f` the shared mount, stop every shared worker, wait up to `SBX_SHARED_STALE_S` (60 s) for
-their cgroups to empty, `umount -l` what is left of the old mount, mount it afresh (the provisioner's
+`umount -f` the shared mount, stop every shared worker, wait up to `SBX_SHARED_STALE_S` (60 s; at
+least 45, above the worker unit's 30 s stop timeout) for their cgroups to empty (a cut that failed is
+reported `stale`, `cut_failed`, only after this wait), `umount -l` what is left of the old mount, mount it afresh (the provisioner's
 script, else `SBX_SHARED_FSTAB` with `noshare`; a mount already back is accepted only by the
 probe), write, fsync and read back a probe file, and open the gate (`ok`). It starts no worker: the
 agent's next wanted run, at most 15 s later, starts the ones the wanted state lists. Each step is
@@ -986,8 +1014,11 @@ shared worker while the state is not `ok`, and says so once per state:
 `{"agent":"held","workers":[...],"sharedRoot":{...},"gate":"<state>",...}`. Before each inventory
 the agent runs `sbx-shared-root.sh check` (in a transient `sbx-shared-check-*.scope`): it opens the
 gate on a root that is mounted and passes the probe (after a boot, or a root you fixed by hand),
-never while a recovery request waits; it asks for a recovery (`recover-agent-check`, at most once
-per `SBX_SHARED_RETRY_S`) when the root is gone or does not write and no shared worker is left. The
+never while a recovery request waits or appears during its probe. With no shared worker left, it
+asks for a recovery (`recover-agent-check`) at once when the root is mounted and fails its probe,
+with or without a mount config (the recovery's cut comes first; with no config it then reports
+`unreachable`, `no_mount_config`), and at most once per `SBX_SHARED_RETRY_S` when the root is gone
+and there is a mount config. The
 inventory carries the state as `sharedRoot`.
 
 **The states.** The files in `/run/sbx/shared/` hold `{since, reason}`; the script reads its
