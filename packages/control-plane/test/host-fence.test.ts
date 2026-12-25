@@ -7,7 +7,9 @@ import {
   fenceOf,
   MemoryHostFenceStore,
   parseFence,
+  parseSharedRoot,
   RedisHostFenceStore,
+  sharedRootState,
   type FenceReport,
   type HostFenceRedisLike,
   type HostFenceStore,
@@ -22,7 +24,10 @@ const redis = client as unknown as HostFenceRedisLike;
 beforeAll(async () => void (await client.connect()));
 afterAll(async () => void client.destroy());
 
-/** The defaults: Ceph's autoclose 300 and timeout 60, the worker's detect 40, fsync 30, self 60, flush 60. */
+/**
+ * The defaults: Ceph's autoclose 300 and timeout 60, the worker's detect 40, fsync 30, self 60,
+ * flush 60 and freeze 6.
+ */
 const DEFAULTS: Required<FenceReport> = {
   sessionTimeoutS: 60,
   sessionAutocloseS: 300,
@@ -31,6 +36,7 @@ const DEFAULTS: Required<FenceReport> = {
   fsyncS: 30,
   detectS: 40,
   flushS: 60,
+  freezeS: 6,
 };
 /** A shared host per fence block given, an unshared one (no block) per undefined. */
 const recs = (...fences: (FenceReport | undefined)[]): HostRecords => ({
@@ -48,18 +54,44 @@ const withRec = (r: HostRecords, host: string, rec: HostRecord): HostRecords => 
 });
 
 describe('fenceOf (host failover §6.4)', () => {
-  it('is max(autoclose, detect + fsync + self + flush) + margin: 330 at the defaults', () => {
-    expect(fenceOf(recs(DEFAULTS, DEFAULTS), 30)).toEqual({ ok: true, fenceS: 330 });
-    expect(fenceOf(recs(DEFAULTS), 0)).toEqual({ ok: true, fenceS: 300 });
+  it('is max(autoclose + freeze, detect + fsync + self + flush) + margin: 336 at the defaults', () => {
+    expect(fenceOf(recs(DEFAULTS, DEFAULTS), 30)).toEqual({ ok: true, fenceS: 336 });
+    expect(fenceOf(recs(DEFAULTS), 0)).toEqual({ ok: true, fenceS: 306 });
+  });
+
+  it("adds freezeS to the Ceph side, never the workers' (plan 4b D7)", () => {
+    // The target's T_ceph 60: max(60 + 6, 190) + 30 = 220. On the workers' side it would be 226.
+    expect(fenceOf(recs({ ...DEFAULTS, sessionAutocloseS: 60 }), 30)).toEqual({
+      ok: true,
+      fenceS: 220,
+    });
+    // 185 + 6 = 191 > 190: freezeS tips the Ceph side over the workers'.
+    expect(fenceOf(recs({ ...DEFAULTS, sessionAutocloseS: 185 }), 30)).toEqual({
+      ok: true,
+      fenceS: 221,
+    });
+  });
+
+  it('takes the largest freezeS over the hosts', () => {
+    expect(fenceOf(recs(DEFAULTS, { ...DEFAULTS, freezeS: 20 }, DEFAULTS), 30)).toEqual({
+      ok: true,
+      fenceS: 350,
+    });
+  });
+
+  it('incomplete when any counted host lacks freezeS (an older worker or agent): no failover anywhere', () => {
+    const { freezeS: _f, ...old } = DEFAULTS;
+    expect(fenceOf(recs(DEFAULTS, old), 30)).toEqual({ ok: false, reason: 'incomplete' });
+    expect(fenceOf(recs(old), 30)).toEqual({ ok: false, reason: 'incomplete' });
   });
 
   it('the worker side wins when it is larger, fsync counted in it', () => {
-    // 100 + 30 + 120 + 60 = 310 > 300.
+    // 100 + 30 + 120 + 60 = 310 > 306.
     expect(fenceOf(recs({ ...DEFAULTS, detectS: 100, selfFenceS: 120 }), 30)).toEqual({
       ok: true,
       fenceS: 340,
     });
-    // 40 + 59 + 150 + 60 = 309: without fsync it would be 280 < 300, and the answer 330.
+    // 40 + 59 + 150 + 60 = 309: without fsync it would be 280 < 306, and the answer 336.
     expect(
       fenceOf(recs({ ...DEFAULTS, sessionTimeoutS: 120, fsyncS: 59, selfFenceS: 150 }), 30),
     ).toEqual({ ok: true, fenceS: 339 });
@@ -74,7 +106,7 @@ describe('fenceOf (host failover §6.4)', () => {
     // T_ceph alike: the largest autoclose wins.
     expect(fenceOf(recs(a, { ...DEFAULTS, sessionAutocloseS: 500 }), 30)).toEqual({
       ok: true,
-      fenceS: 530,
+      fenceS: 536,
     });
   });
 
@@ -84,7 +116,7 @@ describe('fenceOf (host failover §6.4)', () => {
       reason: 'no_report',
     });
     expect(fenceOf(recs(undefined, undefined), 30)).toEqual({ ok: false, reason: 'no_report' });
-    expect(fenceOf(recs(undefined, DEFAULTS), 30)).toEqual({ ok: true, fenceS: 330 });
+    expect(fenceOf(recs(undefined, DEFAULTS), 30)).toEqual({ ok: true, fenceS: 336 });
   });
 
   it('incomplete when a shared host has no fence block: its terms are unknown, not none', () => {
@@ -99,7 +131,7 @@ describe('fenceOf (host failover §6.4)', () => {
     const big = { ...DEFAULTS, sessionAutocloseS: 600 };
     expect(fenceOf(withRec(recs(DEFAULTS), 'c', { at: 1000, fence: big }), 30)).toEqual({
       ok: true,
-      fenceS: 630,
+      fenceS: 636,
     });
   });
 
@@ -162,6 +194,67 @@ describe('parseFence', () => {
   });
 });
 
+describe('parseSharedRoot (plan 4b D11)', () => {
+  it('keeps each state the agent sends, unknown included, with since and a reason', () => {
+    for (const state of ['ok', 'recovering', 'stale', 'unreachable', 'unknown'] as const)
+      expect(parseSharedRoot({ state, since: 1700000000 })).toEqual({ state, since: 1700000000 });
+    expect(parseSharedRoot({ state: 'stale', since: 5, reason: 'pid 7 outlived the cut' })).toEqual(
+      { state: 'stale', since: 5, reason: 'pid 7 outlived the cut' },
+    );
+    // A reason is words only: one of the wrong type, or empty, is left out; a long one is cut.
+    expect(parseSharedRoot({ state: 'ok', since: 5, reason: 7 })).toEqual({
+      state: 'ok',
+      since: 5,
+    });
+    expect(parseSharedRoot({ state: 'ok', since: 5, reason: '' })).toEqual({
+      state: 'ok',
+      since: 5,
+    });
+    expect(
+      parseSharedRoot({ state: 'ok', since: 5, reason: 'x'.repeat(900) })!.reason,
+    ).toHaveLength(500);
+  });
+
+  it('is undefined for a state it does not know, a bad since, or anything but an object', () => {
+    for (const v of [
+      undefined,
+      null,
+      'ok',
+      ['ok'],
+      {},
+      { state: 'OK', since: 5 },
+      { state: 'healthy', since: 5 },
+      { state: 1, since: 5 },
+      { state: 'ok' },
+      { state: 'ok', since: '5' },
+      { state: 'ok', since: -1 },
+      { state: 'ok', since: Number.NaN },
+      { state: 'ok', since: Number.POSITIVE_INFINITY },
+    ])
+      expect(parseSharedRoot(v), JSON.stringify(v)).toBeUndefined();
+  });
+});
+
+describe('sharedRootState (plan 4b D12, the rulings)', () => {
+  it("is the record's state when it has one", () => {
+    expect(sharedRootState({ at: 1, sharedRoot: { state: 'stale', since: 1 } })).toBe('stale');
+    expect(sharedRootState({ at: 1, fence: DEFAULTS, sharedRoot: { state: 'ok', since: 1 } })).toBe(
+      'ok',
+    );
+  });
+
+  it('is unknown for a report with freezeS and no sharedRoot (a new agent whose status failed)', () => {
+    expect(sharedRootState({ at: 1, shared: true, fence: DEFAULTS })).toBe('unknown');
+    expect(sharedRootState({ at: 1, fence: { freezeS: 6 } })).toBe('unknown');
+  });
+
+  it('is undefined for an older agent: no freezeS, no sharedRoot', () => {
+    const { freezeS: _f, ...old } = DEFAULTS;
+    expect(sharedRootState({ at: 1, shared: true, fence: old })).toBeUndefined();
+    expect(sharedRootState({ at: 1 })).toBeUndefined();
+  });
+});
+
 type MakeStore = () => Promise<{ store: HostFenceStore; done: () => Promise<void> }>;
 
 function storeContract(name: string, make: MakeStore): void {
@@ -180,6 +273,25 @@ function storeContract(name: string, make: MakeStore): void {
       });
       await store.put('h1', { at: 300, shared: true });
       expect((await store.all()).records.get('h1')).toEqual({ at: 300, shared: true });
+      await done();
+    });
+
+    it('keeps sharedRoot with the record, and a put without it drops it', async () => {
+      const { store, done } = await make();
+      const rec: HostRecord = {
+        at: 100,
+        shared: true,
+        fence: DEFAULTS,
+        sharedRoot: { state: 'stale', since: 90, reason: 'stuck' },
+      };
+      await store.put('h1', rec);
+      expect((await store.all()).records.get('h1')).toEqual(rec);
+      await store.put('h1', { at: 110, shared: true, fence: DEFAULTS });
+      expect((await store.all()).records.get('h1')).toEqual({
+        at: 110,
+        shared: true,
+        fence: DEFAULTS,
+      });
       await done();
     });
 
@@ -216,6 +328,44 @@ describe('RedisHostFenceStore', () => {
       fence: { flushS: 60 },
     });
     await client.hDel('sbx:host-fence', field);
+  });
+
+  it('reads a record stored before sharedRoot and freezeS existed, and it fails closed', async () => {
+    const { key, store, done } = isolated();
+    const { freezeS: _f, ...old } = DEFAULTS;
+    await client.hSet(key, 'old', JSON.stringify({ at: 1, shared: true, fence: old }));
+    const read = await store.all();
+    expect(read).toEqual({
+      records: new Map([['old', { at: 1, shared: true, fence: old }]]),
+      malformed: [],
+    });
+    expect(fenceOf(read, 30)).toEqual({ ok: false, reason: 'incomplete' });
+    await done();
+  });
+
+  it('a stored sharedRoot that does not parse makes the whole record malformed', async () => {
+    const { key, store, done } = isolated();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      for (const [h, sharedRoot] of [
+        ['state', { state: 'weird', since: 1 }],
+        ['since', { state: 'stale' }],
+        ['type', 'stale'],
+        ['nul', null],
+      ] as const)
+        await client.hSet(
+          key,
+          h,
+          JSON.stringify({ at: 1, shared: true, fence: DEFAULTS, sharedRoot }),
+        );
+      const read = await store.all();
+      expect(read.records).toEqual(new Map());
+      expect(read.malformed.sort()).toEqual(['nul', 'since', 'state', 'type']);
+      expect(fenceOf(read, 30)).toEqual({ ok: false, reason: 'incomplete' });
+    } finally {
+      err.mockRestore();
+    }
+    await done();
   });
 
   it('names each malformed field, keeps the rest, and logs each host once per process', async () => {
@@ -271,24 +421,27 @@ describe('hostInventory keeps the host record (host failover §6.4)', () => {
   it('stores the inventory time, shared and the parsed fence block, each inventory moving at', async () => {
     const hostFence = new MemoryHostFenceStore();
     const d = deps(hostFence);
+    const sharedRoot = { state: 'ok', since: NOW_S - 100 };
     const r = await inventory(d, 'h1', {
       holds: [],
       limits: shared,
       fence: { ...DEFAULTS, flushS: -1, x: 1 },
+      sharedRoot,
     });
     expect(r.status).toBe(200);
     const { flushS: _f, ...kept } = DEFAULTS;
     expect((await hostFence.all()).records).toEqual(
-      new Map([['h1', { at: NOW_S, shared: true, fence: kept }]]),
+      new Map([['h1', { at: NOW_S, shared: true, fence: kept, sharedRoot }]]),
     );
     // The same clock as the registry's HostState.at.
     expect(d.hosts!.get('h1')!.at).toBe(NOW_S);
     now += 15_000;
-    await inventory(d, 'h1', { holds: [], limits: shared, fence: DEFAULTS });
+    await inventory(d, 'h1', { holds: [], limits: shared, fence: DEFAULTS, sharedRoot });
     expect((await hostFence.all()).records.get('h1')).toEqual({
       at: NOW_S + 15,
       shared: true,
       fence: DEFAULTS,
+      sharedRoot,
     });
     now += 15_000;
     await inventory(d, 'h1', { holds: [] });
@@ -305,10 +458,86 @@ describe('hostInventory keeps the host record (host failover §6.4)', () => {
       limits: shared,
       fence: { ...DEFAULTS, sessionAutocloseS: 600 },
     });
-    expect(fenceOf(await hostFence.all(), 30)).toEqual({ ok: true, fenceS: 630 });
+    expect(fenceOf(await hostFence.all(), 30)).toEqual({ ok: true, fenceS: 636 });
     now += 15_000;
     await inventory(d, 'c', { holds: [], limits: shared });
     expect(fenceOf(await hostFence.all(), 30)).toEqual({ ok: false, reason: 'incomplete' });
+  });
+
+  it('stores sharedRoot with the record and keeps it on the host state (plan 4b D11)', async () => {
+    const hostFence = new MemoryHostFenceStore();
+    const d = deps(hostFence);
+    const root = { state: 'stale', since: NOW_S - 9, reason: 'pid 7 outlived the cut' };
+    await inventory(d, 'h1', { holds: [], limits: shared, fence: DEFAULTS, sharedRoot: root });
+    expect((await hostFence.all()).records.get('h1')).toEqual({
+      at: NOW_S,
+      shared: true,
+      fence: DEFAULTS,
+      sharedRoot: root,
+    });
+    expect(d.hosts!.get('h1')!.sharedRoot).toEqual(root);
+    // ok again replaces it.
+    now += 15_000;
+    await inventory(d, 'h1', {
+      holds: [],
+      limits: shared,
+      fence: DEFAULTS,
+      sharedRoot: { state: 'ok', since: NOW_S + 10 },
+    });
+    expect((await hostFence.all()).records.get('h1')!.sharedRoot).toEqual({
+      state: 'ok',
+      since: NOW_S + 10,
+    });
+    expect(d.hosts!.get('h1')!.sharedRoot).toEqual({ state: 'ok', since: NOW_S + 10 });
+  });
+
+  it("keeps the agent's unknown as unknown, never dropped", async () => {
+    const hostFence = new MemoryHostFenceStore();
+    const d = deps(hostFence);
+    const root = { state: 'unknown', since: NOW_S, reason: 'status exited 1' };
+    await inventory(d, 'h1', { holds: [], limits: shared, fence: DEFAULTS, sharedRoot: root });
+    expect((await hostFence.all()).records.get('h1')!.sharedRoot).toEqual(root);
+    expect(d.hosts!.get('h1')!.sharedRoot).toEqual(root);
+  });
+
+  it('a state it does not know, or a malformed value, is stored as unknown: never a target, never dropped', async () => {
+    const hostFence = new MemoryHostFenceStore();
+    const d = deps(hostFence);
+    for (const sharedRoot of [{ state: 'healthy', since: 1 }, { state: 'ok' }, 'ok', null]) {
+      now += 15_000;
+      await inventory(d, 'h1', { holds: [], limits: shared, fence: DEFAULTS, sharedRoot });
+      const at = Math.floor(now / 1000);
+      const want = {
+        state: 'unknown',
+        since: at,
+        reason: expect.stringContaining('malformed sharedRoot'),
+      };
+      expect((await hostFence.all()).records.get('h1')!.sharedRoot, String(sharedRoot)).toEqual(
+        want,
+      );
+      expect(d.hosts!.get('h1')!.sharedRoot).toEqual(want);
+    }
+  });
+
+  it('a report with fence.freezeS and no sharedRoot is stored as unknown; an older one, with neither, as none', async () => {
+    const hostFence = new MemoryHostFenceStore();
+    const d = deps(hostFence);
+    await inventory(d, 'new', { holds: [], limits: shared, fence: DEFAULTS });
+    const unknown = {
+      state: 'unknown',
+      since: NOW_S,
+      reason: expect.stringContaining('no sharedRoot'),
+    };
+    expect((await hostFence.all()).records.get('new')!.sharedRoot).toEqual(unknown);
+    expect(d.hosts!.get('new')!.sharedRoot).toEqual(unknown);
+    const { freezeS: _f, ...old } = DEFAULTS;
+    await inventory(d, 'old', { holds: [], limits: shared, fence: old });
+    expect((await hostFence.all()).records.get('old')).toEqual({
+      at: NOW_S,
+      shared: true,
+      fence: old,
+    });
+    expect(d.hosts!.get('old')!.sharedRoot).toBeUndefined();
   });
 
   it('a store failure is logged once and the inventory still answers 200', async () => {

@@ -9,7 +9,8 @@
  * The `fence` block of a host agent's inventory, each field present only when the host knows it.
  * The Ceph settings come from the operator (SBX_CEPH_*): `sessionTimeoutS`, `sessionAutocloseS`,
  * `blocklistOnTimeout`. The worker's terms come from `microvm-worker -fence-times`: `selfFenceS`,
- * `detectS`, `flushS`, `fsyncS`. Seconds, whole or not.
+ * `detectS`, `flushS`, `fsyncS`, and `freezeS` (plan 4b D7: how long after a thaw the freeze watch
+ * cuts the shared root). Seconds, whole or not.
  */
 export interface FenceReport {
   sessionTimeoutS?: number;
@@ -19,18 +20,39 @@ export interface FenceReport {
   fsyncS?: number;
   detectS?: number;
   flushS?: number;
+  freezeS?: number;
 }
 
 /**
+ * The shared root's states as the agent reports them (`sbx-shared-root.sh status`, plan 4b D11), and
+ * `unknown`, which the agent sends when it cannot read the state (its status failed, or no script).
+ */
+export const SHARED_ROOT_STATES = ['ok', 'recovering', 'stale', 'unreachable', 'unknown'] as const;
+export type SharedRootState = (typeof SHARED_ROOT_STATES)[number];
+
+/** An inventory's `sharedRoot`: the state, since when (epoch s, the host's clock), and why. */
+export interface SharedRoot {
+  state: SharedRootState;
+  since: number;
+  reason?: string;
+}
+
+/** The longest reason kept, as the agent cuts it. */
+const SHARED_ROOT_REASON_MAX = 500;
+
+/**
  * One host's last inventory: `at`, epoch seconds on the control plane's clock (HostState.at's);
- * `shared`, whether it reported `limits.shared` (SBX_SHARED); and its `fence` block, which only a
- * shared host sends. A shared host with no block (an older agent, or one whose report failed) is
- * one whose terms are unknown, not one that has none.
+ * `shared`, whether it reported `limits.shared` (SBX_SHARED); its `fence` block, which only a
+ * shared host sends; and its `sharedRoot` (plan 4b D11), which a shared host's agent from plan 4b
+ * on sends. A shared host with no block (an older agent, or one whose report failed) is one whose
+ * terms are unknown, not one that has none. A record without `sharedRoot` reads as sharedRootState
+ * says.
  */
 export interface HostRecord {
   at: number;
   shared?: true;
   fence?: FenceReport;
+  sharedRoot?: SharedRoot;
 }
 
 /** Every record that parses, and the hosts whose stored value does not. */
@@ -56,6 +78,7 @@ const NUMBER_FIELDS = [
   'fsyncS',
   'detectS',
   'flushS',
+  'freezeS',
 ] as const;
 
 /**
@@ -76,8 +99,66 @@ export function parseFence(raw: unknown): FenceReport | undefined {
 }
 
 /**
- * A stored value as a HostRecord: a finite number `at`, `shared` true if present, and a fence
- * block re-parsed as parseFence does.
+ * An inventory's `sharedRoot` as a SharedRoot, or undefined when it is not one: an object whose
+ * `state` is one of SHARED_ROOT_STATES and whose `since` is a finite number, not negative. A reason
+ * that is not a non-empty string is left out; a long one is cut.
+ */
+export function parseSharedRoot(raw: unknown): SharedRoot | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const { state, since, reason } = raw as Record<string, unknown>;
+  if (!(SHARED_ROOT_STATES as readonly unknown[]).includes(state)) return undefined;
+  if (typeof since !== 'number' || !Number.isFinite(since) || since < 0) return undefined;
+  return {
+    state: state as SharedRootState,
+    since,
+    ...(typeof reason === 'string' && reason !== ''
+      ? { reason: reason.slice(0, SHARED_ROOT_REASON_MAX) }
+      : {}),
+  };
+}
+
+/**
+ * The sharedRoot an inventory is kept with (plan 4b D11, the rulings), `atS` its time. Every doubt
+ * reads `unknown`, never ok and never dropped: a value that does not parse; and none at all from an
+ * agent whose fence block has `freezeS`, which is a plan-4b agent whose status failed. None from an
+ * agent without `freezeS` (an older one) is none: its fence block is incomplete anyway.
+ */
+export function inventorySharedRoot(
+  raw: unknown,
+  fence: FenceReport | undefined,
+  atS: number,
+): SharedRoot | undefined {
+  if (raw === undefined) {
+    if (fence?.freezeS === undefined) return undefined;
+    return {
+      state: 'unknown',
+      since: atS,
+      reason: 'the inventory has fence.freezeS but no sharedRoot',
+    };
+  }
+  return (
+    parseSharedRoot(raw) ?? {
+      state: 'unknown',
+      since: atS,
+      reason: 'malformed sharedRoot in the inventory',
+    }
+  );
+}
+
+/**
+ * A record's shared-root state as the failover rules read it: its sharedRoot's; `unknown` for one
+ * with `fence.freezeS` but no sharedRoot (however it was stored); undefined for an older agent's,
+ * with neither, which is never lost by report and whose fence block is incomplete.
+ */
+export function sharedRootState(rec: HostRecord): SharedRootState | undefined {
+  if (rec.sharedRoot) return rec.sharedRoot.state;
+  return rec.fence?.freezeS !== undefined ? 'unknown' : undefined;
+}
+
+/**
+ * A stored value as a HostRecord: a finite number `at`, `shared` true if present, a fence block
+ * re-parsed as parseFence does, and a sharedRoot as parseSharedRoot does. A record stored before
+ * sharedRoot existed has none and parses; one whose sharedRoot does not parse is malformed.
  */
 function parseRecord(v: string): HostRecord | undefined {
   let o: unknown;
@@ -87,12 +168,19 @@ function parseRecord(v: string): HostRecord | undefined {
     return undefined;
   }
   if (typeof o !== 'object' || o === null) return undefined;
-  const { at, shared, fence } = o as Record<string, unknown>;
+  const { at, shared, fence, sharedRoot } = o as Record<string, unknown>;
   if (typeof at !== 'number' || !Number.isFinite(at)) return undefined;
   if (shared !== undefined && shared !== true) return undefined;
   const f = fence === undefined ? undefined : parseFence(fence);
   if (fence !== undefined && !f) return undefined;
-  return { at, ...(shared ? { shared } : {}), ...(f ? { fence: f } : {}) };
+  const r = sharedRoot === undefined ? undefined : parseSharedRoot(sharedRoot);
+  if (sharedRoot !== undefined && !r) return undefined;
+  return {
+    at,
+    ...(shared ? { shared } : {}),
+    ...(f ? { fence: f } : {}),
+    ...(r ? { sharedRoot: r } : {}),
+  };
 }
 
 /** The model the handler tests run on; it returns copies, so a caller can't edit a stored record. */
@@ -152,21 +240,30 @@ export class RedisHostFenceStore implements HostFenceStore {
 }
 
 /** Why no failover is possible: the readiness reason a build orphaned with no move carries. */
-export type FenceRefusal = 'no_report' | 'incomplete' | 'blocklist_off' | 'fsync_not_below_timeout';
+export const FENCE_REFUSALS = [
+  'no_report',
+  'incomplete',
+  'blocklist_off',
+  'fsync_not_below_timeout',
+] as const;
+export type FenceRefusal = (typeof FENCE_REFUSALS)[number];
 
 export type Fence = { ok: true; fenceS: number } | { ok: false; reason: FenceRefusal };
 
 /**
  * `T_fence`, seconds, over every host's last fence report, the lost host's own included (§6.4):
  *
- *   fenceS = max(T_ceph, max(detectS) + max(fsyncS) + max(selfFenceS) + max(flushS)) + marginS
+ *   fenceS = max(T_ceph + max(freezeS), max(detectS) + max(fsyncS) + max(selfFenceS) + max(flushS))
+ *            + marginS
  *
- * with `T_ceph` = max(sessionAutocloseS) (spec change 4) and each max over the hosts. The worker's
- * side carries `fsyncS` beside §6.4's `T_detect + T_self + T_flush`: the self-fence timer starts
- * only once the worker's Serve returns, and Serve first waits for the in-flight Execs, whose
- * end-of-Exec fsync is bounded by `T_fsync` (§6.7). A host that keeps CephFS but loses the relay
- * can so write for `T_detect + T_fsync` before `T_self` even starts. At the defaults that side is
- * 40 + 30 + 60 + 60 = 190 s, under `T_ceph`'s 300, so the default stays max(300, 190) + 30 = 330 s.
+ * with `T_ceph` = max(sessionAutocloseS) (spec change 4) and each max over the hosts. The Ceph side
+ * carries `freezeS` (plan 4b D7): a host that froze and thaws before `T_ceph` can write until its
+ * freeze watch cuts the shared root, at most `freezeS` after the thaw. The worker's side carries
+ * `fsyncS` beside §6.4's `T_detect + T_self + T_flush`: the self-fence timer starts only once the
+ * worker's Serve returns, and Serve first waits for the in-flight Execs, whose end-of-Exec fsync is
+ * bounded by `T_fsync` (§6.7). A host that keeps CephFS but loses the relay can so write for
+ * `T_detect + T_fsync` before `T_self` even starts. At the defaults that side is 40 + 30 + 60 + 60
+ * = 190 s, under the Ceph side's 300 + 6, so the default is max(306, 190) + 30 = 336 s.
  *
  * A host counts when its record is `shared` or carries a fence block. One that is neither (no
  * SBX_SHARED) is not counted: its builds are never orphaned, and it is no target. Every unknown
@@ -193,5 +290,6 @@ export function fenceOf({ records, malformed }: HostRecords, marginS: number): F
     return { ok: false, reason: 'fsync_not_below_timeout' };
   const max = (k: (typeof NUMBER_FIELDS)[number]) => Math.max(...full.map((f) => f[k]));
   const worker = max('detectS') + max('fsyncS') + max('selfFenceS') + max('flushS');
-  return { ok: true, fenceS: Math.max(max('sessionAutocloseS'), worker) + marginS };
+  const ceph = max('sessionAutocloseS') + max('freezeS');
+  return { ok: true, fenceS: Math.max(ceph, worker) + marginS };
 }

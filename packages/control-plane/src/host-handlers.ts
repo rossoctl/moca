@@ -2,7 +2,7 @@ import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
 import type { BuildOwners } from './build-owner.js';
-import { parseFence } from './host-fence.js';
+import { inventorySharedRoot, parseFence, type SharedRoot } from './host-fence.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
 import { limitsOf, narrowLimits, type HostLimits } from './host-limits.js';
@@ -258,6 +258,13 @@ export interface HostState {
    * version skew is a query. Absent from an older agent.
    */
   version?: string;
+  /**
+   * The shared root's state as the last inventory said it (plan 4b D11), as the host record keeps
+   * it (inventorySharedRoot: `unknown` for a malformed value, or none beside `fence.freezeS`).
+   * Absent from a host without SBX_SHARED and from an older agent. The failover sweep reads it when
+   * this inventory is newer than the persisted record.
+   */
+  sharedRoot?: SharedRoot;
   /**
    * The limits as the agent reported them, when an admin's narrowing (#1210, host-limits.ts) is
    * set for the host: `limits` then holds the narrowed values every reader places by. Absent:
@@ -1520,13 +1527,17 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time and
     // `shared` in Redis, every inventory, so the orphan wait and T_fence survive a control-plane
     // restart, and a shared host's inventory without its block reads as unknown terms, not none.
+    // With it, the shared root's state (plan 4b D11): a host that reports it stale or unreachable is
+    // lost, one not ok is no target, and a restart must not forget either.
     const fence = parseFence(b.fence);
+    const sharedRoot = inventorySharedRoot(b.sharedRoot, fence, at);
     if (deps.hostFence) {
       try {
         await deps.hostFence.put(host, {
           at,
           ...(limits.shared ? { shared: true as const } : {}),
           ...(fence ? { fence } : {}),
+          ...(sharedRoot ? { sharedRoot } : {}),
         });
       } catch (e) {
         console.error(
@@ -1546,6 +1557,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       ...(grace !== undefined ? { idleGraceSeconds: grace } : {}),
       ...(reg ? { registrySha256: reg } : {}),
       ...(ver ? { version: ver } : {}),
+      ...(sharedRoot ? { sharedRoot } : {}),
     });
     return { status: 200, body: { host, holds: Object.keys(holds).length } };
   }),

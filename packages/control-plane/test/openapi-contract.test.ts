@@ -12,6 +12,8 @@ import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
 import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
+import { FAILOVER_REFUSALS } from '../src/failover.js';
+import { SHARED_ROOT_STATES } from '../src/host-fence.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -344,6 +346,25 @@ describe('§9.3 test 3 — contract drift', () => {
       .filter(({ op }) => !(op as { responses?: Record<string, unknown> }).responses?.['403'])
       .map(({ path, method }) => `${method} ${path}`);
     expect(missing, 'can answer 403 not_enrolled, but declares no 403').toEqual([]);
+  });
+
+  it("documents EXACTLY the failover sweep's stuck reasons, on the error body and the build", () => {
+    const d = doc();
+    const sorted = [...FAILOVER_REFUSALS].sort();
+    expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(sorted);
+    expect([...d.components.schemas.TemplateBuild.properties.takeoverStuck.enum].sort()).toEqual(
+      sorted,
+    );
+  });
+
+  it("documents the inventory's sharedRoot states and fence.freezeS (1.66.0)", () => {
+    const body =
+      doc().paths['/v1/hosts/{host}/inventory'].post.requestBody.content['application/json'].schema;
+    expect([...body.properties.sharedRoot.properties.state.enum].sort()).toEqual(
+      [...SHARED_ROOT_STATES].sort(),
+    );
+    expect(body.properties.sharedRoot.required.sort()).toEqual(['since', 'state']);
+    expect(body.properties.fence.properties.freezeS.type).toBe('number');
   });
 
   it('documents EXACTLY the error codes the taxonomy can emit -- no more, no fewer', () => {

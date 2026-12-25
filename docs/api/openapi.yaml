@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.65.0
+  version: 1.66.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -264,14 +264,17 @@ components:
               fsync_not_below_timeout,
               relay_too_old,
               no_failover_target,
+              target_shared_root_not_ok,
             ]
           description: |
             1.65.0, host_unavailable: why no other host can take the build over (a host's fence
             report missing, incomplete or unsafe; `relay_too_old`, the build's record shows no live
             write from a relay with the live-lost drop (this release on) since it was written: an
             older relay attached it last, or no worker has attached since a move, a heal or the
-            upgrade, most likely an un-upgraded relay; or no fresh host holding a copy); the build
-            waits for its own host's return. Absent with `until`
+            upgrade, most likely an un-upgraded relay; or no fresh host holding a copy; or (1.66.0)
+            `target_shared_root_not_ok`, every fresh host holding a copy reports its shared root
+            other than `ok`); the build waits for its own host's return, or for such a host's
+            shared root to come back. Absent with `until`
     TurnGrants:
       type: object
       description: |
@@ -1016,6 +1019,7 @@ components:
               fsync_not_below_timeout,
               relay_too_old,
               no_failover_target,
+              target_shared_root_not_ok,
             ]
           description: |
             1.65.0, with `readinessReason: host_unavailable`: why no other host can take the build
@@ -5103,6 +5107,20 @@ paths:
         report lacks the block or a field of it, any host reports `blocklistOnTimeout: false`, or
         any host's `fsyncS` is not below its own `sessionTimeoutS`. A control plane before 1.65.0
         ignores it.
+
+        `fence.freezeS` (1.66.0) is the worker's freeze bound, how long after a thaw its freeze
+        watch cuts the shared root. From 1.66.0 the wait is max(max `sessionAutocloseS` + max
+        `freezeS`, max `detectS` + max `fsyncS` + max `selfFenceS` + max `flushS`) +
+        SH_FAILOVER_MARGIN_SECONDS (336 s at the defaults), and a report without `freezeS` lacks a
+        field: upgrade the hosts' bundle before the control plane, or failover stays off.
+
+        `sharedRoot` (1.66.0) is optional, sent with `fence` by a host from this release on: the
+        state of its shared mount, `{state, since, reason}`. A host that reports `stale` or
+        `unreachable` is lost: its builds are marked orphaned while it still reports, and move
+        after the full wait. Only a host that reports `ok` is a move target. `unknown` (the agent
+        could not read the state), a value that does not parse, or none beside `fence.freezeS` are
+        kept as `unknown`: never a target, and lost only by silence. The control plane keeps it
+        with the host's record in Redis.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5120,6 +5138,31 @@ paths:
                     1.60.0, optional: the moca commit the reporting agent is (the checkout its
                     units run, $SBX_SRV/src by default). Absent from an older agent; a non-sha
                     value is dropped
+                sharedRoot:
+                  type: object
+                  required: [state, since]
+                  description: |
+                    1.66.0, optional, sent with `fence`: the shared root's state, as
+                    `sbx-shared-root.sh status` reports it (host failover plan 4b). Absent from an
+                    older agent; malformed, or absent beside `fence.freezeS`, it is kept as `unknown`
+                  properties:
+                    state:
+                      type: string
+                      enum: [ok, recovering, stale, unreachable, unknown]
+                      description: |
+                        `ok`, the gate is open; `recovering`, the agent is remounting it;
+                        `stale`, a process outlived the cut, until a reboot; `unreachable`, the
+                        remount failed or has no configuration; `unknown`, the agent could not
+                        read the state. `stale` and `unreachable` make the host lost; only `ok`
+                        makes it a move target
+                    since:
+                      type: number
+                      minimum: 0
+                      description: epoch seconds, on the host's clock, since the state holds
+                    reason:
+                      type: string
+                      maxLength: 500
+                      description: why, in words; absent when there is nothing to say
                 fence:
                   type: object
                   description: |
@@ -5159,6 +5202,13 @@ paths:
                       type: number
                       minimum: 0
                       description: T_flush, the fence's two bounded storage steps, 2 x 30 (60)
+                    freezeS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        1.66.0: the freeze bound, how long after a thaw the worker's freeze watch
+                        cuts the shared root (6); added to sessionAutocloseS. Missing, no build
+                        anywhere fails over
                 copying:
                   type: array
                   items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }

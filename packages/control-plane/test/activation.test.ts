@@ -2924,8 +2924,8 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
   });
 
   describe('503 host_unavailable while the build waits for takeover (host failover §6.4)', () => {
-    /** T_fence at the fence block below and the default margin: max(300, 190) + 30 = 330 s. */
-    const FENCE_MS = 330_000;
+    /** T_fence at the fence block below and the default margin: max(300 + 6, 190) + 30 = 336 s. */
+    const FENCE_MS = 336_000;
     const FENCE = {
       sessionTimeoutS: 60,
       sessionAutocloseS: 300,
@@ -2934,6 +2934,7 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       fsyncS: 30,
       detectS: 40,
       flushS: 60,
+      freezeS: 6,
     };
     /**
      * stopped(), with failover on (unless `failover` is false) and t1's build orphaned on host-1 at
@@ -2970,7 +2971,7 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       const chain = (await d.provenance!.chain('template/t1')).length;
       now += 100_000;
       expect(await body503(d, id)).toEqual({
-        retryAfter: String(230 + 30),
+        retryAfter: String(236 + 30),
         json: expect.objectContaining({
           error: 'host_unavailable',
           readiness: 'unavailable',
@@ -2991,7 +2992,7 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       const { d, id, orphanAt } = await orphaned();
       now += 30_000;
       expect(await body503(d, id)).toEqual({
-        retryAfter: String(300 + 30),
+        retryAfter: String(306 + 30),
         json: expect.objectContaining({
           error: 'host_unavailable',
           until: Math.ceil((orphanAt + FENCE_MS) / 1000),
@@ -3021,6 +3022,13 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       expect(await body503(d, id)).toEqual({
         retryAfter: '30',
         json: expect.objectContaining({ stuck: 'blocklist_off' }),
+      });
+      // A report from before plan 4b, with no freezeS: incomplete, as for any missing term.
+      const { freezeS: _f, ...old } = FENCE;
+      await d.hostFence!.put('host-1', { at: nowS(), shared: true, fence: old });
+      expect(await body503(d, id)).toEqual({
+        retryAfter: '30',
+        json: expect.objectContaining({ stuck: 'incomplete' }),
       });
     });
 
