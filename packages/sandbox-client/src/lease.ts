@@ -232,6 +232,17 @@ export function leaseNotice(ev: LeaseEvent, nowMs: number): string | undefined {
           who
         );
       }
+      if (ev.reason === 'host_drained') {
+        // A maintenance drain (host failover §6.5): the worker ended the lease only after the
+        // guest's sync and the host's fsync returned, so every file is kept. It does not say the
+        // sandbox moved: an undrain after the end leaves it on the same host.
+        const who = ev.processes.length > 0 ? ` Stopped: ${ev.processes.join(', ')}.` : '';
+        return (
+          `[sandbox] the sandbox's host was drained for maintenance (host_drained, ${hhmm(ev.atUnixMs)}). ` +
+          '/tmp, installs outside /workspace and background processes are gone. Every file is kept.' +
+          who
+        );
+      }
       return (
         `[sandbox] guest restarted (${ev.reason}, ${hhmm(ev.atUnixMs)}): ` +
         '/tmp, installs outside /workspace and background processes are gone' +

@@ -212,6 +212,17 @@ type Pool interface {
 	// nothing and answers the counts. Standbys do not count. A repeat while draining re-arms
 	// the timer.
 	DrainIfIdle() DrainAnswer
+	// Drain starts the host agent's maintenance drain (host failover §6.5, drain.go), or reports
+	// the one under way: a repeat never restarts the grace. Every new Exec, lease start and
+	// set_mode upgrade is refused RefuseDraining from the call on, with no undo timer; the work
+	// in flight gets grace, after which it is cut and fails; then every lease ends host_drained,
+	// written only once its guest's sync and the host's fsync have returned. It never blocks:
+	// the drain runs on its own and the caller asks again. Drained is the pool's part done; the
+	// caller then kills, closes and syncs.
+	Drain(grace time.Duration) DrainStatus
+	// UndoDrain ends a maintenance drain whose lease ends have not begun and serves again: true;
+	// false once they have (the stop and a fresh start are the way back). True with no drain.
+	UndoDrain() bool
 	// Adopt is the attach a shared-workspace pool waits for (Config.SharedWorkspaces,
 	// adopt.go): it performs the start-up writes under WorkspaceRoot that New skipped and
 	// from then on serves. Once per pool; without SharedWorkspaces a no-op.
@@ -261,6 +272,9 @@ type pool struct {
 	draining   bool
 	drainTimer Timer
 	drainSeq   uint64
+	// maint is the maintenance drain under way (Drain), nil when none; it holds draining set
+	// with no undo timer. Guarded by mu.
+	maint *maintDrain
 	// syncCtx is the parent of every lease-end sync, the sweep's queued batches included.
 	// Close cancels it once LeaseCloseSyncTimeout has passed since it began, so a batch still queued
 	// when Close starts shares Close's bound instead of adding a LeaseEndSyncTimeout after it
@@ -456,7 +470,7 @@ type Phases struct {
 // production path (spec §3.1: "E10 must measure the production code path"). ph may
 // be nil — every stamp below guards for it — so callers that do not care about the
 // decomposition (i.e. Exec itself) pay nothing for it.
-func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph *Phases) (Result, error) {
+func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph *Phases) (_ Result, err error) {
 	// Trigger 1 of spec §4.2's two: a map walk over at most MaxRuns entries,
 	// microseconds, not a timer per run. The destroys it schedules happen on the
 	// reclaim goroutine, so this adds no munmap to the hot path.
@@ -591,6 +605,14 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if ph != nil && cpuOK {
 		u0, s0, cpuOK = cpu.CgroupCPU()
 	}
+	// A maintenance drain's grace that cut this Exec fails it whatever its command did
+	// (ErrDrainCut): destroy decides it, and this runs after every destroy below.
+	var drainCut bool
+	defer func() {
+		if drainCut {
+			err = ErrDrainCut
+		}
+	}()
 	// One identical teardown for abort, timeout and success (spec §4.1). Named rather
 	// than written inline as a defer because the gate below has one path that must run
 	// it before any defer of its own is registered.
@@ -601,7 +623,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 			}
 		}
 		t0 := p.clk.Now()
-		p.destroy(key, vm)
+		drainCut = p.destroy(key, vm)
 		if ph != nil {
 			ph.Destroy = p.clk.Now().Sub(t0)
 		}
@@ -928,7 +950,10 @@ func (p *pool) warm(ctx context.Context, key, dir, id string) (VM, error) {
 // returned: it does not change what the command did, and spec §6 makes leaked VMs
 // the #1 practical failure — so it must be visible in Stats rather than folded into
 // one exec's error.
-func (p *pool) destroy(key string, vm VM) {
+//
+// It reports whether a maintenance drain's grace cut this Exec (ErrDrainCut): decided in the
+// critical section that stops counting it, the one drainGraceOver counts it in.
+func (p *pool) destroy(key string, vm VM) (drainCut bool) {
 	p.mu.Lock()
 	if rp := p.runs[key]; rp != nil {
 		if rp.inFlight > 0 {
@@ -936,6 +961,8 @@ func (p *pool) destroy(key string, vm VM) {
 		}
 		p.scheduleReplenishLocked(rp)
 	}
+	drainCut = p.maint != nil && p.maint.cut
+	p.drainCheckLocked()
 	p.mu.Unlock()
 	// The deferred path (#307). ExecPhased registers this before the gate-release defer, so
 	// returning here IS the gate opening -- which is why only the barrier needs to have
@@ -969,6 +996,7 @@ func (p *pool) destroy(key string, vm VM) {
 		p.counters.destroyFailed()
 		log.Printf("vmpool: destroy VM for %q: %v", key, err)
 	}
+	return
 }
 
 // runLocked returns key's runPool, creating it if unseen. Caller holds p.mu.
@@ -1159,6 +1187,11 @@ func (p *pool) Close() error {
 	}
 	if p.drainTimer != nil {
 		p.drainTimer.Stop()
+	}
+	if m := p.maint; m != nil && !m.closing {
+		m.grace.Stop()
+		close(m.quit) // runDrain has not begun: it returns; once begun, Close detaches its leases
+		m.closing = true
 	}
 	// Every lease VM whose gate is free, gate taken; the rest are destroyed by the Exec
 	// holding the gate. Their state files keep the open lease (worker_restart, Task 5).

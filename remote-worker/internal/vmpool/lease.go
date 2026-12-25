@@ -144,6 +144,12 @@ type leaseVictim struct {
 	mode    Mode
 	tracked []TrackedProcess
 	endAt   time.Time
+	// drain is set for a maintenance drain's host_drained end, which endLeaseLocked left
+	// unrecorded: drainEndVictim syncs, destroys, fsyncs and only then records it, from
+	// drainLease (the lease as it ended) and sessions (its audit field).
+	drain      *maintDrain
+	drainLease *vmLease
+	sessions   string
 }
 
 // routeExec decides how a lease-enabled pool serves e: the effective mode, and for a
@@ -204,6 +210,7 @@ func (p *pool) routeExec(key string, e Exec) (mode Mode, endFirst bool, err erro
 func (p *pool) unpin(rp *runPool) {
 	p.mu.Lock()
 	rp.pinned--
+	p.drainCheckLocked()
 	p.mu.Unlock()
 }
 
@@ -211,6 +218,7 @@ func (p *pool) unpin(rp *runPool) {
 func (p *pool) unpinKey(key string) {
 	p.mu.Lock()
 	p.runs[key].pinned--
+	p.drainCheckLocked()
 	p.mu.Unlock()
 }
 
@@ -925,9 +933,11 @@ func (p *pool) runLease(ctx, runCtx context.Context, rp *runPool, vm VM, e Exec,
 			}
 		}
 	}
-	if cut != "" && (runErr != nil || cErr != nil) {
+	if cut != "" && (runErr != nil || cErr != nil || cut == LeaseEndHostDrained) {
 		// Spec §4: "An Exec in flight then fails with a lease_ended(grace_limit) error,
-		// not a generic failure." A Run that finished despite the cut keeps its result.
+		// not a generic failure." A Run that finished despite the cut keeps its result, but
+		// for a maintenance drain's: an Exec running at its grace is cut, never reported done
+		// (drain.go, drainGraceOver).
 		return res, &LeaseEndedError{Reason: cut}
 	}
 	if cErr != nil {
@@ -963,6 +973,14 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 		return nil
 	}
 	v.reason = reason
+	if reason == LeaseEndHostDrained && p.maint != nil {
+		// The maintenance drain's end (drain.go): the guest is synced whatever the lease's level,
+		// and the end is written only once that sync and the host's fsync have both returned
+		// (drainEndVictim). Until then the state file keeps the open lease.
+		v.sync, v.drain, v.drainLease, v.sessions = true, p.maint, l, sessions
+		p.maint.pending.Add(1)
+		return v
+	}
 	switch reason {
 	case LeaseEndTeardownFailed:
 		v.sync = false // the guest is not fit to answer; the end does not wait on it
@@ -976,14 +994,24 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 	// agent that is really gone refuses the sync at once. memory_reclaim syncs too: losing a
 	// tracked process's writes is worse than a reclaim that waits on a wedged guest, up to
 	// the ~40 s bound (10 s vsock connect + LeaseEndSyncTimeout).
+	v.endAt, _ = p.recordLeaseEndLocked(rp, l, reason, sessions, l.tracked)
+	return v
+}
+
+// recordLeaseEndLocked saves l's end on rp for reason: Pending = {end, reason} and Open = nil in
+// the key's state file, the count and the audit line. It returns the end's At and whether the
+// state file now holds it. Caller holds p.mu.
+func (p *pool) recordLeaseEndLocked(rp *runPool, l *vmLease, reason LeaseEndReason, sessions string,
+	tracked []TrackedProcess) (time.Time, bool) {
 	now := p.clk.Now()
 	age := now.Sub(l.started)
 	s := p.leaseStateLocked(rp)
 	s.Open = nil
-	run := runningTracked(l.tracked)
-	v.endAt = leaseEventAt(now)
-	s.Pending = &LeaseEvent{State: leaseEventEnd, Reason: reason, At: v.endAt, Mode: l.mode, Age: age,
+	run := runningTracked(tracked)
+	at := leaseEventAt(now)
+	s.Pending = &LeaseEvent{State: leaseEventEnd, Reason: reason, At: at, Mode: l.mode, Age: age,
 		Processes: displays(run), Tracked: run}
+	saved := false
 	if s.Known && leaseStateFileGone(p.cfg.WorkspaceRoot, rp.key) {
 		// The janitor removed the file of a deleted sandbox while this lease was live (a
 		// janitor wait shorter than retireLeaseState's timing argument allows): as there,
@@ -993,6 +1021,8 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 		s = leaseState{}
 	} else if err := saveLeaseState(p.cfg.WorkspaceRoot, rp.key, s); err != nil {
 		log.Printf("vmpool: lease end for %q: %v", rp.key, err)
+	} else {
+		saved = true
 	}
 	rp.state = s
 	p.counters.leaseEnded(reason)
@@ -1004,7 +1034,7 @@ func (p *pool) endLeaseLocked(rp *runPool, reason LeaseEndReason) *leaseVictim {
 		leaseEndFacts(l, now, p.leaseChargeLocked(l)), trackedAuditField(l.tracked), sessions)
 	// The next Exec on this run is cold because of this end (ColdLeaseEnded).
 	rp.leaseEnded = true
-	return v
+	return at, saved
 }
 
 // leaseEndFacts is the lease end line's idle, idle_timeout and charge_mib fields: how long
@@ -1071,6 +1101,9 @@ const LeaseCloseSyncTimeout = 20 * time.Second
 // sync has its guest synced first (syncLeaseVictim). The destroy goes ahead whatever the
 // sync did.
 func (p *pool) destroyLeaseVictim(v *leaseVictim) error {
+	if v.drain != nil {
+		return p.drainEndVictim(v)
+	}
 	p.syncLeaseVictim(p.syncCtx, v)
 	return p.destroyLeaseVM(v.key, v.vm)
 }
@@ -1078,10 +1111,11 @@ func (p *pool) destroyLeaseVictim(v *leaseVictim) error {
 // syncLeaseVictim runs a victim's sync step when it is marked sync, bounded by
 // LeaseEndSyncTimeout and ctx. A failed sync is logged. A sync that succeeded answers with
 // the guest's whole tracked table, like every lease End, and that refreshes the end before
-// the end is reported (refreshEndedTracked).
-func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) {
+// the end is reported (refreshEndedTracked). It reports whether the guest answered the sync
+// cleanly (false for a victim not marked sync).
+func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) bool {
 	if !v.sync {
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	tm := p.clk.AfterFunc(LeaseEndSyncTimeout, func() { cancel(context.DeadlineExceeded) })
@@ -1096,9 +1130,20 @@ func (p *pool) syncLeaseVictim(ctx context.Context, v *leaseVictim) {
 	if err != nil || res.ExitCode != 0 || res.TeardownFailed {
 		log.Printf("vmpool: lease end sync workspace_key=%q vm=%s: exit %d, teardown_failed=%t, %v; destroying it anyway",
 			v.key, vmID(v.vm), res.ExitCode, res.TeardownFailed, err)
-		return
+		return false
 	}
 	p.refreshEndedTracked(v, res.Tracked)
+	return true
+}
+
+// syncLeaseVictimWithin is syncLeaseVictim bounded by bound as well (a maintenance drain's
+// LeaseCloseSyncTimeout), under the pool's syncCtx.
+func (p *pool) syncLeaseVictimWithin(v *leaseVictim, bound time.Duration) bool {
+	ctx, cancel := context.WithCancelCause(p.syncCtx)
+	tm := p.clk.AfterFunc(bound, func() { cancel(context.DeadlineExceeded) })
+	defer tm.Stop()
+	defer cancel(nil)
+	return p.syncLeaseVictim(ctx, v)
 }
 
 // syncLeaseVictimsWithin syncs vs concurrently and waits for them, at most bound in all

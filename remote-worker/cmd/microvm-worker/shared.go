@@ -250,7 +250,7 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 				storageInDoubt(o, reason)
 			}
 			if pool != nil {
-				switch bounded(o.after, o.frozen, "closing the pool", func() {
+				switch bounded(o.after, o.frozen, "self-fence", "closing the pool", func() {
 					if err := pool.Close(); err != nil {
 						log.Printf("microvm-worker: self-fence: close: %v", err)
 					}
@@ -267,7 +267,7 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 				// serr is read only once the step has returned (bounded's done); syncfs is read
 				// here, not by a step that may outlive the fence.
 				doSync := syncfs
-				switch bounded(o.after, o.frozen, "syncfs of "+o.root, func() { serr = doSync(o.root) }) {
+				switch bounded(o.after, o.frozen, "self-fence", "syncfs of "+o.root, func() { serr = doSync(o.root) }) {
 				case stepFrozen:
 					frozenAt("syncfs of " + o.root)
 					return
@@ -470,11 +470,12 @@ const (
 
 // bounded runs step on its own goroutine and reports whether it returned before fenceCloseBound
 // passed, or before frozen closed (nil: never); otherwise it is left running: a step hung on dead
-// storage cannot be interrupted.
-func bounded(after func(time.Duration, func()) selffence.Timer, frozen <-chan struct{}, what string, step func()) stepEnd {
+// storage cannot be interrupted. who names the caller in its log lines (the self-fence, or the
+// maintenance drain's close).
+func bounded(after func(time.Duration, func()) selffence.Timer, frozen <-chan struct{}, who, what string, step func()) stepEnd {
 	select {
 	case <-frozen: // known already: begin no flush
-		log.Printf("microvm-worker: self-fence: the process was frozen; not %s", what)
+		log.Printf("microvm-worker: %s: the process was frozen; not %s", who, what)
 		return stepFrozen
 	default:
 	}
@@ -486,10 +487,10 @@ func bounded(after func(time.Duration, func()) selffence.Timer, frozen <-chan st
 	case <-done:
 		return stepDone
 	case <-expired:
-		log.Printf("microvm-worker: self-fence: %s did not finish within %v; going on without it", what, fenceCloseBound)
+		log.Printf("microvm-worker: %s: %s did not finish within %v; going on without it", who, what, fenceCloseBound)
 		return stepExpired
 	case <-frozen:
-		log.Printf("microvm-worker: self-fence: the process was frozen while %s; cutting without it", what)
+		log.Printf("microvm-worker: %s: the process was frozen while %s; not waiting for it", who, what)
 		return stepFrozen
 	}
 }
@@ -545,6 +546,16 @@ func (l *lateFence) storageHealthy() bool {
 	h, open := l.ops.healthy, l.ops.gateOpen
 	l.mu.Unlock()
 	return (h == nil || h()) && (open == nil || open())
+}
+
+// drainChecks is what the maintenance drain's close step reads of the fence after its flush, read
+// at the call (they are set during start-up): the guard's Healthy, the host's gate, whether the
+// fence has fired, and the freeze watch's Frozen.
+func (l *lateFence) drainChecks() (healthy, gateOpen func() bool, fenced func() bool, frozen <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	healthy, gateOpen, frozen = l.ops.healthy, l.ops.gateOpen, l.ops.frozen
+	return healthy, gateOpen, func() bool { return l.fenced.Err() != nil }, frozen
 }
 
 // errFenced is gate's refusal to dial once the fence has fired.

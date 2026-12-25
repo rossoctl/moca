@@ -66,6 +66,17 @@ design §6.5). Additive:
   orphaned and drained (its host gone silent, or lost by its report) is orphaned: `until` is the
   crash takeover's, and `draining` is absent. The code stays `host_unavailable`, so a client that
   waits on it waits on a drain too.
+- New lease end reason `host_drained`, on the sandbox wire (`LeaseEvent.reason`, a string, no proto
+  or OpenAPI change): the worker's maintenance drain ended the lease after the guest's sync and the
+  host's fsync of the workspace both returned, so every file is kept. `mocactl sbx` and its MCP
+  server print "the sandbox's host was drained for maintenance (host_drained, HH:MM). /tmp, installs
+  outside /workspace and background processes are gone. Every file is kept." It does not say the
+  sandbox moved: an undrain after the end leaves it on the same host. A lease whose sync did not
+  return within the drain's bound is left open, and ends `host_moved` on the new host. An Exec still
+  running at the drain's grace fails (a per-Exec one with an error naming the drain, a lease one
+  `lease_ended(host_drained)`); one admitted after the drain began is refused `worker_stopping:`, as
+  before, and retried after a fresh mint. A client that does not know `host_drained` shows its
+  generic "guest restarted (host_drained, HH:MM)" line, which promises nothing about files.
 
 ## 1.66.0
 

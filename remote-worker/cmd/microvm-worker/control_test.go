@@ -24,7 +24,7 @@ func postDrain(mux http.Handler, method, path string) *httptest.ResponseRecorder
 }
 
 func TestControlMuxAnswersDrainedExactly(t *testing.T) {
-	rec := postDrain(controlMux(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} }),
+	rec := postDrain(controlMux(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} }, nil),
 		http.MethodPost, "/drain-if-idle")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -38,7 +38,7 @@ func TestControlMuxAnswersDrainedExactly(t *testing.T) {
 }
 
 func TestControlMuxAnswersBusyWithBothCounts(t *testing.T) {
-	rec := postDrain(controlMux(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{LeaseVMs: 1} }),
+	rec := postDrain(controlMux(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{LeaseVMs: 1} }, nil),
 		http.MethodPost, "/drain-if-idle")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -51,7 +51,7 @@ func TestControlMuxAnswersBusyWithBothCounts(t *testing.T) {
 
 func TestControlMuxRefusesOtherMethodsAndPaths(t *testing.T) {
 	called := false
-	mux := controlMux(func() vmpool.DrainAnswer { called = true; return vmpool.DrainAnswer{Drained: true} })
+	mux := controlMux(func() vmpool.DrainAnswer { called = true; return vmpool.DrainAnswer{Drained: true} }, nil)
 	rec := postDrain(mux, http.MethodGet, "/drain-if-idle")
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "POST" {
 		t.Errorf("GET: status %d Allow %q, want 405 Allow: POST", rec.Code, rec.Header().Get("Allow"))
@@ -102,7 +102,7 @@ func TestListenControlBindsA0600Socket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listenControl: %v", err)
 	}
-	srv := &http.Server{Handler: controlMux(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} })}
+	srv := &http.Server{Handler: controlMux(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} }, nil)}
 	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(func() { _ = srv.Close() })
 
@@ -176,7 +176,7 @@ func TestListenControlRefusesAnOpenParent(t *testing.T) {
 
 // Review #2: a client that connects and stalls must not hold the server's connection open forever.
 func TestControlServerHasTimeouts(t *testing.T) {
-	srv := controlServer(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} })
+	srv := controlServer(func() vmpool.DrainAnswer { return vmpool.DrainAnswer{Drained: true} }, nil)
 	if srv.ReadHeaderTimeout != 5*time.Second || srv.ReadTimeout != 5*time.Second ||
 		srv.WriteTimeout != 10*time.Second || srv.IdleTimeout != 10*time.Second {
 		t.Errorf("timeouts: header %v read %v write %v idle %v, want 5s/5s/10s/10s",
