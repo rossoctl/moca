@@ -12,8 +12,9 @@ import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
 import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
-import { FAILOVER_REFUSALS } from '../src/failover.js';
+import { FAILOVER_REFUSALS, RELEASE_REFUSALS } from '../src/failover.js';
 import { SHARED_ROOT_REASON_MAX, SHARED_ROOT_STATES } from '../src/host-fence.js';
+import { DRAIN_FAILED_MAX } from '../src/host-handlers.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -371,6 +372,29 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(reason.maxLength).toBeUndefined();
     expect(reason.description).toContain(`cut to its first ${SHARED_ROOT_REASON_MAX} characters`);
     expect(body.properties.fence.properties.freezeS.type).toBe('number');
+  });
+
+  it("documents the drain's wanted list, report events and EXACTLY the release refusals (1.67.0)", () => {
+    const d = doc();
+    const inv =
+      d.paths['/v1/hosts/{host}/inventory'].post.requestBody.content['application/json'].schema;
+    expect(inv.properties.limits.properties.drain.type).toBe('boolean');
+    const wanted =
+      d.paths['/v1/hosts/{host}/wanted'].get.responses['200'].content['application/json'].schema;
+    expect(wanted.properties.drain.items.required.sort()).toEqual(
+      ['buildId', 'graceSeconds', 'ownerEpoch', 'since', 'worker'].sort(),
+    );
+    const report = d.paths['/v1/hosts/{host}/workers/report'].post;
+    const body = report.requestBody.content['application/json'].schema;
+    expect(body.properties.event.enum).toEqual(
+      expect.arrayContaining(['released', 'drain_failed']),
+    );
+    expect(body.properties.ownerEpoch.type).toBe('integer');
+    expect(body.properties.reason.description).toContain(`first ${DRAIN_FAILED_MAX} characters`);
+    const refused = report.responses['409'].content['application/json'].schema.allOf[1];
+    expect([...refused.properties.reason.enum].sort()).toEqual([...RELEASE_REFUSALS].sort());
+    const ok = report.responses['200'].content['application/json'].schema.properties;
+    expect(Object.keys(ok).sort()).toEqual(['moved', 'ownerEpoch', 'recorded']);
   });
 
   it('documents EXACTLY the error codes the taxonomy can emit -- no more, no fewer', () => {

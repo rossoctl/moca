@@ -12,6 +12,7 @@ import {
   type SharedRootState,
 } from './host-fence.js';
 import { heldBy } from './host-handlers.js';
+import type { HostDrainRecord } from './host-limits.js';
 import type { TemplateDoc } from './template-catalog.js';
 
 /**
@@ -90,7 +91,11 @@ export interface HostLive {
  * report), the record's otherwise (another replica may have heard a later one), read as
  * sharedRootState does.
  */
-function rootOf(rec: HostRecord, live: HostLive | undefined): SharedRootState | undefined {
+function rootOf(
+  rec: HostRecord | undefined,
+  live: HostLive | undefined,
+): SharedRootState | undefined {
+  if (rec === undefined) return live?.sharedRoot?.state;
   return live !== undefined && live.at > rec.at ? live.sharedRoot?.state : sharedRootState(rec);
 }
 
@@ -305,6 +310,139 @@ export function orphanDecisions(i: {
   return out;
 }
 
+/**
+ * Why a build on a draining host is held running rather than released (plan 4c D3), in the order
+ * drainDecisions checks them: crash takeover off (SH_FAILOVER) or worker tokens off (only an
+ * epoch-carrying token fences the old host's attach); the host not shared, or its agent unable to
+ * drain (no `limits.drain`); the host's own shared root not ok by its newer report; no move target,
+ * or targets whose shared root is not ok (targetOf). A drain never stops a build it cannot move.
+ */
+export const DRAIN_HOLDS = [
+  'failover_off',
+  'worker_tokens_off',
+  'not_shared',
+  'agent_too_old',
+  'shared_root_not_ok',
+  'no_failover_target',
+  'target_shared_root_not_ok',
+] as const;
+export type DrainHold = (typeof DRAIN_HOLDS)[number];
+
+/**
+ * Every `reason` of a `409 release_refused` (plan 4c D5): a hold (DRAIN_HOLDS), the host not
+ * draining or silent to this process, a fresh live marker, or a record that is not the one the
+ * agent was asked to release (`stale`, `missing`).
+ */
+export const RELEASE_REFUSALS = [
+  ...DRAIN_HOLDS,
+  'not_draining',
+  'host_silent',
+  'live',
+  'stale',
+  'missing',
+] as const;
+export type ReleaseRefusal = (typeof RELEASE_REFUSALS)[number];
+
+export type DrainDecision =
+  /**
+   * Released: the agent drains `worker` and reports `released` at `epoch`, the record's owner epoch
+   * as read; `to` is the target as decided now (the handler decides again on the report);
+   * `graceS` and `since` (epoch s) are the drain's.
+   */
+  | {
+      kind: 'release';
+      buildId: string;
+      worker: string;
+      epoch: number;
+      to: string;
+      graceS: number;
+      since: number;
+    }
+  | { kind: 'hold'; buildId: string; reason: DrainHold };
+
+/**
+ * Release or hold (plan 4c D3), for each registered, host-managed build whose ownership record
+ * names the draining `host` and that the host holds (its in-memory view's `holds`): released iff
+ * failover and worker tokens are on, the host is shared and its agent can drain, its shared root is
+ * ok by its newer report (rootOf; no persisted record: the view's), and a move target exists
+ * (targetOf, never a draining host). Otherwise held, with the first condition that fails. Pure:
+ * the wanted answer (for the asking host), the `released` report and the view decide with it. A
+ * silent host gets no decision: its callers never call it for one (its builds follow the crash
+ * path).
+ */
+export function drainDecisions(i: {
+  host: string;
+  drain: HostDrainRecord;
+  owners: Map<string, BuildOwner>;
+  hosts: HostRecords;
+  docs: readonly TemplateDoc[];
+  live: ReadonlyMap<string, HostLive>;
+  draining: ReadonlySet<string>;
+  nowMs: number;
+  silentS: number;
+  failover: boolean;
+  workerTokens: boolean;
+  drainCapable: boolean;
+}): DrainDecision[] {
+  const out: DrainDecision[] = [];
+  const mine = i.live.get(i.host);
+  const seen = new Set<string>();
+  for (const d of i.docs)
+    for (const b of d.builds) {
+      const buildId = b.buildId;
+      if (b.status !== 'registered' || !hostManaged(b) || seen.has(buildId)) continue;
+      const o = i.owners.get(buildId);
+      if (o?.host !== i.host || mine?.holds[buildId] === undefined) continue;
+      seen.add(buildId);
+      const hold = (reason: DrainHold) => out.push({ kind: 'hold', buildId, reason });
+      if (!i.failover) hold('failover_off');
+      else if (!i.workerTokens) hold('worker_tokens_off');
+      else if (!mine.shared) hold('not_shared');
+      else if (!i.drainCapable) hold('agent_too_old');
+      else if (rootOf(i.hosts.records.get(i.host), mine) !== 'ok') hold('shared_root_not_ok');
+      else {
+        const t = targetOf(
+          buildId,
+          i.host,
+          i.docs,
+          i.live,
+          i.hosts.records,
+          i.nowMs,
+          i.silentS,
+          i.draining,
+        );
+        if ('stuck' in t) hold(t.stuck);
+        else
+          out.push({
+            kind: 'release',
+            buildId,
+            worker: b.worker,
+            epoch: o.epoch,
+            to: t.to,
+            graceS: i.drain.graceSeconds,
+            since: i.drain.since,
+          });
+      }
+    }
+  return out;
+}
+
+/** The fresh-host views the failover rules read (HostLive), from the in-memory host registry. */
+export function hostLives(deps: CpDeps): Map<string, HostLive> {
+  return new Map<string, HostLive>(
+    (deps.hosts?.all() ?? []).map(([id, h]) => [
+      id,
+      {
+        at: h.at,
+        holds: h.holds,
+        running: h.running.length,
+        shared: h.limits.shared === true,
+        ...(h.sharedRoot ? { sharedRoot: h.sharedRoot } : {}),
+      },
+    ]),
+  );
+}
+
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
@@ -331,18 +469,7 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
     }
   const hosts = await fenceStore.all();
   const docs = (await deps.templates?.list()) ?? [];
-  const live = new Map<string, HostLive>(
-    (deps.hosts?.all() ?? []).map(([id, h]) => [
-      id,
-      {
-        at: h.at,
-        holds: h.holds,
-        running: h.running.length,
-        shared: h.limits.shared === true,
-        ...(h.sharedRoot ? { sharedRoot: h.sharedRoot } : {}),
-      },
-    ]),
-  );
+  const live = hostLives(deps);
   for (const h of unknownHosts(all.owners, hosts))
     if (!mem.loggedHosts.has(h)) {
       mem.loggedHosts.add(h);

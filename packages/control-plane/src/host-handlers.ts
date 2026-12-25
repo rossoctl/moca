@@ -1,8 +1,16 @@
 import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
 import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
-import type { BuildOwners } from './build-owner.js';
+import type { BuildOwner, BuildOwners } from './build-owner.js';
 import { inventorySharedRoot, parseFence, type SharedRoot } from './host-fence.js';
+import {
+  DEFAULT_OWNER_LIVE_S,
+  drainDecisions,
+  HOST_SILENT_S,
+  hostLives,
+  type DrainDecision,
+  type ReleaseRefusal,
+} from './failover.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
 import { limitsOf, narrowLimits, type HostDrainRecord, type HostLimits } from './host-limits.js';
@@ -233,6 +241,13 @@ export interface HostState {
      * the inventory says nothing (an older agent) or anything but `true`.
      */
     shared?: boolean;
+    /**
+     * The agent handles the wanted answer's `drain` list (host failover §6.5, plan 4c D4, D5): it
+     * drains each listed worker over its control socket, stops it, checks it is gone and reports
+     * `released` or `drain_failed`. Sent as `limits.drain: true`; false when the inventory says
+     * nothing (an older agent, whose builds a drain holds `agent_too_old`) or anything but `true`.
+     */
+    drain?: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -277,7 +292,17 @@ export interface HostState {
    * Absent: not draining.
    */
   drain?: HostDrainRecord;
+  /**
+   * buildId -> the agent's last `drain_failed` for it (plan 4c D5): its reason as sent (cut to
+   * DRAIN_FAILED_MAX characters) and when. For the operator view; never provenance. A repeat moves
+   * its time. Kept across inventories while the host drains; dropped by an undrain and by the
+   * build's release.
+   */
+  drainFailed?: Record<string, { reason: string; at: number }>;
 }
+
+/** The longest `drain_failed` reason kept, in characters (code points). */
+export const DRAIN_FAILED_MAX = 200;
 
 /**
  * In-memory host state; the inventory is re-sent on every poll, so a restart loses nothing durable.
@@ -362,7 +387,10 @@ export class HostRegistry {
     if (dr) this.drained.set(id, { ...dr });
     else this.drained.delete(id);
     const st = this.hosts.get(id);
-    if (st) this.hosts.set(id, this.withDrain(id, st));
+    if (!st) return;
+    // An undrain forgets the agent's drain failures: they were about a drain that is over.
+    const { drainFailed: _f, ...rest } = st;
+    this.hosts.set(id, this.withDrain(id, dr ? st : rest));
   }
   /** A host's drain, if it is draining: known before its first inventory, from the hosts store. */
   drain(id: string): HostDrainRecord | undefined {
@@ -972,6 +1000,99 @@ function reportable(y: TemplateBuild, host: string): void {
     throw new CpError('invalid_request', `the build is ${y.status}; it takes no more reports`);
 }
 
+/**
+ * A draining host's `released` report (host failover §6.5, plan 4c D5): its agent drained the
+ * build's worker, saw it stop cleanly and its cgroups empty (or, `idle`, found no unit running and
+ * the gate ok), so nothing of the build runs on the host. Every condition is checked here, on the
+ * report, never from an earlier answer: the record still names this host at `ownerEpoch` (else
+ * `missing` or `stale`: the agent forgets the entry); the host drains (`not_draining`) and this
+ * process heard its inventory within HOST_SILENT_S (`host_silent`: a silent host's builds follow the
+ * crash path, and it may release once it reports again); then drainDecisions, as the wanted answer
+ * decides, its hold the refusal's reason; then the ownership store's epoch-checked release, which
+ * refuses while a relay holds a fresh live marker (`live`). Moved: the build no longer runs here,
+ * as after `detached`; logged, audited `build_moved` with `cause: drain`, a `deactivate` record
+ * (`event: released`, `to`); the report's wake lets the new owner's held read answer.
+ */
+async function releaseOwnership(
+  deps: CpDeps,
+  host: string,
+  doc: TemplateDoc,
+  target: TemplateBuild,
+  ownerEpoch: number,
+  idle: boolean,
+): Promise<{ status: number; body: unknown }> {
+  const buildId = target.buildId;
+  const refuse = (reason: ReleaseRefusal, why: string): never => {
+    throw new CpError('release_refused', `build ${buildId} not released: ${why}`, undefined, {
+      reason,
+    });
+  };
+  const owners = deps.buildOwners;
+  const fence = deps.hostFence;
+  if (!owners || !fence) return refuse('failover_off', 'this control plane keeps no ownership');
+  const rec = await owners.get(buildId);
+  if (!rec) return refuse('missing', 'it has no ownership record');
+  if (rec.host !== host || rec.epoch !== ownerEpoch)
+    return refuse('stale', `its record names ${rec.host} at epoch ${rec.epoch}`);
+  const st = deps.hosts!.get(host)!;
+  if (!st.drain) return refuse('not_draining', `host ${host} is not draining`);
+  const nowMs = deps.now();
+  const hosts = await fence.all();
+  const lastS = Math.max(st.at, hosts.records.get(host)?.at ?? -Infinity);
+  if (nowMs - lastS * 1000 > HOST_SILENT_S * 1000)
+    return refuse('host_silent', `host ${host} has sent no inventory for ${HOST_SILENT_S} s`);
+  const d = drainDecisions({
+    host,
+    drain: st.drain,
+    owners: new Map([[buildId, rec]]),
+    hosts,
+    docs: [doc],
+    live: hostLives(deps),
+    draining: deps.hosts!.draining(),
+    nowMs,
+    silentS: HOST_SILENT_S,
+    failover: deps.config.failover === true,
+    workerTokens: deps.config.workerTokens === true,
+    drainCapable: st.limits.drain === true,
+  }).find((x) => x.buildId === buildId);
+  if (!d) return refuse('missing', 'it is no host-managed build');
+  if (d.kind === 'hold') return refuse(d.reason, `held (${d.reason})`);
+  const liveMs = (deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S) * 1000;
+  const r = await owners.release(buildId, host, ownerEpoch, d.to, nowMs, liveMs);
+  if (r !== 'moved') return refuse(r, `the ownership release answered ${r}`);
+  // It no longer runs here, as after `detached`, in both views placement reads.
+  st.running = st.running.filter((x) => x !== buildId);
+  const w = target.worker;
+  if (w) {
+    if (st.memory?.running?.includes(w))
+      st.memory = { ...st.memory, running: st.memory.running.filter((x) => x !== w) };
+    deps.hosts!.forget(w);
+  }
+  if (st.refused) delete st.refused[buildId];
+  if (st.drainFailed) delete st.drainFailed[buildId];
+  const epoch = ownerEpoch + 1;
+  console.error(
+    `drain: build ${buildId} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}`,
+  );
+  // The control plane's decision, as the sweep's crash move is; `cause` tells the two apart.
+  await auditBestEffort(deps, 'failover', buildId, {
+    subject: 'control-plane',
+    decision: 'build_moved',
+    buildId,
+    host: d.to,
+    fromHost: host,
+    ownerEpoch: epoch,
+    cause: 'drain',
+  });
+  await catalogOf(deps).prov.append({
+    stream: `template/${doc.id}`,
+    kind: 'deactivate',
+    subject: `host:${host}`,
+    body: { buildId, event: 'released', to: d.to, ownerEpoch: epoch, ...(idle ? { idle } : {}) },
+  });
+  return { status: 200, body: { moved: d.to, ownerEpoch: epoch } };
+}
+
 export const HOST_HANDLERS: Record<string, Handler> = {
   /**
    * The egress proxy's audit events from this host's journal. An event is stored in
@@ -1165,17 +1286,28 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       event !== 'install_failed' &&
       event !== 'detached' &&
       event !== 'removed' &&
-      event !== 'preempt_refused'
+      event !== 'preempt_refused' &&
+      event !== 'released' &&
+      event !== 'drain_failed'
     ) {
       throw new CpError(
         'invalid_request',
-        'event must be attached, refused, installed, install_failed, detached, removed or preempt_refused',
+        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed',
       );
     }
     // A failed install says why (install-host.sh's last error line): the reason is what readiness
     // and the mint pass on, and what a repeat is judged by.
     if (event === 'install_failed' && (typeof b.reason !== 'string' || b.reason === ''))
       throw new CpError('invalid_request', 'an install_failed report carries a reason');
+    // A drain's reports (plan 4c D5): a release names the owner epoch the host was asked at, a
+    // failure says why.
+    if (event === 'drain_failed' && (typeof b.reason !== 'string' || b.reason === ''))
+      throw new CpError('invalid_request', 'a drain_failed report carries a reason');
+    if (
+      event === 'released' &&
+      (typeof b.ownerEpoch !== 'number' || !Number.isSafeInteger(b.ownerEpoch) || b.ownerEpoch < 0)
+    )
+      throw new CpError('invalid_request', 'a released report carries ownerEpoch, a whole number');
     const buildId = typeof b.buildId === 'string' ? b.buildId : '';
     // A retired build's worker is stopped (§5.1), so `detached` is taken for one too, and for a
     // build an admin rejected after the fact (§5.2), whose worker is stopped as a retired one's.
@@ -1210,6 +1342,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     }
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 1024) : undefined;
     const nowS = seconds(deps);
+    // The agent could not drain, stop or check the worker (plan 4c D5): kept for the view, as sent,
+    // and nothing else changes (the build is held where it is). Re-sent once per state: no record.
+    if (event === 'drain_failed') {
+      const st = deps.hosts!.get(host)!;
+      st.drainFailed = {
+        ...st.drainFailed,
+        [buildId]: { reason: [...String(b.reason)].slice(0, DRAIN_FAILED_MAX).join(''), at: nowS },
+      };
+      return { status: 200, body: { recorded: null } };
+    }
+    if (event === 'released')
+      return releaseOwnership(deps, host, doc, target, b.ownerEpoch as number, b.idle === true);
     // The worker answered busy to a preemption's drain-if-idle (self-serve templates §7.3): it
     // runs on, nothing moves, and it is not asked again for PREEMPT_BUSY_S. No lifecycle event, and
     // the agent re-sends it each run for a busy worker: no record (decision 4).
@@ -1538,6 +1682,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       agentInstall: l.agentInstall === true,
       preempt: l.preempt === true,
       shared: l.shared === true,
+      drain: l.drain === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
@@ -1557,6 +1702,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
     const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
     for (const id of running) delete refused[id];
+    // The agent's drain failures outlive its inventories while the host drains (the view reads them).
+    const drainFailed = deps.hosts?.drain(host) ? deps.hosts.get(host)?.drainFailed : undefined;
     const at = seconds(deps);
     // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time and
     // `shared` in Redis, every inventory, so the orphan wait and T_fence survive a control-plane
@@ -1592,6 +1739,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       ...(reg ? { registrySha256: reg } : {}),
       ...(ver ? { version: ver } : {}),
       ...(sharedRoot ? { sharedRoot } : {}),
+      ...(drainFailed ? { drainFailed } : {}),
     });
     return { status: 200, body: { host, holds: Object.keys(holds).length } };
   }),
@@ -2074,7 +2222,7 @@ export function wantedVersion(body: Record<string, unknown>): string {
   // places, which is not stable across reads, and a reordering is no change the agent acts on.
   const sorted = (v: unknown) =>
     Array.isArray(v) ? v.map((x) => canonicalJson(x)).sort() : (v ?? null);
-  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish } = body;
+  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish, drain } = body;
   // The distribution lists (host failover §5) only when present, so an answer without them keeps
   // the version it had before they existed.
   const extra = (name: string, v: unknown) => (v === undefined ? {} : { [name]: sorted(v) });
@@ -2088,6 +2236,7 @@ export function wantedVersion(body: Record<string, unknown>): string {
     ...extra('publish', publish),
     ...extra('copy', copy),
     ...extra('unpublish', unpublish),
+    ...extra('drain', drain),
   });
   return `w1:${sha256Hex(key).slice(0, 32)}`;
 }
@@ -2134,7 +2283,18 @@ export async function pinsOf(
   deps: CpDeps,
   docs: readonly TemplateDoc[],
 ): Promise<Map<string, string>> {
-  let owners: Map<string, { host: string }> | undefined;
+  return (await pinsAndOwnersOf(deps, docs)).pins;
+}
+
+/**
+ * pinsOf's pins, and the ownership records it read them from (with their epochs, for the wanted
+ * answer's `drain`): undefined when it read none (worker tokens off, no store, a failed read).
+ */
+async function pinsAndOwnersOf(
+  deps: CpDeps,
+  docs: readonly TemplateDoc[],
+): Promise<{ pins: Map<string, string>; owners: Map<string, BuildOwner> | undefined }> {
+  let owners: Map<string, BuildOwner> | undefined;
   if (deps.buildOwners && deps.config.workerTokens === true) {
     try {
       const read = await deps.buildOwners.all();
@@ -2157,7 +2317,52 @@ export async function pinsOf(
       const host = owners?.get(b.buildId)?.host ?? b.claim?.host;
       if (host !== undefined) pins.set(b.buildId, host);
     }
-  return pins;
+  return { pins, owners };
+}
+
+/**
+ * The releases a draining host is asked for (plan 4c D3, D4): drainDecisions' `release`s for this
+ * host, by build id. None unless the host drains, this process heard its inventory within
+ * HOST_SILENT_S (a silent host's builds follow the crash path) and the ownership records were read
+ * (`owners`); a failed read of the host records releases nothing this pass, logged. Every hold
+ * leaves its build where placement puts it.
+ */
+async function drainReleasesOf(
+  deps: CpDeps,
+  host: string,
+  mine: HostState | undefined,
+  docs: readonly TemplateDoc[],
+  owners: Map<string, BuildOwner> | undefined,
+): Promise<Map<string, Extract<DrainDecision, { kind: 'release' }>>> {
+  const out = new Map<string, Extract<DrainDecision, { kind: 'release' }>>();
+  const nowMs = deps.now();
+  if (!mine?.drain || !owners || !deps.hostFence || !deps.hosts) return out;
+  if (nowMs - mine.at * 1000 > HOST_SILENT_S * 1000) return out;
+  let hosts;
+  try {
+    hosts = await deps.hostFence.all();
+  } catch (e) {
+    console.error(
+      `drain: host records read failed: ${e instanceof Error ? e.message : String(e)}; nothing released this pass`,
+    );
+    return out;
+  }
+  for (const d of drainDecisions({
+    host,
+    drain: mine.drain,
+    owners,
+    hosts,
+    docs,
+    live: hostLives(deps),
+    draining: deps.hosts.draining(),
+    nowMs,
+    silentS: HOST_SILENT_S,
+    failover: deps.config.failover === true,
+    workerTokens: deps.config.workerTokens === true,
+    drainCapable: mine.limits.drain === true,
+  }))
+    if (d.kind === 'release') out.set(d.buildId, d);
+  return out;
 }
 
 /**
@@ -2200,8 +2405,11 @@ async function wantedAnswer(
   const busy = await busyWorkers(deps, nowS);
   // Read-only: the same placement takeLease judges by (hostViewsOf). With a grace on any host it
   // also says which unleased builds keep their running worker there (`graced`).
-  const pins = await pinsOf(deps, docs);
+  const { pins, owners } = await pinsAndOwnersOf(deps, docs);
   const p = place(docs, views, nowS, busy, pins);
+  // A draining host's builds it can move (plan 4c D3): listed in `drain` instead of any other list.
+  const releases = await drainReleasesOf(deps, host, mine, docs, owners);
+  const drainWorkers = new Set([...releases.values()].map((r) => r.worker));
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.
@@ -2252,6 +2460,8 @@ async function wantedAnswer(
         continue;
       }
       if (b.status !== 'registered') continue;
+      // Released (plan 4c D4): in `drain` only, never in `run` or `stop`, whether it runs or not.
+      if (releases.has(b.buildId)) continue;
       if (p.placed.get(b.buildId) === host) {
         run.push(entry);
         continue;
@@ -2310,18 +2520,28 @@ async function wantedAnswer(
   // is sticky to the host running a worker, so placed here is the host whose inventory shows it
   // running, else placement's choice.
   // Best effort, per build (healOwners): the answer, which never reads the records, stands.
+  // The heal covers the `drain` builds as it does `run`'s (their records exist, so it writes none).
   if (deps.buildOwners) {
     await healOwners(
       deps.buildOwners,
-      run.map((e) => e.buildId as string).filter((id) => builtHere.has(id)),
+      [...run.map((e) => e.buildId as string), ...releases.keys()].filter((id) =>
+        builtHere.has(id),
+      ),
       host,
     );
   }
   // One worker id can serve two builds (two builds of one template from one image): a worker in
   // `run` for one (wanted or graced) is never in `stop` for the other, or every poll would stop and
   // restart it. A retired build in `remove` shares no worker with a build in `run` (liveSnapshots).
-  const runs = new Set(run.map((e) => e.worker));
+  const runs = new Set([...run.map((e) => e.worker), ...drainWorkers]);
   const stops = stop.filter((e) => !runs.has(e.worker));
+  const drain = [...releases.values()].map((r) => ({
+    worker: r.worker,
+    buildId: r.buildId,
+    ownerEpoch: r.epoch,
+    graceSeconds: r.graceS,
+    since: r.since,
+  }));
   // Of `run`, the builds whose worker is not attached to the relay (its presence, as readiness
   // reads it); the agent counts those whose unit it runs as starting. Absent when the presence
   // cannot be read: the agent then counts its own recent starts.
@@ -2353,6 +2573,7 @@ async function wantedAnswer(
       ...(publish.length > 0 ? { publish } : {}),
       ...(copy.length > 0 ? { copy } : {}),
       ...(unpublish.length > 0 ? { unpublish } : {}),
+      ...(drain.length > 0 ? { drain } : {}),
     },
   };
 }

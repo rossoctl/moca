@@ -2,6 +2,8 @@ import { nextTurn, until } from '@moca/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { MemoryBuildOwners, type BuildOwner } from '../src/build-owner.js';
 import {
+  DRAIN_HOLDS,
+  drainDecisions,
   FAILOVER_SWEEP_MS,
   FailoverMemory,
   HOST_SILENT_S,
@@ -1356,5 +1358,148 @@ describe('the failover sweep', () => {
     vi.advanceTimersByTime(FAILOVER_SWEEP_MS);
     await nextTurn();
     expect(calls).toBe(2);
+  });
+});
+
+describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
+  /** host-a drains BUILD, which it owns at epoch 3 and holds; host-b is fresh and holds a copy. */
+  const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
+  type Over = {
+    owner?: Partial<BuildOwner> | null;
+    records?: Record<string, HostRecord>;
+    live?: Record<string, HostLive>;
+    docs?: TemplateDoc[];
+    draining?: string[];
+    failover?: boolean;
+    workerTokens?: boolean;
+    drainCapable?: boolean;
+  };
+  function dIn(over: Over = {}) {
+    const owner = over.owner === null ? undefined : { host: 'host-a', epoch: 3, ...over.owner };
+    return {
+      host: 'host-a',
+      drain: DRAIN,
+      owners: new Map(owner ? [[BUILD, owner]] : []),
+      hosts: {
+        records: new Map(
+          // host-a's persisted record a second older than its view: the view is the newer report.
+          Object.entries(over.records ?? { 'host-a': shared(NOW_S - 1), 'host-b': shared(NOW_S) }),
+        ),
+        malformed: [],
+      },
+      docs: over.docs ?? [docOf()],
+      live: new Map(Object.entries(over.live ?? { 'host-a': view(), 'host-b': view() })),
+      draining: new Set(over.draining ?? ['host-a']),
+      nowMs: NOW_MS,
+      silentS: HOST_SILENT_S,
+      failover: over.failover ?? true,
+      workerTokens: over.workerTokens ?? true,
+      drainCapable: over.drainCapable ?? true,
+    };
+  }
+  const holdOf = (over: Over) => {
+    const ds = drainDecisions(dIn(over));
+    expect(ds).toHaveLength(1);
+    return ds[0]!.kind === 'hold' ? ds[0]!.reason : ds[0]!.kind;
+  };
+  const STALE: SharedRoot = { state: 'stale', since: NOW_S - 5 };
+
+  it('releases a build the draining host owns and holds, to the target, with its epoch and the grace', () => {
+    expect(drainDecisions(dIn())).toEqual([
+      {
+        kind: 'release',
+        buildId: BUILD,
+        worker: 't1_b1',
+        epoch: 3,
+        to: 'host-b',
+        graceS: 120,
+        since: NOW_S - 10,
+      },
+    ]);
+  });
+
+  it('names the first failing condition, in order (each row also breaks every later one)', () => {
+    const noTarget = { 'host-a': view({ sharedRoot: STALE }) };
+    const rows: [Over, (typeof DRAIN_HOLDS)[number]][] = [
+      [
+        {
+          failover: false,
+          workerTokens: false,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'failover_off',
+      ],
+      [
+        { workerTokens: false, drainCapable: false, live: { 'host-a': view({ shared: false }) } },
+        'worker_tokens_off',
+      ],
+      [
+        { drainCapable: false, live: { 'host-a': view({ shared: false, sharedRoot: STALE }) } },
+        'not_shared',
+      ],
+      [{ drainCapable: false, live: noTarget }, 'agent_too_old'],
+      [{ live: noTarget }, 'shared_root_not_ok'],
+      [{ live: { 'host-a': view() } }, 'no_failover_target'],
+      [
+        {
+          records: { 'host-a': shared(NOW_S - 1), 'host-b': shared(NOW_S - 1) },
+          live: {
+            'host-a': view(),
+            'host-b': view({ sharedRoot: { state: 'recovering', since: NOW_S } }),
+          },
+        },
+        'target_shared_root_not_ok',
+      ],
+    ];
+    for (const [over, reason] of rows) expect(holdOf(over)).toBe(reason);
+    expect([...new Set(rows.map(([, r]) => r))].sort()).toEqual([...DRAIN_HOLDS].sort());
+  });
+
+  it("holds on any shared root of the host's but ok, by its newer report", () => {
+    for (const state of ['stale', 'unreachable', 'recovering', 'unknown'] as const)
+      expect(
+        holdOf({
+          live: { 'host-a': view({ sharedRoot: { state, since: NOW_S } }), 'host-b': view() },
+        }),
+      ).toBe('shared_root_not_ok');
+    // No sharedRoot at all (an older agent's record and view): not ok either.
+    expect(
+      holdOf({
+        records: { 'host-a': shared(NOW_S, FENCE, null), 'host-b': shared(NOW_S) },
+        live: { 'host-a': view({ sharedRoot: undefined }), 'host-b': view() },
+      }),
+    ).toBe('shared_root_not_ok');
+    // A stale record with a newer ok view is ok; an ok view older than a stale record is not.
+    expect(
+      holdOf({ records: { 'host-a': shared(NOW_S - 30, FENCE, STALE), 'host-b': shared(NOW_S) } }),
+    ).toBe('release');
+    expect(
+      holdOf({
+        records: { 'host-a': shared(NOW_S + 1, FENCE, STALE), 'host-b': shared(NOW_S) },
+      }),
+    ).toBe('shared_root_not_ok');
+  });
+
+  it('never picks a draining host, or the draining host itself, as the target', () => {
+    expect(holdOf({ draining: ['host-a', 'host-b'] })).toBe('no_failover_target');
+  });
+
+  it('lists only the builds the host owns by its record and holds', () => {
+    expect(drainDecisions(dIn({ owner: { host: 'host-b' } }))).toEqual([]);
+    expect(drainDecisions(dIn({ owner: null }))).toEqual([]);
+    expect(
+      drainDecisions(dIn({ live: { 'host-a': view({ holds: {} }), 'host-b': view() } })),
+    ).toEqual([]);
+    expect(drainDecisions(dIn({ docs: [docOf({ status: 'retired' })] }))).toEqual([]);
+    // Not host-managed (a declared build's id is no manifest hash): no ownership to release, even
+    // with a record and a holding that name it.
+    const i = dIn({ docs: [docOf({ buildId: 't1-declared' })] });
+    i.owners = new Map([['t1-declared', { host: 'host-a', epoch: 3 }]]);
+    i.live = new Map([
+      ['host-a', view({ holds: { 't1-declared': 't1' } })],
+      ['host-b', view({ holds: { 't1-declared': 't1' } })],
+    ]);
+    expect(drainDecisions(i)).toEqual([]);
   });
 });

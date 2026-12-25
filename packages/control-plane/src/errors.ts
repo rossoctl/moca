@@ -43,6 +43,7 @@ export const CP_ERROR_CODES = [
   'host_unavailable',
   'template_retired',
   'build_in_use',
+  'release_refused',
   'worker_tokens_off',
   'templates_not_enabled',
   'no_build_host',
@@ -150,6 +151,10 @@ const STATUS: Record<CpErrorCode, number> = {
   template_retired: 410,
   // 409: a live sandbox still runs on the build; delete it (or let it end), then retry (§5.1).
   build_in_use: 409,
+  // 409: a draining host's ownership release (host failover §6.5, plan 4c D5) not made; the body's
+  // `reason` says why (a hold reason, `not_draining`, `host_silent`, `live`, `stale`, `missing`).
+  // `stale` and `missing`: the record is not the one the agent was asked to release; it forgets it.
+  release_refused: 409,
   // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
   worker_tokens_off: 403,
   // 403: the template's owner has a memory allowance of 0 (memoryMib, self-serve templates §5.1):

@@ -33,6 +33,20 @@ design §6.5). Additive:
   kept in the template store's `hosts.json` beside the host's narrowing, each change a `host`
   record on the `hosts` provenance stream, audited `host_drain_set` and `host_drain_cleared`.
 - `GET /v1/hosts` lists each host's `drain` (`{graceSeconds, reason?, by, since}`, or null).
+- The inventory's `limits.drain` (absent reads false): the agent handles the wanted answer's
+  `drain` list. An older agent's builds are all held on a draining host (`agent_too_old`).
+- The wanted answer's `drain` (`[{worker, buildId, ownerEpoch, graceSeconds, since}]`, absent when
+  empty): of a draining host, each build it owns and holds that can move now (crash takeover and
+  worker tokens on, the host shared with `limits.drain`, its shared root `ok`, and a fresh, shared,
+  not draining target with a verified copy and an `ok` root). A listed build is in no other list;
+  every other build is held running where it is. It joins the answer's `version`.
+- `POST /v1/hosts/{host}/workers/report` takes `released` (`ownerEpoch`, `idle?`): the agent
+  drained, stopped and checked the worker; the control plane checks every condition again and
+  moves the ownership record to the target at `ownerEpoch + 1` in one epoch-checked step,
+  answering `{moved, ownerEpoch}` and auditing `build_moved` with `cause: drain`. Otherwise
+  `409 release_refused` (a new error code) with a `reason`: a hold reason, `not_draining`,
+  `host_silent`, `live`, `stale` or `missing`. And `drain_failed` (`reason` required): kept per
+  build for the operator view, no record.
 
 ## 1.66.0
 

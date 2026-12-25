@@ -139,6 +139,7 @@ components:
             - host_unavailable
             - template_retired
             - build_in_use
+            - release_refused
             - worker_tokens_off
             - templates_not_enabled
             - no_build_host
@@ -197,7 +198,8 @@ components:
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason. (1.65.0) host_unavailable:
-            `host_unavailable`
+            `host_unavailable`. (1.67.0) release_refused: why a draining host's ownership release
+            moved nothing (hostWorkerReport)
         rule:
           type: string
           description: |
@@ -5297,6 +5299,15 @@ paths:
                         1.64.0: the host mounts the shared filesystem (`SBX_SHARED`), so it
                         publishes the builds it built and copies others'; absent (an older agent)
                         or anything but `true` reads false, and the host is listed neither
+                    drain:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.67.0 (host failover design §6.5): the agent handles the wanted answer's
+                        `drain` list (it drains each listed worker, stops it, checks it is gone and
+                        reports `released` or `drain_failed`); absent (an older agent) or anything
+                        but `true` reads false, and a drain of the host holds every build it owns
+                        running (`agent_too_old`)
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -5558,6 +5569,9 @@ paths:
         says `limits.shared: true`; `unpublish` goes to a build's builder whatever it says (an agent
         without `SBX_SHARED` logs it and deletes nothing, until it has it). The agent reports what
         it did to hostDistributionReport. See each property for its rule.
+
+        Maintenance drain (1.67.0, host failover design §6.5): `drain`, only for a host an admin
+        drains (`PUT /v1/hosts/{host}/drain`) that has a build to release. See the property.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5612,7 +5626,8 @@ paths:
                     description: |
                       1.54.0 (#1281), only when the request names `wait`: a digest of `run`, `stop`,
                       `remove`, `preempt`, `starting` and `graced` (not `egressSids`), and (1.64.0)
-                      `publish`, `copy` and `unpublish` when present, for the next read's `since`.
+                      `publish`, `copy` and `unpublish` and (1.67.0) `drain` when present, for the
+                      next read's `since`.
                       Absent from a control plane before 1.54.0: the agent then polls on its
                       timer.
                   egressSids:
@@ -5743,6 +5758,45 @@ paths:
                       waited for). The
                       agent deletes the copy, after checking its template record is the named
                       build's, and reports `unpublished`. Absent when empty
+                  drain:
+                    type: array
+                    items:
+                      type: object
+                      required: [worker, buildId, ownerEpoch, graceSeconds, since]
+                      properties:
+                        worker: { type: string, description: the worker to drain }
+                        buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                        ownerEpoch:
+                          type: integer
+                          minimum: 0
+                          description: |
+                            the build's ownership epoch as this answer read it, which the agent's
+                            `released` report names
+                        graceSeconds:
+                          type: integer
+                          minimum: 0
+                          maximum: 3600
+                          description: |
+                            the drain's grace: how long the worker lets its running commands
+                            finish before it cuts them
+                        since: { type: integer, description: 'when the drain began, epoch seconds' }
+                    description: |
+                      1.67.0 (host failover design §6.5): of a draining host, the builds to release:
+                      each registered, host-managed build whose ownership record names this host
+                      and that it holds, when crash takeover (SH_FAILOVER) and worker tokens are
+                      on, the host's last inventory says `limits.shared` and `limits.drain`, its
+                      shared root is `ok` by its newer report, and another fresh, shared, not
+                      draining host holding a verified copy of the build, with its shared root
+                      `ok`, can take it. A listed build is in no other list (not `run`, not
+                      `stop`), whether its worker runs or not. Any other build the host owns is
+                      held: it stays where placement puts it (in `run` while leased), and keeps
+                      serving; a drain never stops a worker it cannot move. A host this control
+                      plane has not heard an inventory from for 60 s gets no entry (its builds
+                      follow the crash path). The agent drains the worker over its control
+                      socket, stops it, checks it is gone (a clean exit, its cgroups empty; for a
+                      worker not running, its cgroups empty and the shared root's gate open) and
+                      reports `released` with `ownerEpoch`, or `drain_failed` with why. Absent when
+                      empty
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -5752,7 +5806,7 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed or preempt_refused (provenance; `active` is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
@@ -5804,6 +5858,26 @@ paths:
         did not answer, or its stop failed after it drained) and nothing was stopped. It is for a
         registered build this host holds; it writes no record (`recorded: null`; the agent sends
         it each run for a busy worker), ends the ask, and the worker is not asked again for 60 s.
+
+        Maintenance drain (1.67.0, host failover design §6.5), from an agent that reports
+        `limits.drain: true`, for a build the wanted answer's `drain` lists. `released` with
+        `ownerEpoch` (and `idle: true` when the worker was not running): the worker drained, its
+        unit stopped cleanly and its cgroups are empty, so nothing of the build runs on the host.
+        The control plane checks everything again on the report: the build's ownership record
+        names this host at `ownerEpoch`; the host drains and has sent an inventory within 60 s; the
+        `drain` list's conditions hold; and no relay holds a live marker for the build. Then, in
+        one epoch-checked step, the record moves to the target at `ownerEpoch + 1` (no fence wait:
+        the host attested the stop): answered `{moved, ownerEpoch}`, audited `build_moved` with
+        `cause: drain`, a `deactivate` record by `host:<host>` with `event: released` and `to`, and
+        the build no longer counts as running on the host. Otherwise `409 release_refused` with a
+        `reason`, and nothing is written; after `stale` or `missing` the agent forgets the entry (a
+        repeat of a report that moved the build answers `stale`), after any other it may send it
+        again once it has checked the stop again. `drain_failed` with a required `reason` (the
+        agent's: `worker_too_old`, `no_answer`, `unit_failed: <result>/<status>`, `cgroup_left`;
+        any other is kept as given): the drain did not happen, nothing moves, the build is held on
+        the host. It writes no record (`recorded: null`); the control plane keeps the last one per
+        build, its reason cut to 200 characters, for the operator view, until the build is released
+        or the host undrained; a repeat moves its time.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5827,16 +5901,31 @@ paths:
                       detached,
                       removed,
                       preempt_refused,
+                      released,
+                      drain_failed,
                     ]
                   description: |
                     `preempt_refused` 1.48.0: a worker the wanted answer's `preempt` lists did not
-                    drain, and was not stopped
+                    drain, and was not stopped. `released` and `drain_failed` 1.67.0: a worker the
+                    wanted answer's `drain` lists drained and is gone, or was not drained
+                ownerEpoch:
+                  type: integer
+                  minimum: 0
+                  description: |
+                    1.67.0, required on `released` (`400 invalid_request` without a whole number):
+                    the `drain` entry's `ownerEpoch`
+                idle:
+                  type: boolean
+                  description: |
+                    1.67.0, on `released`: the worker was not running, so the agent checked its
+                    cgroups and the shared root's gate instead of a drain
                 reason:
                   type: string
                   maxLength: 1024
                   description: |
-                    why; required (non-empty) on `install_failed`. On `detached`, `preempted`
-                    (1.48.0) says the worker was stopped for preemption
+                    why; required (non-empty) on `install_failed` and (1.67.0) `drain_failed`,
+                    whose reason is kept cut to its first 200 characters. On `detached`,
+                    `preempted` (1.48.0) says the worker was stopped for preemption
                 code:
                   type: string
                   enum:
@@ -5866,7 +5955,15 @@ paths:
                 properties:
                   recorded:
                     type: [string, 'null']
-                    description: the event recorded; null for a repeated refusal, not recorded
+                    description: |
+                      the event recorded; null for a repeated refusal, not recorded (and for
+                      `preempt_refused` and `drain_failed`). Absent on a `released` answer
+                  moved:
+                    type: string
+                    description: '1.67.0, on `released`: the host that owns the build now'
+                  ownerEpoch:
+                    type: integer
+                    description: '1.67.0, on `released`: the ownership epoch it moved to'
         '400':
           description: '`invalid_request`'
           content:
@@ -5879,10 +5976,39 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a `removed` for a retired build whose build id or worker a build neither retired nor rejected shares (the wanted state never lists it)'
+          description: |
+            `build_in_use`: a `removed` for a retired build whose build id or worker a build
+            neither retired nor rejected shares (the wanted state never lists it).
+            `release_refused` (1.67.0): a `released` that moved nothing, with its `reason`: a hold
+            (`failover_off`, `worker_tokens_off`, `not_shared`, `agent_too_old`,
+            `shared_root_not_ok`, `no_failover_target`, `target_shared_root_not_ok`, as the `drain`
+            list judges), `not_draining`, `host_silent` (no inventory within 60 s), `live` (a relay
+            holds a live marker for the build), `stale` (the record names another host or epoch:
+            the release happened, or the crash path moved it) or `missing` (no record)
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason:
+                        type: string
+                        enum:
+                          [
+                            failover_off,
+                            worker_tokens_off,
+                            not_shared,
+                            agent_too_old,
+                            shared_root_not_ok,
+                            no_failover_target,
+                            target_shared_root_not_ok,
+                            not_draining,
+                            host_silent,
+                            live,
+                            stale,
+                            missing,
+                          ]
   /v1/hosts/{host}/workers/{worker}/token:
     post:
       operationId: hostWorkerToken
