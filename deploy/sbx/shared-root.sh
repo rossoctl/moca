@@ -23,13 +23,15 @@
 #   2. cut: `umount -f` of the network mount (ceph, nfs, nfs4) that holds SBX_SHARED, found in
 #      mountinfo with its maj:min and source. Its MNT_FORCE abort runs whatever umount answers: 32
 #      (busy, files still open) is the abort sent (Task 8: the stuck calls returned within 2 s), 0 an
-#      unmount. Anything else, or no answer within 30 s, is `stale`, cut_failed, once the writers
-#      are stopped: nothing stopped them writing. Nothing mounted (the worker's own cut unmounted
-#      it, or a local filesystem holds SBX_SHARED): no cut;
+#      unmount. Anything else, or no answer within 30 s, is `stale`, cut_failed (nothing stopped
+#      the writers writing), written after steps 3 and 4: the writers are stopped and waited for
+#      first, and the reason names any left at the bound. Nothing mounted (the worker's own cut
+#      unmounted it, or a local filesystem holds SBX_SHARED): no cut;
 #   3. stop the writers, without blocking: every shared worker (its env file in
 #      $SBX_ENV_DIR/workers has SH_WORKSPACE_SHARED neither empty nor 0, the agent's rule), and sbx-host-agent.service when a --once run
 #      holds $SBX_SRV/.dist.lock (its publish writes the shared root);
-#   4. wait up to SBX_SHARED_STALE_S (default 60, 1-600) by the clock for their cgroups (the
+#   4. wait up to SBX_SHARED_STALE_S (default 60, 45-600: above the worker unit's TimeoutStopSec=30
+#      and a margin, so a shared worker's ordinary stop is never read as stale) by the clock for their cgroups (the
 #      worker's slice sbx.slice/sbx-<id>.slice, which holds its VMs too) to say `populated 0`. The wait
 #      reads only cgroup files: a stat of a dead mount could hang this script too. A process left at
 #      the bound is `stale`, `processes_left: <units>`, and recovery stops;
@@ -75,9 +77,13 @@
 #     before its cut and filed one): nothing; the gate stays shut until the recovery runs;
 #   - no state, unreachable (or a dead recovery): the probe passes on a mounted root: ok. Otherwise,
 #     while a shared worker's slice is still populated, nothing (its own fence ends it). With none:
-#     `unreachable` (not_mounted or probe_failed; no_mount_config with neither the script nor
-#     SBX_SHARED_FSTAB), and with a mount config a request, recover-agent-check, at most once per
-#     SBX_SHARED_RETRY_S (default 60, 0-3600): recover then cuts what is left, mounts and probes.
+#     `unreachable` (not_mounted or probe_failed; prefixed no_mount_config with neither the script
+#     nor SBX_SHARED_FSTAB) and a request, recover-agent-check: for a mounted root that failed its
+#     probe always (recover cuts it first, then mounts and probes, or with no mount config reports
+#     no_mount_config: the cut is what matters once the host reads lost); for one not mounted only
+#     with a mount config, at most once per SBX_SHARED_RETRY_S (default 60, 0-3600). A probe that
+#     passes opens the gate only if no request appeared and the state did not change meanwhile (a
+#     worker's fence can unlink ok and file its request while the probe runs).
 #
 # SBX_SHARED_FSTAB (optional) names the operator's fstab file: mode 0600, owned by the running user
 # (root, in the unit), exactly one entry, of type ceph (noshare is a ceph option), whose mount point
@@ -243,7 +249,9 @@ ensure_marker || log error why "the recovery marker ($STATE/armed) cannot be wri
 [[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"
 STALE_S="${SBX_SHARED_STALE_S:-60}" PROBE_S="${SBX_SHARED_PROBE_S:-10}" RETRY_S="${SBX_SHARED_RETRY_S:-60}"
 CUT_S="${SBX_SHARED_CUT_S:-30}" MOUNT_S="${SBX_SHARED_MOUNT_S:-120}"
-secs SBX_SHARED_STALE_S "$STALE_S" 600 1
+# 45 at least: a shared worker's own stop takes up to its unit's TimeoutStopSec (30 s), and one read
+# as left at the bound is stale, a reboot.
+secs SBX_SHARED_STALE_S "$STALE_S" 600 45
 secs SBX_SHARED_PROBE_S "$PROBE_S" 30 0
 secs SBX_SHARED_RETRY_S "$RETRY_S" 3600 0
 secs SBX_SHARED_CUT_S "$CUT_S" 30 0
@@ -454,12 +462,10 @@ recover() {
     systemctl stop --no-block "$f" >/dev/null 2>&1 || log error why "systemctl stop $f failed"
   done
   log stop units "${units[*]:-}"
-  if [[ -n "$cut_rc" && "$cut_rc" != 0 && "$cut_rc" != 32 ]]; then
-    finish stale "cut_failed: umount -f $old_mp answered $cut_rc$([[ "$cut_rc" != 124 ]] || echo " (no answer within ${CUT_S}s)"): the abort may not have run"
-    return 0
-  fi
 
-  # 4. The wait, by the clock: a poll every 0.2 s until STALE_S has passed.
+  # 4. The wait, by the clock: a poll every 0.2 s until STALE_S has passed. After a failed cut too,
+  # so a stale report (the control plane counts the host lost) comes once the writers are stopped,
+  # or the bound has passed, and names whoever is left.
   start="$(date +%s)"
   while :; do
     left=''
@@ -467,14 +473,21 @@ recover() {
       populated "${cgs[$i]}" && left="$left ${units[$i]}"
     done
     left="${left# }"
-    [[ -n "$left" ]] || break
-    if (($(date +%s) - start >= STALE_S)); then
-      finish stale "processes_left: $left"
-      return 0
+    if [[ -z "$left" ]]; then
+      log wait why 'every writer has ended'
+      break
     fi
+    (($(date +%s) - start < STALE_S)) || break
     sleep 0.2
   done
-  log wait why 'every writer has ended'
+  if [[ -n "$cut_rc" && "$cut_rc" != 0 && "$cut_rc" != 32 ]]; then
+    finish stale "cut_failed: umount -f $old_mp answered $cut_rc$([[ "$cut_rc" != 124 ]] || echo " (no answer within ${CUT_S}s)"): the abort may not have run${left:+; processes_left: $left}"
+    return 0
+  fi
+  if [[ -n "$left" ]]; then
+    finish stale "processes_left: $left"
+    return 0
+  fi
 
   # 5. Detach what is left of the old superblock, the latest mount first.
   known="$old_src"
@@ -560,6 +573,13 @@ check() {
   fi
   read_mount
   if [[ -n "$MP" ]] && probe; then
+    # Read again after the probe: a worker's fence that unlinked ok and filed its request while the
+    # probe ran has cut the mount the probe wrote to, and an fsync that spans that cut can return 0
+    # (Task 8). The request it filed decides.
+    if [[ -n "$(requests)" || "$(current_state)" != "$s" ]]; then
+      log check why 'the requests or the state changed while it probed: the gate stays shut until the recovery runs'
+      return 0
+    fi
     printf '%s\n' "$SRC" >"$STATE/.source"
     set_state ok ''
     return 0
@@ -569,15 +589,17 @@ check() {
     log check why "$why; a shared worker still runs ($(shared_left)): left to its own fence"
     return 0
   fi
-  if [[ ! -e "$MOUNT_SCRIPT" && -z "$FSTAB" ]]; then
-    set_state unreachable "no_mount_config: $why"
-    return 0
-  fi
+  [[ -e "$MOUNT_SCRIPT" || -n "$FSTAB" ]] || why="no_mount_config: $why"
   set_state unreachable "$why"
+  # A root still mounted that fails its probe is always handed to a recovery, config or not and
+  # whatever the retry interval: the host now reads lost, and the recovery's cut is what stops the
+  # old superblock writing back before its builds move. Not mounted, a recovery only mounts: with
+  # no mount config there is nothing to ask for, and otherwise at most once per SBX_SHARED_RETRY_S.
+  [[ -n "$MP" || "$why" != no_mount_config:* ]] || return 0
   now="$(date +%s)"
   last="$(cat "$STATE/.retry" 2>/dev/null || true)"
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
-  if ((now - last >= RETRY_S)); then
+  if [[ -n "$MP" ]] || ((now - last >= RETRY_S)); then
     echo "$now" >"$STATE/.retry"
     # Written whole under a name recover-* does not match, then renamed, so the path unit and the
     # recovery never read a partial request.

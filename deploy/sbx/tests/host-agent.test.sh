@@ -2357,14 +2357,15 @@ rm -f "$TMP/state/shared-status" "$TMP/state/active-"* "$TMP/workers/"*.env "$TM
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'a shared worker starts only while the shared root says ok (held, said once per state, counted, never reported), the first run after ok starts it; an unshared one starts whatever the state; an unreadable status holds it; without SBX_SHARED nothing is held'
 
-# The settings: shared-root.sh's ranges, 0 refused for its bounds (its test seam), and the fstab file
+# The settings: shared-root.sh's ranges (SBX_SHARED_STALE_S 45 at least: above the worker unit's
+# TimeoutStopSec=30 and a margin), 0 refused for its bounds (its test seam), and the fstab file
 # checked (never its key printed), each refused (exit 2) before any call.
 FS="$TMP/shared.fstab"
 printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER,noauto 0 0\n' "$SH" >"$FS"; chmod 600 "$FS"
 SBX_SHARED_FSTAB="$FS" SBX_SHARED_STALE_S=600 SBX_SHARED_PROBE_S=30 SBX_SHARED_CUT_S=30 SBX_SHARED_MOUNT_S=120 SBX_SHARED_RETRY_S=0 swo ||
   fail "good shared root settings were refused: $(cat "$TMP/out")"
-SBX_SHARED_STALE_S=1 SBX_SHARED_PROBE_S=1 SBX_SHARED_CUT_S=1 SBX_SHARED_MOUNT_S=1 SBX_SHARED_RETRY_S=3600 swo || fail "the lowest bounds were refused: $(cat "$TMP/out")"
-for kv in SBX_SHARED_STALE_S=0 SBX_SHARED_STALE_S=601 SBX_SHARED_STALE_S=060 SBX_SHARED_STALE_S=1.5 SBX_SHARED_STALE_S=x \
+SBX_SHARED_STALE_S=45 SBX_SHARED_PROBE_S=1 SBX_SHARED_CUT_S=1 SBX_SHARED_MOUNT_S=1 SBX_SHARED_RETRY_S=3600 swo || fail "the lowest bounds were refused: $(cat "$TMP/out")"
+for kv in SBX_SHARED_STALE_S=0 SBX_SHARED_STALE_S=44 SBX_SHARED_STALE_S=601 SBX_SHARED_STALE_S=060 SBX_SHARED_STALE_S=1.5 SBX_SHARED_STALE_S=x \
   SBX_SHARED_PROBE_S=0 SBX_SHARED_PROBE_S=31 SBX_SHARED_PROBE_S=05 SBX_SHARED_CUT_S=0 SBX_SHARED_CUT_S=31 \
   SBX_SHARED_MOUNT_S=0 SBX_SHARED_MOUNT_S=121 SBX_SHARED_RETRY_S=3601 SBX_SHARED_RETRY_S=01 SBX_SHARED_RETRY_S=-1; do
   : >"$MOCK_LOG"

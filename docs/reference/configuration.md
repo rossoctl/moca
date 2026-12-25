@@ -688,12 +688,16 @@ header is authoritative.
   owned by root, with exactly one entry, of type `ceph`, whose mount point holds `SBX_SHARED` and is
   the mount that holds it; mounted with `mount -i -T <file> -o noshare`, so its key is read by
   `mount` alone and never printed; anything else refuses every run; it needs `SBX_SHARED`),
-  `SBX_SHARED_STALE_S` (1-600, default 60: how long recovery waits for the stopped shared workers'
-  cgroups to empty before it reports `stale`), `SBX_SHARED_PROBE_S` (1-30, default 10: the bound on
+  `SBX_SHARED_STALE_S` (45-600, default 60: how long recovery waits for the stopped shared workers'
+  cgroups to empty before it reports `stale`; at least 45, above the worker unit's
+  `TimeoutStopSec=30` and a margin, so a shared worker's ordinary stop is never read as `stale`,
+  which needs a reboot), `SBX_SHARED_PROBE_S` (1-30, default 10: the bound on
   the write, fsync and read-back probe of the shared root), `SBX_SHARED_CUT_S` (1-30, default 30:
   the bound on recovery's `umount -f`), `SBX_SHARED_MOUNT_S` (1-120, default 120: the bound on the
   remount) and `SBX_SHARED_RETRY_S` (0-3600, default 60: how often at most a check asks for a
-  recovery of a root that is gone or does not write; 0, at every check), each whole seconds without
+  recovery of a root that is gone; 0, at every check. A root still mounted that fails its probe is
+  handed to a recovery at once, whatever this says and with or without a mount config: the
+  recovery's cut comes first), each whole seconds without
   a leading zero, empty meaning the default (the script alone also takes 0 for the probe, cut and
   mount bounds, as a test seam; the agent refuses it). The agent cannot
   read them (a KVM host has no Ceph CLI or keyring, and a kernel mount shows none of them): read them
