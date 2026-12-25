@@ -204,6 +204,7 @@ export {
   type MoveResult,
   type OrphanResult,
   type OwnerRedisLike,
+  type ReleaseResult,
 } from './build-owner.js';
 export {
   isEnrolled,

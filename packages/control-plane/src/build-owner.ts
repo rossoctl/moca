@@ -46,6 +46,7 @@ export function relayCurrent(o: BuildOwner): boolean {
 
 export type LiveResult = 'ok' | 'stale' | 'missing';
 export type MoveResult = 'moved' | 'live' | 'stale' | 'missing' | 'reset';
+export type ReleaseResult = 'moved' | 'live' | 'stale' | 'missing';
 export type OrphanResult = 'marked' | 'already' | 'live' | 'stale' | 'missing';
 
 /** Every record that parses, and the ids of those that do not: one bad field costs only itself. */
@@ -110,6 +111,23 @@ export interface BuildOwners {
     liveMs: number,
     expectOrphanAt: number,
   ): Promise<MoveResult>;
+  /**
+   * The ownership release of a drained host's build (§6.5): {host: toHost, epoch: epoch + 1}, every
+   * other field removed (as move), iff the record's host is fromHost, its epoch is `epoch`, and
+   * liveAt is absent or nowMs - liveAt >= liveMs. No orphanAt is needed or checked: the release
+   * rests on the host's attested stop, not on a T_fence wait. Checks in order: no record 'missing';
+   * host not fromHost or epoch differs 'stale'; toHost the record's host throws RangeError; marker
+   * fresh 'live'; else 'moved'. Stale before the throw, as move's. Nothing is written on any answer
+   * but 'moved'.
+   */
+  release(
+    buildId: string,
+    fromHost: string,
+    epoch: number,
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseResult>;
 }
 
 /** One hash; field = build id, value = JSON BuildOwner. */
@@ -211,6 +229,23 @@ export class MemoryBuildOwners implements BuildOwners {
     if (r.orphanAt === undefined || r.orphanAt !== expectOrphanAt) return 'reset';
     if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return 'live';
     this.recs.set(buildId, { host: toHost, epoch: fromEpoch + 1 });
+    return 'moved';
+  }
+
+  async release(
+    buildId: string,
+    fromHost: string,
+    epoch: number,
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseResult> {
+    const r = this.recs.get(buildId);
+    if (!r) return 'missing';
+    if (r.host !== fromHost || r.epoch !== epoch) return 'stale';
+    if (r.host === toHost) throw sameHost(buildId, toHost);
+    if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return 'live';
+    this.recs.set(buildId, { host: toHost, epoch: epoch + 1 });
     return 'moved';
   }
 }
@@ -334,6 +369,22 @@ redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[3], epoch = from
 return 'moved'
 `;
 
+// KEYS: hash. ARGV: build id, fromHost, epoch, toHost, nowMs, liveMs. The ownership release (§6.5):
+// MOVE's write and live guard, keyed on the owner and its epoch instead of an orphan mark. The new
+// record is MOVE's: no marker, no version mark, no orphanAt.
+const RELEASE = `${DECODE}
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+if not v then return 'missing' end
+local o = dec(v)
+if not o then return 'malformed' end
+local e = tonumber(ARGV[3])
+if o.host ~= ARGV[2] or o.epoch ~= e then return 'stale' end
+if o.host == ARGV[4] then return 'same_host' end
+if o.liveAt ~= nil and tonumber(ARGV[5]) - o.liveAt < tonumber(ARGV[6]) then return 'live' end
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[4], epoch = e + 1 }))
+return 'moved'
+`;
+
 /** The production BuildOwners: one hash, one Lua script per operation, so each check-and-write is atomic. */
 export class RedisBuildOwners implements BuildOwners {
   constructor(
@@ -424,6 +475,25 @@ export class RedisBuildOwners implements BuildOwners {
     ]);
     if (out === 'same_host') throw sameHost(buildId, toHost);
     return out as MoveResult;
+  }
+
+  async release(
+    buildId: string,
+    fromHost: string,
+    epoch: number,
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseResult> {
+    const out = await this.verdict(buildId, RELEASE, [
+      fromHost,
+      String(epoch),
+      toHost,
+      String(nowMs),
+      String(liveMs),
+    ]);
+    if (out === 'same_host') throw sameHost(buildId, toHost);
+    return out as ReleaseResult;
   }
 }
 
