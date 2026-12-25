@@ -378,7 +378,9 @@ printf 'SH_WORKSPACE_ROOT=/srv/sbx/workspaces/sbx_uw\n' >"$SBX_ENV_DIR/workers/s
 printf 'SH_WORKSPACE_SHARED=yes\n' >"$SBX_ENV_DIR/workers/sbx_yw.env"
 printf 'SH_WORKSPACE_SHARED=0\n' >"$SBX_ENV_DIR/workers/sbx_zw.env"
 printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_stray.env"
-for w in sbx_sw sbx_uw sbx_yw sbx_zw; do printf 'worker sbx-worker@%s %s %s\n' "$w" "$SBX_ENV_DIR/workers/$w.env" "$SBX_UNIT_DIR/sbx-$w.slice" >>"$SBX_ENV_DIR/manifest"; done
+# 1bad is listed and shared but no valid worker id (valid_id: a leading digit): never gated.
+printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/1bad.env"
+for w in sbx_sw sbx_uw sbx_yw sbx_zw 1bad; do printf 'worker sbx-worker@%s %s %s\n' "$w" "$SBX_ENV_DIR/workers/$w.env" "$SBX_UNIT_DIR/sbx-$w.slice" >>"$SBX_ENV_DIR/manifest"; done
 install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the host agent install with workers failed: $(cat "$TMP/out")"
 grep -q '==> start gate added to the shared worker sbx-worker@sbx_sw: it takes effect at its next start' "$TMP/out" || fail "the added gate is not said: $(cat "$TMP/out")"
 grep -q '==> start gate added to the shared worker sbx-worker@sbx_yw: it takes effect at its next start' "$TMP/out" || fail "SH_WORKSPACE_SHARED=yes did not get the gate (the agent's rule holds it as shared): $(cat "$TMP/out")"
@@ -388,8 +390,9 @@ G="$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d/shared.conf"
 [[ "$(cat "$G" 2>/dev/null)" == $'[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76' ]] || fail "the shared worker did not get the start gate: $(cat "$G" 2>/dev/null)"
 [[ "$(grep -cxF "file $G" "$SBX_ENV_DIR/manifest")" == 1 ]] || fail 'the added start gate is not in the manifest once'
 [[ ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_uw.service.d/shared.conf" && ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_stray.service.d/shared.conf" ]] || fail 'an unshared or unlisted worker got the start gate'
-rm -rf "$SBX_UNIT_DIR/sbx-worker@sbx_"{sw,yw}.service.d "$SBX_ENV_DIR/workers/sbx_"{sw,uw,yw,zw,stray}.env
-{ grep -v -e 'sbx-worker@sbx_sw' -e 'sbx-worker@sbx_uw' -e 'sbx-worker@sbx_yw' -e 'sbx-worker@sbx_zw' "$SBX_ENV_DIR/manifest" || true; } >"$TMP/m" && mv "$TMP/m" "$SBX_ENV_DIR/manifest"
+[[ ! -e "$SBX_UNIT_DIR/sbx-worker@1bad.service.d/shared.conf" ]] || fail 'a worker id valid_id refuses got the start gate'
+rm -rf "$SBX_UNIT_DIR/sbx-worker@sbx_"{sw,yw}.service.d "$SBX_ENV_DIR/workers/sbx_"{sw,uw,yw,zw,stray}.env "$SBX_ENV_DIR/workers/1bad.env"
+{ grep -v -e 'sbx-worker@sbx_sw' -e 'sbx-worker@sbx_uw' -e 'sbx-worker@sbx_yw' -e 'sbx-worker@sbx_zw' -e 'sbx-worker@1bad' "$SBX_ENV_DIR/manifest" || true; } >"$TMP/m" && mv "$TMP/m" "$SBX_ENV_DIR/manifest"
 pass "with SBX_SHARED the check reports the shared root's state (ok; no state, recovering or unreachable a warning; stale a FAIL) and how a recovery remounts it (script, fstab, or neither: a warning), never the key; a bad shared setting, no script, a mount script recovery would not run or a shared worker with no gate is a FAIL; --host-agent adds the gate to shared workers already installed"
 # The build VMs' memory bound (#1320): ok at required, a warning at auto (this host's, from the re-run
 # above), unset or off; whether the host can bound its builds: a FAIL at required where the trial

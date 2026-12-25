@@ -1767,7 +1767,7 @@ install_host_agent() {
   for wenv in "$SBX_ENV_DIR"/workers/*.env; do
     [[ -f "$wenv" ]] || continue
     wid="${wenv##*/}"; wid="${wid%.env}"
-    [[ "$wid" =~ ^[A-Za-z0-9_]+$ ]] || continue
+    valid_id "$wid" 2>/dev/null || continue
     grep -q "^worker sbx-worker@$wid " "$SBX_ENV_DIR/manifest" 2>/dev/null || continue
     wsh="$(env_value SH_WORKSPACE_SHARED "$wenv")"
     [[ -n "$wsh" && "$wsh" != 0 ]] || continue

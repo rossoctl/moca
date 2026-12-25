@@ -560,6 +560,24 @@ sr check || fail "check exited $?"
 [[ "$(state)" == ok ]] && ! grep -q '^dd ' "$MOCK_LOG" || fail 'check on ok probed or changed it'
 pass 'check: no state and a healthy probe gives ok; ok is left alone'
 
+# A worker's fence unlinked ok and filed its request (exit 76): check, finding no state or
+# unreachable, never reopens the gate while any request waits, however healthy the mount probes.
+# The recovery the request fires decides.
+for st in none unreachable; do
+  setup
+  rm -f "$SBX_SHARED_STATE"/recover-*
+  [[ "$st" == none ]] || echo '{"since":7,"reason":"not_mounted"}' >"$SBX_SHARED_STATE/unreachable"
+  printf '{"worker":"w1","reason":"storage lost","at":2}' >"$SBX_SHARED_STATE/recover-w1"
+  for id in w1 w2; do echo 'populated 0' >"$CG/sbx.slice/sbx-$id.slice/cgroup.events"; done
+  sr check || fail "check exited $?"
+  [[ ! -e "$SBX_SHARED_STATE/ok" ]] || fail "check reopened the gate with a request waiting ($st)"
+  [[ "$st" == none && -z "$(state)" || "$st" == unreachable && "$(state)" == unreachable ]] || fail "check changed the state with a request waiting ($st): $(state)"
+  [[ -f "$SBX_SHARED_STATE/recover-w1" ]] || fail "check dropped the waiting request ($st)"
+  ! grep -q '^dd ' "$MOCK_LOG" || fail "check probed with a request waiting ($st)"
+  grep -q 'a recovery request waits' "$TMP/out" || fail "check did not say why it left the gate shut ($st): $(cat "$TMP/out")"
+done
+pass 'check: with a recovery request waiting (a fence closed the gate), no state or unreachable is left as it is: the gate is not reopened'
+
 setup
 rm -f "$SBX_SHARED_STATE"/recover-*
 echo '{"since":7,"reason":"probe_failed"}' >"$SBX_SHARED_STATE/stale"
@@ -623,6 +641,9 @@ for id in w1 w2; do echo 'populated 0' >"$CG/sbx.slice/sbx-$id.slice/cgroup.even
 sr check || fail "check exited $?"
 [[ "$(state)" == unreachable && "$(reason unreachable)" == not_mounted* ]] || fail "an absent mount: $(state) $(cat "$TMP/out")"
 [[ -f "$SBX_SHARED_STATE/recover-agent-check" ]] || fail 'check filed no recovery request for an absent mount'
+jq -e '.worker == "" and (.reason | startswith("check: not_mounted")) and (.at | numbers)' "$SBX_SHARED_STATE/recover-agent-check" >/dev/null ||
+  fail "the agent's request does not parse: $(cat "$SBX_SHARED_STATE/recover-agent-check")"
+[[ -z "$(find "$SBX_SHARED_STATE" -name '.recover-*')" ]] || fail "the request's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
 ! grep -q '^mount \|^umount ' "$MOCK_LOG" || fail 'check mounted in its own namespace'
 rm -f "$SBX_SHARED_STATE/recover-agent-check"
 sr check || fail "check exited $?"

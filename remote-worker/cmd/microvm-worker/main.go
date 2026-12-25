@@ -1109,6 +1109,10 @@ func main() {
 	lost.lost = g.StorageLost
 	cfg.OnStorageLost = lost.storageLost
 	cfg.StorageHealthy = g.Healthy
+	if lf != nil {
+		// Shared: the gate too, so an fsync that spans another fence's cut is not reported done.
+		cfg.StorageHealthy = lf.storageHealthy
+	}
 	// From here to Probe a failure is lf.fatalf: after a shared-mode fence it waits for the
 	// fence's exit (75 or 76) rather than exit 1 because of the VMs the fence killed.
 	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())

@@ -43,9 +43,13 @@ const (
 	fenceCloseBound = 30 * time.Second
 	// defaultWelcomeBound is SH_WELCOME_SECONDS' default.
 	defaultWelcomeBound = 10 * time.Second
-	// defaultSharedStateDir is SH_SHARED_STATE_DIR's default: the host's shared-root state, the
-	// gate (ok) and the recovery requests, on tmpfs (sbx-shared-root.sh's SBX_SHARED_STATE).
-	defaultSharedStateDir = "/run/sbx/shared"
+	// sharedStateDir is the host's shared-root state, the gate (ok) and the recovery requests, on
+	// tmpfs: sbx-shared-root.sh's default SBX_SHARED_STATE, and the directory sbx-shared-recover.path
+	// watches. It is not a setting: a request filed anywhere else would fire no recovery. Tests
+	// inject their own through fenceOps and armGate.
+	sharedStateDir = "/run/sbx/shared"
+	// fenceCutWait bounds the fence's wait, after the request, for its cut to return.
+	fenceCutWait = time.Second
 	// defaultSandboxID is SANDBOX_ID's default.
 	defaultSandboxID = "sbx-microvm-1"
 )
@@ -68,8 +72,8 @@ type sharedSettings struct {
 	// RequireLiveness (SH_RELAY_LIVENESS=1): a relay whose welcome offers no liveness frames is
 	// refused (onWelcome), so the worker always detects a silent relay in session.LivenessDeadline.
 	RequireLiveness bool
-	// StateDir (SH_SHARED_STATE_DIR, default defaultSharedStateDir) is where a fence with storage
-	// in doubt files recover-<WorkerID>; the host's sbx-shared-root.sh reads it there.
+	// StateDir is sharedStateDir: where the gate (ok) is read and closed, and where a fence with
+	// storage in doubt files recover-<WorkerID> for the host's sbx-shared-root.sh.
 	StateDir string
 	// WorkerID is SANDBOX_ID (main's default too), the request file's name.
 	WorkerID string
@@ -100,10 +104,7 @@ func sharedConfig(get func(string) string, cfg *vmpool.Config) (sharedSettings, 
 		err = e
 	}
 	sh.RequireLiveness = req
-	sh.StateDir = env(get, "SH_SHARED_STATE_DIR", defaultSharedStateDir)
-	if !filepath.IsAbs(sh.StateDir) && err == nil {
-		err = fmt.Errorf("SH_SHARED_STATE_DIR=%q must be an absolute path", sh.StateDir)
-	}
+	sh.StateDir = sharedStateDir
 	sh.WorkerID = env(get, "SANDBOX_ID", defaultSandboxID)
 	switch v := get("SH_WORKSPACE_SHARED"); v {
 	case "", "0":
@@ -168,8 +169,14 @@ type fenceOps struct {
 	// healthy is the guard's Healthy, nil = healthy: a storage loss latched while a relay-loss
 	// fence ran (a lease fsync in Close past its bound) makes it storage in doubt too.
 	healthy func() bool
-	after   func(time.Duration, func()) selffence.Timer
-	exit    func(int)
+	// gateOpen and closeGate are the host's gate (startGate), nil = none. Storage in doubt closes it
+	// before the cut, so every fsync on this host that returns after the cut is read as failed
+	// (StorageHealthy), and no start passes the unit's ExecCondition until recovery reopens it. A
+	// relay-loss fence that finds it closed after its flush (another worker's fence) is in doubt.
+	gateOpen  func() bool
+	closeGate func() error
+	after     func(time.Duration, func()) selffence.Timer
+	exit      func(int)
 }
 
 // fence is the guard's fence. It kills every VM first, on the trigger's goroutine, since that
@@ -222,6 +229,10 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 			if o.healthy != nil && !o.healthy() && tr.Kind == selffence.RelayLost {
 				doubt = append(doubt, "storage lost while the fence ran")
 			}
+			// Read after the flush, so a peer's cut that began meanwhile is seen.
+			if o.gateOpen != nil && !o.gateOpen() {
+				doubt = append(doubt, "the host's shared-root gate closed while the fence ran (another fence or a recovery)")
+			}
 			if len(doubt) == 0 {
 				log.Printf("microvm-worker: self-fence: flushed; exiting %d", fenceExitCode)
 				o.exit(fenceExitCode)
@@ -236,16 +247,33 @@ func fence(pool vmpool.Pool, o fenceOps) func(selffence.Trigger) {
 	}
 }
 
-// storageInDoubt is the fence's end on storage doubt: enter the cut, file the request, exit 76.
-// The cut runs on its own goroutine and is never waited on: umount2 on a dead mount can block,
-// and the exit must not. It is entered before the exit. Whatever the cut answers changes
-// nothing: EBUSY, the usual answer while this worker's VMs and files hold the mount, still sent
-// the MNT_FORCE abort (plan 4b Task 8); the agent's recovery cuts again and detaches the rest.
+// storageInDoubt is the fence's end on storage doubt, in this order:
+//  1. close the host's gate (unlink ok). Before the cut: an fsync anywhere on the host that spans
+//     the cut can return success for data the abort dropped (plan 4b Task 8), and each fsync's
+//     result is read with StorageHealthy after it returns, so one that returns after this unlink
+//     fails its Exec. And no start passes the unit's ExecCondition from here on.
+//  2. enter the cut, umount2(MNT_FORCE) of the mount holding the root, on its own goroutine. EBUSY,
+//     the usual answer while this worker's VMs and files hold the mount, still sent the MNT_FORCE
+//     abort; whatever it answers changes nothing (the agent's recovery cuts again).
+//  3. file the recovery request (a failure is logged: the gate is closed all the same, and the
+//     agent's check asks for a recovery of a mount that no longer probes).
+//  4. wait for the cut to return, at most fenceCutWait. An umount2 stuck in D state would hold the
+//     process's exit_group anyway, so the wait costs nothing then, and it is safe: the request has
+//     fired. A cut that returns lets the exit go at once.
+//  5. exit 76.
 func storageInDoubt(o fenceOps, reason string) {
 	log.Printf("microvm-worker: self-fence: storage in doubt: %s", reason)
+	if o.closeGate != nil {
+		if err := o.closeGate(); err != nil {
+			log.Printf("microvm-worker: self-fence: closing the host's gate: %v", err)
+		}
+	}
+	var cutDone chan struct{}
 	if o.mount.Cuttable {
 		entered := make(chan struct{})
+		cutDone = make(chan struct{})
 		go func() {
+			defer close(cutDone)
 			close(entered)
 			switch err := o.cut(o.mount.Point); {
 			case err == nil:
@@ -261,10 +289,56 @@ func storageInDoubt(o fenceOps, reason string) {
 		log.Printf("microvm-worker: self-fence: %s (%s) is not cut here; the host's recovery cuts it", o.mount.Point, o.mount.FSType)
 	}
 	if err := o.request(reason); err != nil {
-		log.Printf("microvm-worker: self-fence: recovery request not filed: %v (the restart is still prevented)", err)
+		log.Printf("microvm-worker: self-fence: recovery request not filed: %v (the gate is closed and the restart prevented)", err)
+	}
+	if cutDone != nil {
+		expired := make(chan struct{})
+		t := o.after(fenceCutWait, func() { close(expired) })
+		select {
+		case <-cutDone:
+		case <-expired:
+			log.Printf("microvm-worker: self-fence: the forced unmount of %s has not returned within %v; exiting without it", o.mount.Point, fenceCutWait)
+		}
+		t.Stop()
 	}
 	log.Printf("microvm-worker: self-fence: exiting %d", fenceRecoverExitCode)
 	o.exit(fenceRecoverExitCode)
+}
+
+// startGate is the host's shared-root gate, dir/ok, as this worker reads it. It is armed when ok
+// exists once the shared root has answered its first probe: the host runs shared-root recovery,
+// and this worker's unit passed its ExecCondition on it. Unarmed (a host without recovery
+// installed), it always reads open, and storage is judged by the probe alone, as before.
+type startGate struct {
+	path  string
+	armed bool
+}
+
+func armGate(dir string) *startGate {
+	p := filepath.Join(dir, "ok")
+	_, err := os.Stat(p)
+	return &startGate{path: p, armed: err == nil}
+}
+
+// open reports whether ok exists: a stat on tmpfs, cheap enough for every fsync's end. Any error
+// reads closed.
+func (s *startGate) open() bool {
+	if s == nil || !s.armed {
+		return true
+	}
+	_, err := os.Lstat(s.path)
+	return err == nil
+}
+
+// close unlinks ok; a missing ok is no error.
+func (s *startGate) close() error {
+	if s == nil {
+		return nil
+	}
+	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // recoverRequest is the fence's request writer: dir/recover-<worker>, JSON {worker, reason, at}
@@ -283,12 +357,19 @@ func recoverRequest(dir, worker string, now func() time.Time) func(reason string
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(filepath.Join(dir, "recover-"+worker), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+		// Written whole under a name recover-* does not match, then renamed: the path unit, and the
+		// recovery that reads it, never see a partial request.
+		tmp := filepath.Join(dir, ".recover-"+worker+".tmp")
+		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			return err
 		}
 		_, werr := f.Write(append(b, '\n'))
-		return errors.Join(werr, f.Close())
+		if err := errors.Join(werr, f.Close()); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return os.Rename(tmp, filepath.Join(dir, "recover-"+worker))
 	}
 }
 
@@ -334,6 +415,23 @@ func (l *lateFence) setMount(m sharedMount) { l.mu.Lock(); l.ops.mount = m; l.mu
 
 // setHealthy is the guard's Healthy, which exists only once the guard (built on l.fence) does.
 func (l *lateFence) setHealthy(h func() bool) { l.mu.Lock(); l.ops.healthy = h; l.mu.Unlock() }
+
+// setGate is the host's gate, armed after the storage wait (before RunProbes).
+func (l *lateFence) setGate(g *startGate) {
+	l.mu.Lock()
+	l.ops.gateOpen, l.ops.closeGate = g.open, g.close
+	l.mu.Unlock()
+}
+
+// storageHealthy is vmpool's StorageHealthy in shared mode, asked after each fsync returns: the
+// guard has latched no loss, and the host's gate is open (no fence on this host has begun its cut,
+// and no recovery is under way). Nil-safe: unshared there is no lateFence (main uses g.Healthy).
+func (l *lateFence) storageHealthy() bool {
+	l.mu.Lock()
+	h, open := l.ops.healthy, l.ops.gateOpen
+	l.mu.Unlock()
+	return (h == nil || h()) && (open == nil || open())
+}
 
 // errFenced is gate's refusal to dial once the fence has fired.
 var errFenced = errors.New("self-fence in progress; not attaching")
@@ -645,6 +743,11 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	}
 	log.Printf("microvm-worker: %s", mnt.describe(root))
 	lf.setMount(mnt)
+	gate := armGate(sh.StateDir)
+	if !gate.armed {
+		log.Printf("microvm-worker: no shared-root gate at %s: this host runs no shared-root recovery; storage is judged by the probe alone", gate.path)
+	}
+	lf.setGate(gate)
 	go g.RunProbes(ctx)
 	return g, lf, nil
 }

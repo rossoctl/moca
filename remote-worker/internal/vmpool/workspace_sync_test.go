@@ -226,6 +226,34 @@ func TestLateFsyncSuccessIsDiscarded(t *testing.T) {
 	}
 }
 
+// StorageHealthy is asked after the fsync returns, not before it starts: a host whose shared root
+// went into doubt while the fsync ran (another worker's fence unlinked the gate before its forced
+// unmount, and an fsync spanning that abort can return success: plan 4b Task 8) fails the Exec
+// although the fsync said nil.
+func TestStorageHealthyIsReadAfterTheFsync(t *testing.T) {
+	fn, entered, release := blockingSync()
+	lost := &lostSpy{}
+	var healthy atomic.Bool
+	healthy.Store(true)
+	p, _ := syncPool(t, imagerLauncher{newFakeLauncher()}, func(c *Config) {
+		c.SharedWorkspaces = true
+		c.OnStorageLost = lost.lost
+		c.StorageHealthy = healthy.Load
+		c.syncImage = fn
+	})
+	done := syncExecAsync(p, "run-a", syncExec("echo hi"))
+	testwait.Recv(t, entered, "the fsync to start")
+	healthy.Store(false) // the peer's unlink, mid-fsync
+	release <- nil       // and the fsync's false success
+	out := testwait.Recv(t, done, "the Exec to return")
+	if !errors.Is(out.err, ErrWorkspaceSync) || !strings.Contains(out.err.Error(), "storage unhealthy") {
+		t.Fatalf("err = %v, want ErrWorkspaceSync with storage unhealthy", out.err)
+	}
+	if got := lost.got(); len(got) != 1 {
+		t.Fatalf("OnStorageLost reasons = %q, want one", got)
+	}
+}
+
 func TestUnhealthyStorageFailsAFinishedExec(t *testing.T) {
 	spy := &syncSpy{}
 	lost := &lostSpy{}

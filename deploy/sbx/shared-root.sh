@@ -69,6 +69,8 @@
 # unit to):
 #   - ok, stale: nothing. recovering: stale when older than the bound; nothing while the recovery
 #     unit runs or a request waits; otherwise a recovery died, and the state is recomputed;
+#   - no state, unreachable (or a dead recovery), with a request waiting (a worker's fence unlinked ok
+#     before its cut and filed one): nothing; the gate stays shut until the recovery runs;
 #   - no state, unreachable (or a dead recovery): the probe passes on a mounted root: ok. Otherwise,
 #     while a shared worker's slice is still populated, nothing (its own fence ends it). With none:
 #     `unreachable` (not_mounted or probe_failed; no_mount_config with neither the script nor
@@ -527,6 +529,13 @@ check() {
     log check why 'recovering with no request and no recovery running: a recovery died; recomputed'
     ;;
   esac
+  # A request waits: a worker's fence unlinked ok before its cut and asked for a recovery (or an
+  # earlier check did). Reopening the gate here would let a start through before the recovery has
+  # stopped the writers and remounted; the recovery the request fires decides.
+  if [[ -n "$(requests)" ]]; then
+    log check state "${s:-none}" why 'a recovery request waits: the gate stays shut until the recovery runs'
+    return 0
+  fi
   read_mount
   if [[ -n "$MP" ]] && probe; then
     printf '%s\n' "$SRC" >"$STATE/.source"
@@ -548,7 +557,10 @@ check() {
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   if ((now - last >= RETRY_S)); then
     echo "$now" >"$STATE/.retry"
-    jq -nc --arg r "check: $why" --argjson at "$now" '{worker: "", reason: $r, at: $at}' >"$STATE/recover-agent-check"
+    # Written whole under a name recover-* does not match, then renamed, so the path unit and the
+    # recovery never read a partial request.
+    jq -nc --arg r "check: $why" --argjson at "$now" '{worker: "", reason: $r, at: $at}' >"$STATE/.recover-agent-check.tmp"
+    mv -f "$STATE/.recover-agent-check.tmp" "$STATE/recover-agent-check"
     log check why 'a recovery is asked for' request "$STATE/recover-agent-check"
   fi
 }

@@ -405,9 +405,11 @@ type fenceRig struct {
 	cutIn   chan string   // told of each cut entered, with its point
 	cutHold chan struct{} // nil: the cut returns at once
 	cutErr  error
+	t       *testing.T
 	reasons chan string // each request's reason
 	reqErr  error
 	healthy atomic.Bool
+	gate    atomic.Bool // the host's ok file: closeGate clears it, a test may as a peer would
 }
 
 func newFenceRig(t *testing.T) *fenceRig {
@@ -416,6 +418,8 @@ func newFenceRig(t *testing.T) *fenceRig {
 		cutIn: make(chan string, 1), reasons: make(chan string, 1),
 	}
 	r.healthy.Store(true)
+	r.gate.Store(true)
+	r.t = t
 	prev := syncfs
 	syncfs = func(string) error { return nil }
 	t.Cleanup(func() { syncfs = prev })
@@ -439,9 +443,25 @@ func (r *fenceRig) ops(root string, cuttable bool) fenceOps {
 			r.reasons <- reason
 			return r.reqErr
 		},
-		healthy: r.healthy.Load,
-		after:   r.a.after,
-		exit:    func(c int) { r.exited <- c },
+		closeGate: func() error {
+			r.p.record("unlink ok")
+			r.gate.Store(false)
+			return nil
+		},
+		gateOpen: r.gate.Load,
+		healthy:  r.healthy.Load,
+		after:    r.a.after,
+		exit: func(c int) {
+			// An exit 76 comes after the gate closed and the request was filed (or tried): neither may
+			// be left to a goroutine the exit could outrun.
+			if c == fenceRecoverExitCode {
+				got := r.p.callList()
+				if !slices.Contains(got, "unlink ok") || !slices.Contains(got, "request") {
+					r.t.Errorf("exit 76 with calls %q: the gate's unlink and the request must come first", got)
+				}
+			}
+			r.exited <- c
+		},
 	}
 }
 
@@ -464,7 +484,10 @@ func TestFenceRelayLossFlushedExits75(t *testing.T) {
 		t.Fatalf("syncfs(%q), want the shared root", root)
 	}
 	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close"}) {
-		t.Fatalf("calls = %q, want kill then close, and no cut or request", got)
+		t.Fatalf("calls = %q, want kill then close, and no gate change, cut or request", got)
+	}
+	if !r.gate.Load() {
+		t.Fatal("a clean relay loss closed the host's gate")
 	}
 }
 
@@ -507,8 +530,8 @@ func TestFenceSyncfsBoundCutsAndExits76(t *testing.T) {
 	if c := <-r.exited; c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "cut /srv/cx", "request"}) {
-		t.Fatalf("calls = %q, want kill, close, the cut entered, then the request", got)
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "cut /srv/cx", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, the gate closed, the cut entered, then the request", got)
 	}
 	if reason := <-r.reasons; !strings.Contains(reason, "syncfs of /srv/cx/workspaces/w1 did not finish") {
 		t.Fatalf("request reason %q, want the syncfs that timed out", reason)
@@ -548,8 +571,8 @@ func TestFenceStorageLossCutsAndExits76(t *testing.T) {
 	if c := <-r.exited; c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "cut /srv/cx", "request"}) {
-		t.Fatalf("calls = %q, want kill, close, cut, request", got)
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "cut /srv/cx", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, the gate closed, cut, request", got)
 	}
 	if p := <-r.cutIn; p != "/srv/cx" {
 		t.Fatalf("cut(%q), want the mount point", p)
@@ -559,29 +582,56 @@ func TestFenceStorageLossCutsAndExits76(t *testing.T) {
 	}
 }
 
-// The cut is entered and never waited on: a cut held in the kernel does not delay the exit, and
-// one that answers EBUSY (the worker's own VMs and files hold the mount: Task 8) is the abort sent,
-// not a failure that changes anything.
-func TestFenceNeverWaitsForTheCut(t *testing.T) {
+// After the request the fence waits for the cut to return, at most fenceCutWait: an umount2
+// stuck in D state would hold exit_group anyway, and the request has fired by then. A held cut
+// does not hold the exit past that bound; one that returns ends the wait at once. Whatever the cut
+// answers -- EBUSY (the worker's own VMs and files hold the mount: Task 8) is the abort sent --
+// changes nothing.
+func TestFenceWaitsForTheCutWithinItsBound(t *testing.T) {
 	r := newFenceRig(t)
 	r.cutHold = make(chan struct{})
+	defer close(r.cutHold)
 	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
 	<-r.cutIn
-	if c := <-r.exited; c != fenceRecoverExitCode {
-		t.Fatalf("exit(%d) with the cut held, want %d", c, fenceRecoverExitCode)
+	for range 3 { // Close's bound, syncfs's, the cut wait
+		<-r.a.armed
 	}
-	close(r.cutHold)
+	if d := r.a.timer(2).d; d != fenceCutWait {
+		t.Fatalf("the cut wait is %v, want fenceCutWait", d)
+	}
+	select {
+	case c := <-r.exited:
+		t.Fatalf("exit(%d) while the cut runs and before its wait's bound", c)
+	default:
+	}
+	r.a.fire(2)
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d) at the cut wait's bound, want %d", c, fenceRecoverExitCode)
+	}
 
-	for _, cerr := range []error{syscall.EBUSY, errors.New("EINVAL")} {
+	for _, cerr := range []error{nil, syscall.EBUSY, errors.New("EINVAL")} {
 		r = newFenceRig(t)
 		r.cutErr = cerr
 		fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
-		if c := <-r.exited; c != fenceRecoverExitCode {
+		if c := <-r.exited; c != fenceRecoverExitCode { // no timer fired: the cut's return ended the wait
 			t.Fatalf("cut answering %v: exit(%d), want %d", cerr, c, fenceRecoverExitCode)
 		}
-		if got := r.p.callList(); !slices.Contains(got, "request") {
-			t.Fatalf("cut answering %v: no request (%q)", cerr, got)
-		}
+	}
+}
+
+// The 75 decision reads the gate after the flush: a peer's fence (or recovery) that closed it
+// meanwhile has cut, or is about to cut, the mount this flush wrote to, so the flush proves nothing.
+func TestFenceRelayLossWithTheGateClosedExits76(t *testing.T) {
+	r := newFenceRig(t)
+	synced := make(chan struct{})
+	syncfs = func(string) error { r.gate.Store(false); close(synced); return nil } // a peer's unlink during the syncfs
+	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(relayLost)
+	<-synced
+	if c := <-r.exited; c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if reason := <-r.reasons; !strings.Contains(reason, "the host's shared-root gate closed") {
+		t.Fatalf("request reason %q", reason)
 	}
 }
 
@@ -593,19 +643,105 @@ func TestFenceUncuttableMountRequestsWithoutCut(t *testing.T) {
 	if c := <-r.exited; c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "request"}) {
-		t.Fatalf("calls = %q, want kill, close, request and no cut", got)
+	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "request"}) {
+		t.Fatalf("calls = %q, want kill, close, the gate closed, request and no cut", got)
 	}
 }
 
-// A request that cannot be written is logged and the exit is still 76: the restart is prevented
-// (RestartPreventExitStatus=76), and the agent's check finds a closed gate with no worker left.
+// A request that cannot be written is logged and the exit is still 76, with the gate closed all
+// the same: the restart is prevented (RestartPreventExitStatus=76), no start passes ExecCondition,
+// and the agent's check, finding no state, no request and no shared worker left, probes the cut
+// mount, writes unreachable and files recover-agent-check (shared-root.test.sh: "a mount failing its
+// probe is unreachable once no shared worker runs").
 func TestFenceRequestFailureStillExits76(t *testing.T) {
 	r := newFenceRig(t)
 	r.reqErr = errors.New("ENOSPC")
 	fence(r.p, r.ops("/srv/cx/workspaces/w1", true))(storageLost)
 	if c := <-r.exited; c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if r.gate.Load() {
+		t.Fatal("a fence whose request failed left the gate open")
+	}
+}
+
+// TestStartGate: the host's ok file as the worker reads it. Armed when ok exists after the storage
+// wait (the host runs shared-root recovery); then open only while ok exists, so a peer's unlink is
+// seen at the next read. A host without the file (no recovery installed) is never armed and reads
+// open: the probe alone judges its storage, as before. close removes ok, and a missing ok is no
+// error.
+func TestStartGate(t *testing.T) {
+	dir := t.TempDir()
+	ok := filepath.Join(dir, "ok")
+	if err := os.WriteFile(ok, []byte(`{"since":1,"reason":""}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := armGate(dir)
+	if !g.armed || !g.open() {
+		t.Fatalf("armed=%v open=%v with ok present, want both", g.armed, g.open())
+	}
+	if err := os.Remove(ok); err != nil { // a peer's fence, or recovery
+		t.Fatal(err)
+	}
+	if g.open() {
+		t.Fatal("the gate reads open after a peer removed ok")
+	}
+	if err := g.close(); err != nil {
+		t.Fatalf("close with ok already gone: %v", err)
+	}
+	if err := os.WriteFile(ok, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ok); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("close left ok: %v", err)
+	}
+
+	un := armGate(t.TempDir())
+	if un.armed || !un.open() {
+		t.Fatalf("no ok at start: armed=%v open=%v, want unarmed and open", un.armed, un.open())
+	}
+	var nilGate *startGate
+	if !nilGate.open() || nilGate.close() != nil {
+		t.Fatal("a nil gate must read open and close as a no-op")
+	}
+}
+
+// TestStorageHealthyReadsTheGate: vmpool's StorageHealthy, asked after each fsync returns, is the
+// guard's Healthy and the gate. Another worker's fence (or recovery) unlinks ok before its cut;
+// an fsync of this worker's that spans the cut can return success (Task 8), and is read after the
+// unlink, so the Exec is not reported done.
+func TestStorageHealthyReadsTheGate(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ok"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newFenceRig(t)
+	lf := newLateFence(r.ops("", true))
+	g := selffence.New(selffence.Config{AfterFunc: r.a.after}, func(selffence.Trigger) {}) // the fence is not under test
+	lf.setHealthy(g.Healthy)
+	lf.setGate(armGate(dir))
+	h := lf.storageHealthy
+	if !h() {
+		t.Fatal("healthy guard, ok present: unhealthy")
+	}
+	if err := os.Remove(filepath.Join(dir, "ok")); err != nil { // the peer's unlink, mid-fsync
+		t.Fatal(err)
+	}
+	if h() {
+		t.Fatal("storage reads healthy after a peer closed the gate")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ok"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !h() {
+		t.Fatal("ok back (recovery done): still unhealthy")
+	}
+	g.StorageLost("fsync: EIO")
+	if h() {
+		t.Fatal("storage reads healthy after the guard latched a loss")
 	}
 }
 
@@ -686,6 +822,14 @@ func TestRecoverRequestFile(t *testing.T) {
 	if got.Worker != "sbx_w1" || got.Reason != "storage lost: storage probe: EIO" || got.At != 1766700000 {
 		t.Fatalf("request = %+v", got)
 	}
+	// Written whole under a name the path unit's recover-* does not match, then renamed: nothing
+	// else is left in the directory.
+	if m, _ := filepath.Glob(filepath.Join(dir, "*")); len(m) != 1 {
+		t.Fatalf("directory holds %q, want only the request", m)
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, ".*")); len(m) != 0 {
+		t.Fatalf("a temporary file was left: %q", m)
+	}
 	// A state directory not there yet (the agent has not run since boot) is made.
 	if err := recoverRequest(filepath.Join(dir, "new"), "sbx_w1", time.Now)("x"); err != nil {
 		t.Fatalf("request into a missing directory: %v", err)
@@ -722,7 +866,7 @@ func TestFenceBeforeThePoolExistsKillsItOnArrival(t *testing.T) {
 	}
 	lf2.fence(storageLost)
 	<-r2.exited
-	if got := r2.p.callList(); !slices.Equal(got, []string{"kill", "close", "cut /srv/other", "request"}) {
+	if got := r2.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "cut /srv/other", "request"}) {
 		t.Fatalf("calls = %q, want kill, close, the set mount cut, request", got)
 	}
 }
@@ -766,14 +910,14 @@ func TestSharedEnvReadsSettings(t *testing.T) {
 		"SH_STORAGE_PROBE_SECONDS":     "5",
 		"SH_EXEC_FSYNC_SECONDS":        "20",
 		"SH_WELCOME_SECONDS":           "7",
-		"SH_SHARED_STATE_DIR":          "/tmp/sbx-shared",
+		"SH_SHARED_STATE_DIR":          "/tmp/sbx-shared", // not a setting: the path unit watches /run/sbx/shared
 		"SANDBOX_ID":                   "sbx_w1",
 	})
 	if err != nil {
 		t.Fatalf("shared settings: %v", err)
 	}
-	if sh.StateDir != "/tmp/sbx-shared" || sh.WorkerID != "sbx_w1" {
-		t.Fatalf("state dir %q, worker %q; want /tmp/sbx-shared and sbx_w1", sh.StateDir, sh.WorkerID)
+	if sh.StateDir != "/run/sbx/shared" || sh.WorkerID != "sbx_w1" {
+		t.Fatalf("state dir %q, worker %q; want /run/sbx/shared whatever SH_SHARED_STATE_DIR says, and sbx_w1", sh.StateDir, sh.WorkerID)
 	}
 	if !sh.Shared || !cfg.SharedWorkspaces {
 		t.Fatalf("SH_WORKSPACE_SHARED=1: settings %+v, cfg.SharedWorkspaces=%v", sh, cfg.SharedWorkspaces)
@@ -811,7 +955,6 @@ func TestSharedEnvReadsSettings(t *testing.T) {
 		{"SH_STORAGE_PROBE_SECONDS": "x"},
 		{"SH_WELCOME_SECONDS": "-1"},
 		{"SH_WELCOME_SECONDS": "9223372037"},
-		{"SH_SHARED_STATE_DIR": "run/sbx/shared"},
 		{"SH_WORKSPACE_SHARED": "1", "SANDBOX_ID": "../w"},
 	} {
 		if _, _, err := read(bad); err == nil {
