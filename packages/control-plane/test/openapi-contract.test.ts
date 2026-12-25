@@ -13,7 +13,7 @@ import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
 import { FAILOVER_REFUSALS } from '../src/failover.js';
-import { SHARED_ROOT_STATES } from '../src/host-fence.js';
+import { SHARED_ROOT_REASON_MAX, SHARED_ROOT_STATES } from '../src/host-fence.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -364,6 +364,11 @@ describe('§9.3 test 3 — contract drift', () => {
       [...SHARED_ROOT_STATES].sort(),
     );
     expect(body.properties.sharedRoot.required.sort()).toEqual(['since', 'state']);
+    // The server cuts a longer reason rather than refusing the report: no `maxLength`, which would
+    // read as a validation rule; the cut is in the description.
+    const reason = body.properties.sharedRoot.properties.reason;
+    expect(reason.maxLength).toBeUndefined();
+    expect(reason.description).toContain(`cut to its first ${SHARED_ROOT_REASON_MAX} characters`);
     expect(body.properties.fence.properties.freezeS.type).toBe('number');
   });
 

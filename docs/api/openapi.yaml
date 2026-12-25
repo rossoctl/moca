@@ -5162,8 +5162,9 @@ paths:
                       description: epoch seconds, on the host's clock, since the state holds
                     reason:
                       type: string
-                      maxLength: 500
-                      description: why, in words; absent when there is nothing to say
+                      description: >-
+                        why, in words; absent when there is nothing to say. A longer one is not
+                        refused: the control plane keeps it cut to its first 500 characters
                 fence:
                   type: object
                   description: |

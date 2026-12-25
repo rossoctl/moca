@@ -38,7 +38,7 @@ export interface SharedRoot {
 }
 
 /** The longest reason kept, as the agent cuts it. */
-const SHARED_ROOT_REASON_MAX = 500;
+export const SHARED_ROOT_REASON_MAX = 500;
 
 /**
  * One host's last inventory: `at`, epoch seconds on the control plane's clock (HostState.at's);
