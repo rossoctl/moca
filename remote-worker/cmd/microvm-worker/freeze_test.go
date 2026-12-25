@@ -27,7 +27,7 @@ func TestFenceFrozenCutsWithoutFlush(t *testing.T) {
 	if c := testwait.Recv(t, r.exited, "the frozen fence's exit"); c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "unlink ok", "cut /srv/cx", "request"}) {
+	if got := r.p.callList(); !slices.Equal(fenceCalls(got), []string{"kill", "unlink ok", "cut /srv/cx", "request"}) {
 		t.Fatalf("calls = %q, want kill, the gate closed, the cut, the request, and no close", got)
 	}
 	if synced.Load() {
@@ -93,7 +93,7 @@ func TestFenceWaitingOnStorageStopsAtAFreeze(t *testing.T) {
 		}
 		// Close is still held; whether its goroutine has recorded its call yet is not ordered.
 		got := slices.DeleteFunc(r.p.callList(), func(c string) bool { return c == "close" })
-		if !slices.Equal(got, []string{"kill", "unlink ok", "cut /srv/cx", "request"}) {
+		if !slices.Equal(fenceCalls(got), []string{"kill", "unlink ok", "cut /srv/cx", "request"}) {
 			t.Fatalf("%v: calls = %q besides the held close, want kill, the gate closed, the cut, the request", tr.Kind, got)
 		}
 		if reason := <-r.reasons; !strings.Contains(reason, "frozen while the fence ran (closing the pool)") || !strings.Contains(reason, tr.Detail) {
@@ -191,7 +191,7 @@ func TestWiredTSelfAtAThawIsAFrozenFence(t *testing.T) {
 	if c := testwait.Recv(t, r.exited, "the fence's exit"); c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "unlink ok", "cut /srv/cx", "request"}) || synced.Load() {
+	if got := r.p.callList(); !slices.Equal(fenceCalls(got), []string{"kill", "unlink ok", "cut /srv/cx", "request"}) || synced.Load() {
 		t.Fatalf("calls = %q (syncfs %v), want the frozen fence's: no close, no syncfs", got, synced.Load())
 	}
 	if reason := <-r.reasons; !strings.HasPrefix(reason, "frozen: ") || !strings.Contains(reason, "relay lost") {

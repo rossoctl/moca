@@ -110,6 +110,22 @@ func (p *fakePool) callList() []string {
 	return append([]string(nil), p.calls...)
 }
 
+// fenceCalls is calls with a cut recorded after the request moved to just before it. The fence
+// waits only until the cut's goroutine has started before it files the request, so the fake cut
+// may record its call after the request does: the two are not ordered with each other, while
+// everything before the cut (the kill, the close, the gate's unlink) is.
+func fenceCalls(calls []string) []string {
+	got := append([]string(nil), calls...)
+	r := slices.Index(got, "request")
+	c := slices.IndexFunc(got, func(s string) bool { return strings.HasPrefix(s, "cut ") })
+	if r >= 0 && c > r {
+		cut := got[c]
+		got = slices.Delete(got, c, c+1)
+		got = slices.Insert(got, r, cut)
+	}
+	return got
+}
+
 // guardOn is a Guard on fake timers whose fence records its reasons.
 func guardOn(a *fakeAfter) (*selffence.Guard, func() []string) {
 	var mu sync.Mutex
@@ -533,7 +549,7 @@ func TestFenceSyncfsBoundCutsAndExits76(t *testing.T) {
 	if c := <-r.exited; c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "cut /srv/cx", "request"}) {
+	if got := r.p.callList(); !slices.Equal(fenceCalls(got), []string{"kill", "close", "unlink ok", "cut /srv/cx", "request"}) {
 		t.Fatalf("calls = %q, want kill, close, the gate closed, the cut entered, then the request", got)
 	}
 	if reason := <-r.reasons; !strings.Contains(reason, "syncfs of /srv/cx/workspaces/w1 did not finish") {
@@ -574,7 +590,7 @@ func TestFenceStorageLossCutsAndExits76(t *testing.T) {
 	if c := <-r.exited; c != fenceRecoverExitCode {
 		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
 	}
-	if got := r.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "cut /srv/cx", "request"}) {
+	if got := r.p.callList(); !slices.Equal(fenceCalls(got), []string{"kill", "close", "unlink ok", "cut /srv/cx", "request"}) {
 		t.Fatalf("calls = %q, want kill, close, the gate closed, cut, request", got)
 	}
 	if p := <-r.cutIn; p != "/srv/cx" {
