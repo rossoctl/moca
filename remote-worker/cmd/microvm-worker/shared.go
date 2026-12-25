@@ -81,6 +81,10 @@ type sharedSettings struct {
 	// zero in production, the platform's CLOCK_BOOTTIME and a FreezeTick ticker.
 	boottime    func() time.Duration
 	freezeTicks <-chan struct{}
+	// freezeCtx ends the freeze watch, nil = never (production: it runs until the process exits);
+	// exit is the fence's exit, nil = os.Exit. Test seams.
+	freezeCtx context.Context
+	exit      func(int)
 }
 
 // sharedConfig reads the shared-mode settings and sets cfg.SharedWorkspaces. The durations are
@@ -442,6 +446,12 @@ const (
 // passed, or before frozen closed (nil: never); otherwise it is left running: a step hung on dead
 // storage cannot be interrupted.
 func bounded(after func(time.Duration, func()) selffence.Timer, frozen <-chan struct{}, what string, step func()) stepEnd {
+	select {
+	case <-frozen: // known already: begin no flush
+		log.Printf("microvm-worker: self-fence: the process was frozen; not %s", what)
+		return stepFrozen
+	default:
+	}
 	done, expired := make(chan struct{}), make(chan struct{})
 	go func() { defer close(done); step() }()
 	t := after(fenceCloseBound, func() { close(expired) })
@@ -784,7 +794,8 @@ func realAfter(d time.Duration, f func()) selffence.Timer { return time.AfterFun
 // root; wait until the root answers a probe; find the mount that holds it (what a fence cuts);
 // then probe it for the life of ctx. It returns the guard and the fence the pool is handed to
 // once New returns, or ctx.Err() when ctx ends during the wait, or a mount it cannot place the
-// root on. The freeze watch starts with the probes: from then on a freeze fences (plan 4b D4).
+// root on. The freeze watch starts with the probes and runs until the process exits: from then
+// on a freeze fences (plan 4b D4).
 func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostname string) (*selffence.Guard, *lateFence, error) {
 	n, err := vmpool.SweepJailMounts(chrootBase)
 	switch {
@@ -795,12 +806,16 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	case n > 0:
 		log.Printf("microvm-worker: jail mount sweep under %s: detached %d left by a previous process", chrootBase, n)
 	}
+	exit := sh.exit
+	if exit == nil {
+		exit = os.Exit
+	}
 	lf := newLateFence(fenceOps{
 		root:    root,
 		cut:     cutMount,
 		request: recoverRequest(sh.StateDir, sh.WorkerID, time.Now),
 		after:   realAfter,
-		exit:    os.Exit,
+		exit:    exit,
 	})
 	g := selffence.New(selffence.Config{
 		SelfFenceAfter: sh.SelfFenceAfter,
@@ -829,6 +844,13 @@ func startShared(ctx context.Context, sh sharedSettings, root, chrootBase, hostn
 	}
 	lf.setGate(gate)
 	go g.RunProbes(ctx)
-	go g.RunFreezeWatch(ctx)
+	// Not ctx: the watch runs until the process exits, through a graceful drain (a SIGTERM's Close),
+	// whose fsyncs read Healthy. A watch stopped at ctx would leave its last tick to age past the
+	// bound and fail every one of them, and would leave a freeze during the drain unfenced.
+	watchCtx := sh.freezeCtx
+	if watchCtx == nil {
+		watchCtx = context.Background()
+	}
+	go g.RunFreezeWatch(watchCtx)
 	return g, lf, nil
 }

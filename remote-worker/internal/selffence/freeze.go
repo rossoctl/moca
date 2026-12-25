@@ -24,6 +24,10 @@ import (
 // fencing then costs availability, never safety. The bound costs safety only up to itself: a
 // freeze of at most FreezeBound goes unseen and delays the worker's timers by that much, which
 // the takeover's margin carries (D7).
+//
+// Known limit (plan 4b S3): it sees only this process frozen. A worker alone stopped (SIGSTOP, a
+// debugger) leaves its VMs writing through the host's live Ceph session; never stop or attach to a
+// shared worker. Detecting that from the agent is plan 4c's.
 const (
 	FreezeTick  = time.Second
 	FreezeBound = 5 * time.Second
@@ -39,6 +43,7 @@ type freezeState struct {
 	last     time.Duration // the boottime of the last tick
 	found    bool          // a freeze was found (latched)
 	at       time.Duration // the boottime of the latest finding
+	gap      time.Duration // the gap found then
 	from     time.Duration // the last tick of the gap found at at, so one gap is noted once
 	frozen   chan struct{} // closed when the first freeze is found
 	close    sync.Once
@@ -66,6 +71,9 @@ func (g *Guard) RunFreezeWatch(ctx context.Context) {
 		case <-real:
 		}
 		if gap, frozen := g.tick(); frozen {
+			if g.beforeFrozenFence != nil {
+				g.beforeFrozenFence()
+			}
 			g.fenceOnce(Trigger{Kind: Frozen, Detail: frozenDetail(gap)})
 		}
 		if g.ticked != nil {
@@ -98,7 +106,7 @@ func (g *Guard) pendingGap(now time.Duration) (time.Duration, bool) {
 	}
 	if !g.fz.found || g.fz.from != g.fz.last {
 		g.lost.Store(true)
-		g.fz.found, g.fz.at, g.fz.from = true, now, g.fz.last
+		g.fz.found, g.fz.at, g.fz.gap, g.fz.from = true, now, gap, g.fz.last
 		g.fz.close.Do(func() { close(g.fz.frozen) })
 	}
 	return gap, true

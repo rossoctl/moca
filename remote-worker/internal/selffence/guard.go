@@ -98,6 +98,9 @@ type Guard struct {
 	fz freezeState // the freeze watch's (freeze.go)
 	// ticked, nil outside tests, is called once each tick has been handled (its fence included).
 	ticked func()
+	// beforeFrozenFence, nil outside tests, runs after a tick found a freeze and moved last on,
+	// before its fenceOnce: where another trigger can win the fence.
+	beforeFrozenFence func()
 
 	mu       sync.Mutex
 	attached bool   // Attached was called since start
@@ -198,6 +201,11 @@ func (g *Guard) fenceOnce(tr Trigger) {
 	g.fz.mu.Lock()
 	now := g.cfg.Boottime()
 	gap, found := g.pendingGap(now)
+	if !found && g.fz.found {
+		// Found before, by a tick that has moved last on but not yet reached this fence (it lost the
+		// race to this trigger), or by a Healthy read: the freeze still decides the fence.
+		gap, found = g.fz.gap, true
+	}
 	g.fz.mu.Unlock()
 	if found && tr.Kind != Frozen {
 		tr = Trigger{Kind: Frozen, Detail: frozenDetail(gap) + "; found when " + tr.String() + " fired"}

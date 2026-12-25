@@ -238,3 +238,30 @@ func TestFrozenKindString(t *testing.T) {
 		t.Fatalf("String() = %q", s)
 	}
 }
+
+// S1: the watch's tick has found a gap and moved last on, and before its fenceOnce runs, an
+// overdue trigger wins the fence. The clock shows no gap any more, but the freeze was found: the
+// fence is still Frozen (no flush), naming the freeze.
+func TestTickRacingATriggerKeepsTheFrozenKind(t *testing.T) {
+	for _, name := range []string{"T_self", "storage lost"} {
+		r := newFreezeRig(t)
+		r.g.Attached()
+		r.g.Detached()
+		tm := <-r.timer.armed
+		r.g.beforeFrozenFence = func() {
+			if name == "T_self" {
+				tm.fire()
+			} else {
+				r.g.StorageLost("fsync /w/workspace.img: timeout after 30s")
+			}
+		}
+		r.clk.advance(time.Minute)
+		r.tick()
+		if k := r.fs.kinds(); len(k) != 1 || k[0] != Frozen {
+			t.Fatalf("%s winning the race with the tick's fence: kinds %v, want [Frozen]", name, k)
+		}
+		if d := r.fs.got()[0]; !strings.Contains(d, "1m0s") {
+			t.Fatalf("%s: detail %q does not name the freeze", name, d)
+		}
+	}
+}

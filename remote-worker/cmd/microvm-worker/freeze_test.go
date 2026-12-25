@@ -223,12 +223,14 @@ func TestStartSharedRunsTheFreezeWatch(t *testing.T) {
 	procMountinfo = mi
 	t.Cleanup(func() { procMountinfo = prev })
 	clk := newReadClock()
+	watchCtx, stopWatch := context.WithCancel(context.Background())
 	sh := sharedSettings{Shared: true, SelfFenceAfter: time.Hour, ProbeEvery: time.Hour, StateDir: state, WorkerID: "w1",
-		boottime: clk.now, freezeTicks: make(chan struct{})}
+		boottime: clk.now, freezeTicks: make(chan struct{}), freezeCtx: watchCtx}
 	ctx, cancel := context.WithCancel(context.Background())
 	// Before the temporary directories go: the probe loop writes under root until it has stopped.
 	t.Cleanup(func() {
 		cancel()
+		stopWatch()
 		testwait.PollUntil(t, "startShared's probe loop and freeze watch to stop", func() bool {
 			return testwait.GoroutinesIn("(*Guard).RunProbes")+testwait.GoroutinesIn("(*Guard).runProbe")+
 				testwait.GoroutinesIn("(*Guard).RunFreezeWatch") == 0
@@ -256,5 +258,114 @@ func TestStartSharedRunsTheFreezeWatch(t *testing.T) {
 	case <-o.frozen:
 	default:
 		t.Fatal("the fence does not hold the guard's Frozen()")
+	}
+}
+
+// N1: a fence that starts once a freeze is known begins no flush: no Close, no syncfs, and no
+// fenceCloseBound armed for either; it cuts at once.
+func TestFenceBeginsNoFlushOnceFrozen(t *testing.T) {
+	r := newFenceRig(t)
+	var synced atomic.Bool
+	syncfs = func(string) error { synced.Store(true); return nil }
+	fr := make(chan struct{})
+	close(fr)
+	o := r.ops("/srv/cx/workspaces/w1", true)
+	o.frozen = fr
+	fence(r.p, o)(relayLost)
+	if c := testwait.Recv(t, r.exited, "the fence's exit"); c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	for i := range r.a.count() {
+		if d := r.a.timer(i).d; d == fenceCloseBound {
+			t.Fatal("a flush step was started (its fenceCloseBound armed) once the freeze was known")
+		}
+	}
+	if got := r.p.callList(); slices.Contains(got, "close") || synced.Load() {
+		t.Fatalf("calls = %q (syncfs %v): a flush ran once the freeze was known", got, synced.Load())
+	}
+}
+
+// N2: wired, a real guard: a relay-loss fence's syncfs held while the host freezes; at the thaw
+// syncfs returns OK before any tick. The fence's FrozenSince reads the clock: the loss is latched
+// and the fence cuts and exits 76.
+func TestWiredFreezeDuringSyncfsLatchesAndExits76(t *testing.T) {
+	r, g, _, clk, _ := freezeWired(t)
+	hold, inSync := make(chan struct{}), make(chan struct{})
+	syncfs = func(string) error { close(inSync); <-hold; return nil }
+	g.Attached()
+	detach(context.Background(), g)
+	<-r.a.armed
+	r.a.fire(0) // T_self, on time: a relay loss
+	testwait.Recv(t, inSync, "the fence's syncfs")
+	clk.advance(time.Minute) // frozen in syncfs, thawed; no tick yet
+	close(hold)
+	if c := testwait.Recv(t, r.exited, "the fence's exit"); c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if g.Healthy() {
+		t.Fatal("the freeze during syncfs did not latch the loss")
+	}
+	if got := r.p.callList(); !slices.Contains(got, "cut /srv/cx") {
+		t.Fatalf("calls = %q, want the cut", got)
+	}
+}
+
+// S2: the freeze watch outlives ctx (SIGTERM): a graceful drain that runs past the bound, its
+// ticks on time, stays healthy, and a freeze during the drain is still fenced: gate closed, the
+// request filed, exit 76.
+func TestStartSharedWatchOutlivesTheDrain(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "ok"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mi := filepath.Join(t.TempDir(), "mountinfo")
+	// ext4: not cuttable, so the test never unmounts anything.
+	if err := os.WriteFile(mi, []byte("36 1 0:47 / "+root+" rw - ext4 /dev/vdb rw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := procMountinfo
+	procMountinfo = mi
+	t.Cleanup(func() { procMountinfo = prev })
+	clk, ticks, exited := newReadClock(), make(chan struct{}), make(chan int, 1)
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	sh := sharedSettings{Shared: true, SelfFenceAfter: time.Hour, ProbeEvery: time.Hour, StateDir: state, WorkerID: "w1",
+		boottime: clk.now, freezeTicks: ticks, freezeCtx: watchCtx, exit: func(c int) { exited <- c }}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		stopWatch()
+		testwait.PollUntil(t, "startShared's probe loop and freeze watch to stop", func() bool {
+			return testwait.GoroutinesIn("(*Guard).RunProbes")+testwait.GoroutinesIn("(*Guard).runProbe")+
+				testwait.GoroutinesIn("(*Guard).RunFreezeWatch") == 0
+		})
+	})
+	g, _, err := startShared(ctx, sh, root, t.TempDir(), "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testwait.Recv(t, clk.reads, "the freeze watch's first clock read")
+	cancel() // SIGTERM: the drain begins
+	for range 10 {
+		clk.advance(selffence.FreezeTick)
+		ticks <- struct{}{}
+		testwait.Recv(t, clk.reads, "the tick's clock read")
+	}
+	if !g.Healthy() {
+		t.Fatal("10 s into a drain with its ticks on time, Healthy is false: the watch stopped at ctx")
+	}
+	clk.advance(time.Minute) // frozen during the drain
+	ticks <- struct{}{}
+	if c := testwait.Recv(t, exited, "the frozen fence's exit during the drain"); c != fenceRecoverExitCode {
+		t.Fatalf("exit(%d), want %d", c, fenceRecoverExitCode)
+	}
+	if _, err := os.Stat(filepath.Join(state, "recover-w1")); err != nil {
+		t.Fatalf("no recovery request: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "ok")); err == nil {
+		t.Fatal("the frozen fence left the host's ok")
 	}
 }
