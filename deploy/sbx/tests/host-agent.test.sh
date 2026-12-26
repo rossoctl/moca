@@ -3524,7 +3524,7 @@ dr_setup() { # dr_setup: WD a shared worker, running, its cgroups empty, no drai
   dr_answer
 }
 dr_run() { : >"$TMP/state/worker-reports"; rm -f "$TMP/state/ctl-calls" "$TMP/state/drain-calls"; SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$DSH" wo; }
-dreports() { jq -cs --arg h "${1:-$HD}" 'map(select(.buildId == $h))' "$TMP/state/worker-reports"; }
+dreports() { jq -cs --arg h "$HD" 'map(select(.buildId == $h))' "$TMP/state/worker-reports"; }
 ctl() { [[ ! -f "$TMP/state/ctl-calls" ]] || tr '\n' '|' <"$TMP/state/ctl-calls"; }
 said() { grep -c "\"agent\":\"$1\"" "$TMP/out" || true; }
 DRAINING='{"state":"draining","since":1000,"inFlight":1,"leaseVMs":2}'
