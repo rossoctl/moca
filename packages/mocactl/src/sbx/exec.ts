@@ -23,7 +23,7 @@ import type { SandboxApiClient, SbxToken } from './api.js';
 import { failed, type ExecRecordTarget, type SbxCtx } from './commands.js';
 import { sleep as timerSleep } from '../core/time.js';
 import { recordCall } from './recorder.js';
-import { whyUnavailable } from './unavailable.js';
+import { takeoverText, whyUnavailable } from './unavailable.js';
 
 /**
  * A connection's lease calls (spec §8.3), as `SandboxExecConn` has them: an abort of `signal`
@@ -145,8 +145,8 @@ export function grantOf(t: SbxToken): SandboxTokenGrant {
 
 /** How long a token mint waits for the template's worker (template auto-install spec §7.4). */
 export const MINT_WAIT_MS = 10 * 60_000;
-/** A mint's wait with no Retry-After. */
-const MINT_RETRY_DEFAULT_S = 30;
+/** A wait's length with no Retry-After, s: the mint's, the create's and the activation's. */
+const RETRY_DEFAULT_S = 30;
 /**
  * The mint's refusals that are a wait (§7.4): the control plane took a first-use lease and the
  * worker is starting (`template_not_active`), or a personal lease is waiting for room
@@ -155,59 +155,51 @@ const MINT_RETRY_DEFAULT_S = 30;
 const MINT_WAITS: ReadonlySet<string> = new Set(['template_not_active', 'no_active_slot']);
 
 /**
- * A mint refusal the wait takes (§7.4): MINT_WAITS' 409s, and `503 host_unavailable`, a build whose
- * host is lost waiting for another host to take it over (host failover §6.4). Any other 503 is not.
+ * `503 host_unavailable`: a build whose host is lost, waiting for another host to take it over
+ * (host failover §6.4), or being drained, its move due (plan 4c D7). The mint, the create and the
+ * activation wait on it; any other 503 is not a wait.
  */
-const mintWaits = (err: unknown): err is ApiError =>
-  err instanceof ApiError &&
-  ((err.status === 409 && MINT_WAITS.has(err.code)) ||
-    (err.status === 503 && err.code === 'host_unavailable'));
+export const hostUnavailableWaits = (err: unknown): boolean =>
+  err instanceof ApiError && err.status === 503 && err.code === 'host_unavailable';
 
-/** Why no other host can take a build over: `host_unavailable`'s `stuck`, in words. */
-const STUCK: Record<string, string> = {
-  no_failover_target: 'no other host holds a verified copy',
-  no_report: 'no host has reported its fence terms',
-  incomplete: "a host's fence report is incomplete",
-  blocklist_off: "a host reports CephFS's blocklist on session timeout off",
-  fsync_not_below_timeout: "a host's fsync bound is not below its CephFS session timeout",
-  relay_too_old:
-    "the build's record shows no live write from a relay at this release since it was written (most likely an un-upgraded relay: upgrade it first)",
-  target_shared_root_not_ok:
-    'every other host holding a verified copy reports its shared root not ok (stale, unreachable, recovering or unknown)',
-};
+/** A mint refusal the wait takes (§7.4): MINT_WAITS' 409s, and `503 host_unavailable`. */
+const mintWaits = (err: unknown): err is ApiError =>
+  (err instanceof ApiError && err.status === 409 && MINT_WAITS.has(err.code)) ||
+  hostUnavailableWaits(err);
+
+/** One wait after a refusal, ms: its Retry-After (at least 1 s, default 30), within `leftMs`. */
+export const retryWaitMs = (err: ApiError, leftMs: number): number =>
+  Math.min(Math.max(1, err.retryAfterS ?? RETRY_DEFAULT_S) * 1000, leftMs);
 
 /**
- * The line for `503 host_unavailable`, on each wait and on giving up: the expected takeover time
- * (`until`, epoch s), or that it is overdue once passed (the move lands at the sweep's next tick),
- * or why no other host can take the build over (`stuck`).
+ * The line for `503 host_unavailable`, on each wait and on giving up (takeoverText): drained, the
+ * move due by `until` or overdue; lost, the takeover due at `until` or overdue; or why no other
+ * host can take the build over (`stuck`). `subject` names the host (default the sandbox's).
  */
-function hostUnavailableText(err: ApiError, nowMs: number): string {
-  const head = "the sandbox's host is unavailable";
-  if (err.until !== undefined) {
-    const at = new Date(err.until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    return err.until * 1000 > nowMs
-      ? `${head}; another host is due to take it over at ${at}`
-      : `${head}; its takeover by another host, due at ${at}, is overdue`;
-  }
-  if (err.stuck === undefined) return head;
-  return `${head}, and no other host can take it over yet: ${STUCK[err.stuck] ?? err.stuck}`;
+export function hostUnavailableText(
+  err: ApiError,
+  nowMs: number,
+  subject = "the sandbox's host",
+): string {
+  return takeoverText(err, nowMs, subject);
 }
 
 /** A host_unavailable given up on after the wait: its own line, not the server's "retry after". */
-const gaveUp = (err: ApiError, nowMs: number): ApiError =>
+export const gaveUp = (err: ApiError, nowMs: number, subject?: string): ApiError =>
   err.code !== 'host_unavailable'
     ? err
     : new ApiError(
         err.source,
         err.status,
         err.code,
-        hostUnavailableText(err, nowMs),
+        hostUnavailableText(err, nowMs, subject),
         err.retryAfterS,
         err.causeCode,
         err.reason,
         {
           ...(err.until !== undefined ? { until: err.until } : {}),
           ...(err.stuck !== undefined ? { stuck: err.stuck } : {}),
+          ...(err.draining ? { draining: true } : {}),
         },
       );
 
@@ -325,7 +317,7 @@ export function sandboxTokenFn(
         if (!mintWaits(err)) throw err;
         const left = budget - Math.max(slept, now() - start);
         if (left <= 0) throw slept > 0 ? gaveUp(err, now()) : err;
-        const waitMs = Math.min(Math.max(1, err.retryAfterS ?? MINT_RETRY_DEFAULT_S) * 1000, left);
+        const waitMs = retryWaitMs(err, left);
         if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err, now()), waitMs);
         else {
           // The why beside the message: memory short, stopped for a system-wide template (§7.4).

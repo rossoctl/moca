@@ -29,6 +29,8 @@ export class ApiError extends Error {
   readonly until?: number;
   /** `host_unavailable`: why no other host can take the build over (a fence refusal, or no target). */
   readonly stuck?: string;
+  /** `host_unavailable` (plan 4c D7): the build's host is being drained, and it moves by `until`. */
+  readonly draining?: true;
   constructor(
     readonly source: ErrorSource,
     readonly status: number,
@@ -50,6 +52,7 @@ export class ApiError extends Error {
     if (details.limitMib !== undefined) this.limitMib = details.limitMib;
     if (details.until !== undefined) this.until = details.until;
     if (details.stuck !== undefined) this.stuck = details.stuck;
+    if (details.draining) this.draining = true;
   }
 }
 
@@ -62,6 +65,7 @@ export interface ApiErrorDetails {
   limitMib?: number;
   until?: number;
   stuck?: string;
+  draining?: boolean;
 }
 
 /** One entry of a memory refusal's `heldBy`: a charged template and its cost. */
@@ -98,6 +102,7 @@ export async function errorFromResponse(source: ErrorSource, res: Response): Pro
     if (typeof body.limitMib === 'number') details.limitMib = body.limitMib;
     if (Number.isSafeInteger(body.until)) details.until = body.until as number;
     if (typeof body.stuck === 'string') details.stuck = body.stuck;
+    if (body.draining === true) details.draining = true;
     if (Array.isArray(body.heldBy)) {
       details.heldBy = body.heldBy.flatMap((h: unknown) => {
         const x = h as Record<string, unknown> | null;

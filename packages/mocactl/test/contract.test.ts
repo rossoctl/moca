@@ -7,6 +7,7 @@ import { KNOWN_FRAME_TYPES } from '../src/api/frames.js';
 import { readSse, toFrame } from '../src/api/sse-parser.js';
 import { json, scriptedFetch } from './helpers/fake-fetch.js';
 import { streamOf } from './helpers/sse.js';
+import { DRAIN_HOLD, STUCK } from '../src/sbx/unavailable.js';
 
 const root = new URL('../../../', import.meta.url);
 const openapi = parse(readFileSync(new URL('docs/api/openapi.yaml', root), 'utf8')) as {
@@ -168,6 +169,11 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
       'handle',
       'status',
       'readiness',
+      // `templates activate --wait` says the takeover while it waits (host failover §6.4, §6.5).
+      'readinessReason',
+      'takeoverAt',
+      'takeoverStuck',
+      'takeoverDraining',
       'capacity',
       'heldBy',
       'shared',
@@ -531,6 +537,24 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
   it('the error body holds the fields a template refusal is read by', () => {
     const e = resolveSchema(openapi.components.schemas.Error);
     for (const f of ['rule', 'quota']) expect(Object.keys(e.properties)).toContain(f);
+  });
+
+  it("host_unavailable's body holds what the waits say, and every stuck reason has words", () => {
+    const e = resolveSchema(openapi.components.schemas.Error);
+    for (const f of ['until', 'stuck', 'draining']) expect(Object.keys(e.properties)).toContain(f);
+    for (const k of e.properties.stuck.enum as string[]) expect(STUCK[k], k).toBeDefined();
+    const b = resolveSchema(openapi.components.schemas.TemplateBuild);
+    for (const k of b.properties.takeoverStuck.enum as string[]) expect(STUCK[k], k).toBeDefined();
+  });
+
+  it("every drain hold a release_refused names has words (the operator view's why)", () => {
+    const refused = openapi.paths['/v1/hosts/{host}/workers/report'].post.responses['409'].content[
+      'application/json'
+    ].schema.allOf[1].properties.reason.enum as string[];
+    // The refusals that are not holds: the release itself was not the one to make.
+    const notHolds = ['not_draining', 'host_silent', 'live', 'stale', 'missing'];
+    for (const k of refused.filter((r) => !notHolds.includes(r)))
+      expect(DRAIN_HOLD[k], k).toBeDefined();
   });
 
   it('the policy holds the fields sbx policy prints and the dry run reads', () => {

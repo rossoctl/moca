@@ -263,6 +263,15 @@ export interface SbxBuild {
   /** Present only with readiness `unavailable`: why it is not placed. */
   readinessReason?: SbxReadinessReason;
   /**
+   * With `readinessReason: host_unavailable` (host failover §6.4): when another host is due to take
+   * it over, or (with `takeoverDraining`, plan 4c D7) when its drained host's move is due, epoch s.
+   */
+  takeoverAt?: number;
+  /** With `host_unavailable`: why no other host can take it over, or `drain_overdue`. */
+  takeoverStuck?: string;
+  /** With `host_unavailable`: its host is being drained, and it moves by `takeoverAt`. */
+  takeoverDraining?: boolean;
+  /**
    * Only on a `queued` build that no host could claim now (#1142): no host configured, none fresh,
    * every one below its disk floor, or every one busy. Absent from an older control plane.
    */

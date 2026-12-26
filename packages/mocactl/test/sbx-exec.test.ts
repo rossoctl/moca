@@ -31,7 +31,8 @@ import { ApiError } from '../src/api/errors.js';
 import { DEFAULT_CONFIG, saveAuth, saveConfig } from '../src/config.js';
 import { SandboxApiClient, type SbxToken } from '../src/sbx/api.js';
 import { sbxMain, sbxPaths } from '../src/sbx/cli.js';
-import { jwtMode, sandboxTokenFn, type ExecFactory } from '../src/sbx/exec.js';
+import { hostUnavailableText, jwtMode, sandboxTokenFn, type ExecFactory } from '../src/sbx/exec.js';
+import { DRAIN_HOLD, STUCK, takeoverText } from '../src/sbx/unavailable.js';
 import { busyRetries } from '../src/sbx/run.js';
 import { readImages } from '../src/sbx/mcp.js';
 import { readRecords, recordCall } from '../src/sbx/recorder.js';
@@ -2586,5 +2587,88 @@ describe('the flight recorder, format 2 (TRAJECTORY-JOINER §9)', () => {
     });
     // The server's own Execs are on its call lines only: no separate exec lines.
     expect(recs.filter((r) => r.event === 'exec')).toEqual([]);
+  });
+});
+
+describe('host_unavailable in words (host failover §6.4, §6.5)', () => {
+  const at = 1_800_000_600; // 2027-01-15T08:10:00Z
+  const AT = new Date(at * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const before = (at - 60) * 1000;
+  const after = (at + 60) * 1000;
+  const lost = (d: { until?: number; stuck?: string; draining?: boolean }) =>
+    new ApiError(
+      'control-plane',
+      503,
+      'host_unavailable',
+      'server words',
+      5,
+      undefined,
+      'host_unavailable',
+      d,
+    );
+
+  it('a drain: the move is due by until, and overdue past it or once the server says drain_overdue', () => {
+    expect(hostUnavailableText(lost({ draining: true, until: at }), before)).toBe(
+      `the sandbox's host is being drained for maintenance; it moves to another host by ${AT}`,
+    );
+    expect(hostUnavailableText(lost({ draining: true, until: at }), after)).toBe(
+      `the sandbox's host is being drained for maintenance; its move, due at ${AT}, is overdue`,
+    );
+    // The server's clock said overdue first: its word wins over ours.
+    expect(
+      hostUnavailableText(lost({ draining: true, until: at, stuck: 'drain_overdue' }), before),
+    ).toBe(
+      `the sandbox's host is being drained for maintenance; its move, due at ${AT}, is overdue`,
+    );
+    // Never "another host is due to take it over": that is the crash takeover's promise.
+    expect(hostUnavailableText(lost({ draining: true, until: at }), before)).not.toContain(
+      'take it over',
+    );
+  });
+
+  it('a crash takeover keeps its wording; a stuck one says why through the moved map', () => {
+    expect(hostUnavailableText(lost({ until: at }), before)).toBe(
+      `the sandbox's host is unavailable; another host is due to take it over at ${AT}`,
+    );
+    expect(hostUnavailableText(lost({ until: at }), after)).toBe(
+      `the sandbox's host is unavailable; its takeover by another host, due at ${AT}, is overdue`,
+    );
+    expect(hostUnavailableText(lost({ stuck: 'incomplete' }), before)).toBe(
+      `the sandbox's host is unavailable, and no other host can take it over yet: ${STUCK.incomplete}`,
+    );
+    expect(STUCK.incomplete).toBe("a host's fence report is incomplete");
+    expect(hostUnavailableText(lost({ stuck: 'drain_overdue' }), before)).toBe(
+      `the sandbox's host is unavailable, and no other host can take it over yet: ${STUCK.drain_overdue}`,
+    );
+    expect(hostUnavailableText(lost({}), before)).toBe("the sandbox's host is unavailable");
+  });
+
+  it('a build reads the same, from its readiness fields, about its host', () => {
+    expect(takeoverText({ until: at, draining: true }, before, 'its host')).toBe(
+      `its host is being drained for maintenance; it moves to another host by ${AT}`,
+    );
+    // A reason this mocactl does not know is named as sent.
+    expect(takeoverText({ stuck: 'some_new_reason' }, before, 'its host')).toBe(
+      `its host is unavailable, and no other host can take it over yet: some_new_reason`,
+    );
+  });
+
+  it('words every drain hold, for the operator view', () => {
+    for (const k of [
+      'failover_off',
+      'worker_tokens_off',
+      'static_worker',
+      'relay_unchecked',
+      'drain_failed',
+      'not_shared',
+      'agent_too_old',
+      'shared_root_not_ok',
+      'no_failover_target',
+      'target_shared_root_not_ok',
+      'worker_shared',
+    ])
+      expect(DRAIN_HOLD[k], k).toMatch(/^[a-z].{10,}/);
+    expect(DRAIN_HOLD.no_failover_target).toBe(STUCK.no_failover_target);
+    expect(DRAIN_HOLD.target_shared_root_not_ok).toBe(STUCK.target_shared_root_not_ok);
   });
 });
