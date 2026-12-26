@@ -2569,6 +2569,17 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(ids((await wanted(d, 'host-2')).run).sort()).toEqual([HASH, OTHER].sort());
     });
 
+    it("a failed provenance write after the move still clears every build's drain state", async () => {
+      const { d } = await twins();
+      d.failover = new FailoverMemory();
+      await wanted(d, 'host-1');
+      expect(d.failover.state(OTHER)?.kind).toBe('drain');
+      vi.spyOn(d.provenance!, 'append').mockRejectedValueOnce(new Error('EIO'));
+      await released(d).catch(() => undefined);
+      expect(d.failover.state(HASH)).toBeUndefined();
+      expect(d.failover.state(OTHER)).toBeUndefined();
+    });
+
     it('a control-plane restart between the two reports: the second still answers stale', async () => {
       const { d, owners } = await twins();
       await wanted(d, 'host-1');
