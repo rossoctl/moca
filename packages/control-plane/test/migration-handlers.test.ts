@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryBuildOwners } from '../src/build-owner.js';
 import { FailoverMemory } from '../src/failover.js';
+import { HostLimitsStore } from '../src/host-limits.js';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, wantedVersion, workerIdOf } from '../src/host-handlers.js';
 import { resumeMigrations } from '../src/migration-handlers.js';
@@ -1069,5 +1070,35 @@ describe("a create on a done migration's old build goes to the replica set (revi
     await report(d, { event: 'migrated', worker: OLD, undo: true });
     const r = await create(d);
     expect((await rec(d, (r.body as Body).id))!.worker).toBe(OLD);
+  });
+});
+
+describe('a drain of the host, or a move of the target, waits for an open migration (review S3)', () => {
+  it('refused 409 migration_open while open; the other host drains; once done, both go ahead', async () => {
+    const { d, dir, provenance } = await world();
+    d.hostLimits = new HostLimitsStore({ dir, provenance });
+    const drain = (host: string) =>
+      HANDLERS.putHostDrain!(
+        ctx({ principal: admin, params: { host }, body: { graceSeconds: 60 } }),
+        d,
+      );
+    const move = (build: string) =>
+      HANDLERS.putBuildMove!(ctx({ principal: admin, params: { build }, body: {} }), d);
+    await start(d, { worker: OLD });
+    expect(await refusal(drain('host-a'))).toBe('migration_open');
+    expect(d.hosts!.drain('host-a')).toBeUndefined();
+    await expect(move(H0)).rejects.toMatchObject({
+      code: 'move_refused',
+      extra: { reason: 'migration_open' },
+    });
+    expect(d.hosts!.move(H0)).toBeUndefined();
+    // Another host's drain is not this migration's business.
+    expect((await drain('host-b')).status).toBe(200);
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    // Done: no longer open. (The move's own checks then apply: host-b drains, so it is refused
+    // for that, not for the migration.)
+    const after = await move(H0).catch((e: Body) => e.extra?.reason);
+    expect(after).not.toBe('migration_open');
+    expect((await drain('host-a')).status).toBe(200);
   });
 });

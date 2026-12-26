@@ -913,7 +913,8 @@ export function drainDecisionsFor(
  * owner that drains (`draining`: its drain moves the build) or that this process has not heard
  * within HOST_SILENT_S (`host_silent`: a silent host's builds follow the crash path); a `to` that is
  * not a target of the build's worker (`to_not_target`), or that differs from another live request's
- * on the same worker, which moves as one unit to one target (`to_conflict`); or any drain hold (DRAIN_HOLDS), as a
+ * on the same worker, which moves as one unit to one target (`to_conflict`); an open migration's
+ * target (`migration_open`, plan 5 Task 8 review S3); or any drain hold (DRAIN_HOLDS), as a
  * draining host's build would be held now.
  */
 export const MOVE_REFUSALS = [
@@ -923,6 +924,9 @@ export const MOVE_REFUSALS = [
   'host_silent',
   'to_not_target',
   'to_conflict',
+  // The build is an open migration's target (plan 5, Task 8 review S3): its owner is taking an old
+  // worker's keys, and a move would make the migration stale.
+  'migration_open',
   ...DRAIN_HOLDS,
 ] as const;
 export type MoveRefusal = (typeof MOVE_REFUSALS)[number];

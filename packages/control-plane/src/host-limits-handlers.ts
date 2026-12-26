@@ -1,4 +1,5 @@
 import { CpError } from './errors.js';
+import { isOpen } from './migrations.js';
 import { auditBestEffort, isAdmin, requireEnrolledPrincipal, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import type { BuildOwner } from './build-owner.js';
@@ -161,6 +162,18 @@ async function changeDrain(
       'not_found',
       `host '${id}' is not a configured template host (SH_TEMPLATE_HOSTS)`,
     );
+  // A migration open on the host (plan 5, Task 8 review S3): its target is owned here, and a drain
+  // would release it mid-move, making the migration stale. Wait for it, or cancel it.
+  const migrating = drain
+    ? deps.migrations?.all().find((m) => m.host === id && isOpen(m))
+    : undefined;
+  if (migrating)
+    throw new CpError(
+      'migration_refused',
+      `host ${id} is not drained: it migrates ${migrating.worker} (${migrating.state}); wait for it, or cancel it (POST /v1/admin/migrations/${migrating.worker}/cancel)`,
+      undefined,
+      { reason: 'migration_open' },
+    );
   const { record } = await s.changeDrain(
     id,
     drain,
@@ -255,6 +268,14 @@ async function putMove(
   const found = registeredBuild(docs, ref);
   if (!found) throw new CpError('not_found', `no registered build ${ref}`);
   const { b } = found;
+  // An open migration's target (plan 5, Task 8 review S3): a move would make the migration stale.
+  if (deps.migrations?.isTarget(b.buildId) === true)
+    throw new CpError(
+      'move_refused',
+      `build ${b.buildId} not moved: it is an open migration's target; wait for the migration`,
+      undefined,
+      { reason: 'migration_open' },
+    );
   const { owners, hosts } = await moveInputs(deps);
   const nowMs = deps.now();
   const o = owners.get(b.buildId);

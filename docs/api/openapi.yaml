@@ -2048,8 +2048,9 @@ components:
         `stale`. An agent's `migrated`: `stale` (the target's record moved since the migration
         began: move the files back), `host_silent`, `not_open` (not in the state the report is
         for), `superseded` (a report of an attempt the migration no longer is: do nothing for
-        it), and `migrate_failed`'s and the cancel's `moved` (the records are already being
-        rewritten: keep the files)
+        it), `migrate_failed`'s and the cancel's `moved` (the records are already being
+        rewritten: keep the files), and a host drain's `migration_open` (a migration of the host
+        is open)
       enum:
         [
           not_declared,
@@ -2073,6 +2074,7 @@ components:
           not_open,
           moved,
           superseded,
+          migration_open,
         ]
     Migration:
       type: object
@@ -5544,7 +5546,8 @@ paths:
             drain moves it), `host_silent` (this control plane has heard no inventory from its owner
             within the last 60 s, or none since it started: a silent owner's builds are left to the
             crash path), `to_not_target` (`to` is not a move target of its worker now),
-            `to_conflict` (another request on the same worker names another `to`), or a drain hold
+            `to_conflict` (another request on the same worker names another `to`),
+            `migration_open` (1.68.0: the build is an open migration's target), or a drain hold
             (`failover_off`, `worker_tokens_off`, `static_worker`, `relay_unchecked`, `not_shared`,
             `agent_too_old`, `shared_root_not_ok`, `no_failover_target`,
             `target_shared_root_not_ok`, `worker_shared`, `no_common_target`)
@@ -7548,6 +7551,13 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`not_found`: the host is not in SH_TEMPLATE_HOSTS'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            1.68.0, `migration_refused` with `reason: migration_open`: a migration of the host is
+            open (its target is owned there); wait for it, or cancel it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

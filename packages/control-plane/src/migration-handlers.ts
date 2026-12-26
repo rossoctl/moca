@@ -64,6 +64,8 @@ export const MIGRATION_REFUSALS = [
   'moved',
   // A report of an attempt the migration no longer is (review S4): change nothing for it.
   'superseded',
+  // A drain of a host an open migration's target is owned by (review S3): wait for it.
+  'migration_open',
 ] as const;
 export type MigrationRefusal = (typeof MIGRATION_REFUSALS)[number];
 
