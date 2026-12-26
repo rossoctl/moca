@@ -942,14 +942,23 @@ while IFS= read -r l; do jq -e . >/dev/null 2>&1 <<<"$l" || fail "an output line
 [[ -z "$(find "$SBX_SHARED_STATE" -name '.recover-*')" ]] || fail "the request's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
 ! grep -q '^mount \|^umount -l\|^systemctl\|^dd ' "$MOCK_LOG" || fail "the watch did more than its four steps: $(cat "$MOCK_LOG")"
 [[ ! -e "$MP" ]] || fail 'the watch created the mount point'
-pass 'watch: a shared worker stopped (T) for SBX_SHARED_STOPPED_S: the gate unlinked, its VMs and the worker killed, the mount cut in the background and a recovery requested, in that order; no mount read'
+[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 10))}" ]] || fail "the heartbeat is not the last pass's: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
+[[ -z "$(find "$SBX_SHARED_STATE" -name '.watch.beat*')" ]] || fail "the heartbeat's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
+pass 'watch: a shared worker stopped (T) for SBX_SHARED_STOPPED_S: the gate unlinked, its VMs and the worker killed, the mount cut in the background and a recovery requested, in that order; no mount read; the heartbeat is the last pass'"'"'s'
 
 # One tick short of the bound: nothing.
 wsetup
 pstate 41 T
 watch 10 || fail "watch exited $?"
 quiet 'stopped one tick short of the bound'
-pass 'watch: a stop one tick short of the bound is left alone'
+[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 9))}" ]] || fail "the heartbeat is not written on every pass: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
+rm -f "$SBX_SHARED_STATE/watch.beat"
+ln -s "$TMP/beat-sentinel" "$SBX_SHARED_STATE/watch.beat"
+at=$(($(cat "$MOCK_STATE/now-ds") / 10))
+watch 1 || fail "watch exited $?"
+[[ ! -e "$TMP/beat-sentinel" && ! -L "$SBX_SHARED_STATE/watch.beat" && "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$at}" ]] ||
+  fail "the heartbeat was written through its final name, not renamed into place"
+pass 'watch: a stop one tick short of the bound is left alone; the heartbeat (watch.beat) is written whole at the end of every pass'
 
 # A stop that ends before the bound: the count starts again at the next stop. SBX_SHARED_STOPPED_S=3:
 # T at ticks 1-3 (2 s), S at tick 4, T again from tick 5: by tick 7 it has been stopped 2 s.

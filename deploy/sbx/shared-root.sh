@@ -116,7 +116,9 @@
 # and no gated shared worker can be running (the gate is written after the marker). It acts whatever
 # the state (a recovery under way gains the kill), and its bound is SBX_SHARED_STOPPED_S + 2 (a tick of
 # lag, and a second for the kill and the cut's start): `watch --times`, which the agent reports as
-# fence.stopWatchS while sbx-shared-watch.service is active. Test seams: SBX_SHARED_WATCH_TICKS=N ends
+# fence.stopWatchS while sbx-shared-watch.service is active and the watch's heartbeat is fresh. The
+# heartbeat: at the end of every pass, $STATE/watch.beat ({"at":<epoch s>}, written whole and renamed),
+# so a watch wedged inside its loop stops proving it enforces the bound. Test seams: SBX_SHARED_WATCH_TICKS=N ends
 # it after N ticks; sleep and date on PATH; SBX_SYS_ROOT (/proc, /sys/fs/cgroup).
 #
 # SBX_SHARED_FSTAB (optional) names the operator's fstab file: mode 0600, owned by the running user
@@ -780,6 +782,9 @@ watch() {
     # A worker no longer shared (or gone) starts afresh if it comes back.
     for id in $tracked; do [[ "$seen" == *" $id "* ]] || unset "WS_$id" "WU_$id"; done
     tracked="$seen"
+    # The heartbeat, once the pass is done (the agent reads it: see the header).
+    printf '{"at":%s}\n' "$now" >"$STATE/.watch.beat.tmp"
+    mv -f "$STATE/.watch.beat.tmp" "$STATE/watch.beat"
     ticks=$((ticks + 1))
     [[ -z "$max" ]] || ((ticks < max)) || break
     sleep 1

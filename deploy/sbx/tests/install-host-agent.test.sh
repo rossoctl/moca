@@ -54,6 +54,13 @@ printf 'systemd-run %s\n' "$*" >>"$MOCK_LOG"
 [[ -z "${MOCK_SCOPE_REFUSED:-}" ]] || { echo 'Failed to start transient scope unit: Unit sbx.slice not found.' >&2; exit 1; }
 exit 0
 MOCK
+# date +%s: MOCK_NOW (the agent's clock, against which it reads the watch's heartbeat); anything
+# else the real date.
+cat >"$TMP/bin/date" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$*" == +%s ]]; then echo "$MOCK_NOW"; else exec /bin/date "$@"; fi
+MOCK
+export MOCK_NOW=1000000
 # The build's tools, on the unit's PATH (SBX_UNIT_PATH below): fakes, so a test can remove one.
 for t in podman go firecracker jailer curl flock; do
   [[ -f "$TMP/bin/$t" ]] || { printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/$t"; }
@@ -238,12 +245,13 @@ pass "a re-run keeps the operator's own lines and SBX_KERNEL, takes the bundle's
 cp "$E" "$TMP/env.saved"
 mkdir -p "$TMP/shared" "$TMP/shared-state"
 printf 'SBX_SHARED=%s\nSBX_SHARED_STATE=%s\nSBX_MOUNT_SCRIPT=%s\n' "$TMP/shared" "$TMP/shared-state" "$TMP/no-mount-script" >>"$E"
+printf '{"at":%s}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat" # the watch's heartbeat, fresh
 : >"$MOCK_LOG"
 install_agent "$b" --src "$CHECKOUT" || fail "a re-run with SBX_SHARED failed: $(cat "$TMP/out")"
 en="$({ grep -n '^systemctl enable sbx-shared-watch.service$' "$MOCK_LOG" || true; } | cut -d: -f1)"
 re="$({ grep -n '^systemctl restart sbx-shared-watch.service$' "$MOCK_LOG" || true; } | cut -d: -f1)"
 [[ -n "$en" && -n "$re" && "$en" -lt "$re" ]] || fail "the watch was not enabled, then restarted: $(grep shared-watch "$MOCK_LOG")"
-grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active' "$TMP/out" || fail "the install's check does not report the watch: $(cat "$TMP/out")"
+grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active and its heartbeat fresh' "$TMP/out" || fail "the install's check does not report the watch: $(cat "$TMP/out")"
 cp "$TMP/env.saved" "$E"
 : >"$MOCK_LOG"
 install_agent "$b" --src "$CHECKOUT" || fail "a re-run without SBX_SHARED failed: $(cat "$TMP/out")"
@@ -345,9 +353,17 @@ grep -q '^ok    shared root: ok since 5: the gate is open' "$TMP/out" || fail "o
 (cd "$TMP" && bash -c "PATH='$SBX_UNIT_PATH' SBX_ENV_DIR='$SBX_ENV_DIR' SBX_SRV='$SBX_SRV' '$SBX_LIBEXEC_DIR/sbx-host-agent.sh' --check") >"$TMP/out" 2>&1 ||
   fail "the installed agent's check failed: $(cat "$TMP/out")"
 grep -q '^ok    shared root: ok since 5' "$TMP/out" || fail "the installed agent did not read the installed script: $(cat "$TMP/out")"
-# The stopped-worker watch: its unit active, ok; not active, a FAIL (no stopWatchS: failover off).
+# The stopped-worker watch: its unit active with a heartbeat 0-5 s old, ok; active with a stale one
+# (a watch wedged in its loop) or none, and not active, a FAIL naming why (no stopWatchS: failover off).
 check || fail "an active watch failed the check: $(cat "$TMP/out")"
-grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active' "$TMP/out" || fail "an active watch is not reported: $(cat "$TMP/out")"
+grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active and its heartbeat fresh' "$TMP/out" || fail "an active watch is not reported: $(cat "$TMP/out")"
+for c in "$((MOCK_NOW - 6)):is 6 s old" 'none:no heartbeat at'; do
+  if [[ "${c%%:*}" == none ]]; then rm -f "$TMP/shared-state/watch.beat"; else printf '{"at":%s}\n' "${c%%:*}" >"$TMP/shared-state/watch.beat"; fi
+  rc=0; check || rc=$?
+  [[ "$rc" == 1 ]] && grep -q "^FAIL  stopped-worker watch: sbx-shared-watch.service is active but .*${c#*:}.*stopWatchS out" "$TMP/out" ||
+    fail "an active watch with the beat ${c%%:*} is not a FAIL naming it (rc $rc): $(cat "$TMP/out")"
+done
+printf '{"at":%s}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat"
 rc=0; MOCK_TIMERS_INACTIVE=1 check || rc=$?
 [[ "$rc" == 1 ]] && grep -q '^FAIL  stopped-worker watch: sbx-shared-watch.service is not active: .*stopWatchS' "$TMP/out" ||
   fail "a watch not active is not a FAIL (rc $rc): $(cat "$TMP/out")"
@@ -358,6 +374,7 @@ printf '{"since":7,"reason":"processes_left: sbx-worker@w.service"}\n' >"$TMP/sh
 rc=0; check || rc=$?
 [[ "$rc" == 1 ]] && grep -q '^FAIL  shared root: stale since 7 (processes_left: sbx-worker@w.service): .*a reboot' "$TMP/out" || fail "stale is not a FAIL (rc $rc): $(cat "$TMP/out")"
 rm -f "$TMP/shared-state/"*
+printf '{"at":%s}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat"
 printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER,noauto 0 0\n' "$TMP/shared" >"$TMP/shared.fstab"; chmod 600 "$TMP/shared.fstab"
 printf 'SBX_SHARED_FSTAB=%s\n' "$TMP/shared.fstab" >>"$E"
 check || fail "a good SBX_SHARED_FSTAB failed the check: $(cat "$TMP/out")"

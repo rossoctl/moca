@@ -366,8 +366,9 @@
 #                            stays stopped (SIGSTOP, a debugger, a frozen cgroup) before the
 #                            stopped-worker watch (sbx-shared-watch.service, plan 4c D11) cuts the
 #                            shared root under it; its bound, this plus 2, is the inventory's
-#                            fence.stopWatchS, sent only while that unit is active (fence_report).
-#                            --check fails while it is not: without it no build moves anywhere
+#                            fence.stopWatchS, sent only while that unit is active and its
+#                            heartbeat ($SBX_SHARED_STATE/watch.beat) at most 5 s old (watch_beat).
+#                            --check fails otherwise: without it no build moves anywhere
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -861,9 +862,9 @@ memory_report() {
 # whole numbers, such as an older worker's four without freezeS) leaves all five out, with an error
 # line naming its env file: no worker terms is no failover of this host. stopWatchS is the
 # stopped-worker watch's bound (plan 4c D11), from sbx-shared-root.sh watch --times, sent only while
-# sbx-shared-watch.service is active: a watch that is not running is left out with no error line (the
-# control plane then reads the fence incomplete, failover off); one that runs but cannot say, with
-# an error line.
+# sbx-shared-watch.service is active and its heartbeat fresh (watch_beat): a watch that is not
+# running is left out with no error line (the control plane then reads the fence incomplete, failover
+# off); one that runs with a stale or missing heartbeat, or cannot say, with an error line.
 fence_report() {
   local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
   local -a envs
@@ -900,10 +901,35 @@ fence_report() {
   fence_watch
 }
 
+# watch_beat: the stopped-worker watch's heartbeat (sbx-shared-root.sh writes
+# $SBX_SHARED_STATE/watch.beat, {"at":<epoch s>}, at the end of every 1 s pass) is at most
+# WATCH_BEAT_FRESH_S old by this host's clock; false, with BEAT_WHY, when it is missing, does not
+# parse, is older, or is from the future (the clock moved back: no proof either). 5 s: a pass is a
+# tick (1 s) and a few reads, so a live watch is never near it, even with four ticks lost to load;
+# and a watch that went quiet just under it leaves the bound at most stopWatchS + 5 (17 s at the
+# default, 37 at SBX_SHARED_STOPPED_S=30), still under T_flush (60 s), which the control plane's
+# max(flushS, stopWatchS) charges anyway: the takeover time it computes still holds.
+WATCH_BEAT_FRESH_S=5
+watch_beat() {
+  local f="${SBX_SHARED_STATE:-/run/sbx/shared}/watch.beat" at age
+  BEAT_WHY=''
+  if [[ ! -f "$f" ]]; then BEAT_WHY="no heartbeat at $f"; return 1; fi
+  at="$(jq -r '.at | numbers' "$f" 2>/dev/null)" || at=''
+  if [[ ! "$at" =~ ^[0-9]{1,12}$ ]]; then BEAT_WHY="its heartbeat $f does not parse"; return 1; fi
+  age=$(($(date +%s) - at))
+  if ((age < 0 || age > WATCH_BEAT_FRESH_S)); then
+    BEAT_WHY="its heartbeat $f is ${age} s old, not 0 to ${WATCH_BEAT_FRESH_S} s (the watch is wedged, or the clock moved)"
+    return 1
+  fi
+}
 # fence_watch: stopWatchS into FENCE (see fence_report).
 fence_watch() {
   local sc="$SBX_SHARED_ROOT_SCRIPT" out rc=0 t
   systemctl is-active --quiet "$SHARED_WATCH_UNIT" 2>/dev/null || return 0
+  if ! watch_beat; then
+    error "fence terms: $SHARED_WATCH_UNIT is active but $BEAT_WHY: the inventory's fence leaves stopWatchS out"
+    return 0
+  fi
   out="$(env SBX_SHARED="$SBX_SHARED" "$sc" watch --times </dev/null 2>"$WORK/watch-times.err")" || rc=$?
   if ((rc != 0)); then
     error "fence terms: sbx-shared-root.sh watch --times exited $rc ($(tail -n 1 "$WORK/watch-times.err" | cut -c 1-300)): the inventory's fence leaves stopWatchS out"
@@ -3134,7 +3160,11 @@ check_shared_root() {
   fi
   # The stopped-worker watch (plan 4c D11): without it the inventory's fence has no stopWatchS.
   if systemctl is-active --quiet "$SHARED_WATCH_UNIT" 2>/dev/null; then
-    check_ok "stopped-worker watch: $SHARED_WATCH_UNIT is active: the inventory's fence reports stopWatchS"
+    if watch_beat; then
+      check_ok "stopped-worker watch: $SHARED_WATCH_UNIT is active and its heartbeat fresh: the inventory's fence reports stopWatchS"
+    else
+      check_fail "stopped-worker watch: $SHARED_WATCH_UNIT is active but $BEAT_WHY: the inventory's fence leaves stopWatchS out, so no build moves anywhere (failover off); restart it (journalctl -u sbx-shared-watch -o cat)"
+    fi
   else
     check_fail "stopped-worker watch: $SHARED_WATCH_UNIT is not active: the inventory's fence leaves stopWatchS out, so the control plane reads the fence incomplete and moves no build anywhere (failover off); install-host.sh --host-agent starts it (journalctl -u sbx-shared-watch -o cat says why it stopped)"
   fi
