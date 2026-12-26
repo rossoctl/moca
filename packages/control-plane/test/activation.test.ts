@@ -548,7 +548,7 @@ describe('activation (§6.2-§6.3)', () => {
     await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1);
     await activate(d, 't1');
     expect((await activate(d, 't2').catch((x) => x)).message).toBe(
-      'every host holding this build is at its active limit with leased builds',
+      'every host holding this build is at its active limit with leased builds or builds kept active',
     );
   });
 

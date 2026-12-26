@@ -135,8 +135,9 @@ const STATUS: Record<CpErrorCode, number> = {
   template_exists: 409,
   // 422: a create the policy refuses at create (spec §8.1); `rule` names the gating rule.
   policy_refused: 422,
-  // 409: every host holding the build is at its active limit with leased builds (template lifecycle
-  // spec §6.3); Retry-After says when the earliest lease ends.
+  // 409: every host holding the build is at its active limit with leased builds or builds kept
+  // active (template lifecycle spec §6.3, host failover plan 5 D5); Retry-After says when the
+  // earliest lease ends.
   no_active_slot: 409,
   // 409: no host holds this build's snapshot, or the build is not registered (§3.3 `unavailable`).
   template_unavailable: 409,

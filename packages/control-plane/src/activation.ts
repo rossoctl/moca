@@ -346,29 +346,34 @@ export const endedWithWorker = (b: TemplateBuild): boolean =>
  * or that no tag names a member of a set made after it. So a set is wanted from its create (staged:
  * running, and attached once, before its tag moves) until a tag names a newer set, and a set a tag
  * names is wanted for as long as it does; a tag on a build with no index (the imported default
- * before the flip) supersedes no set. A set's age is its first member's queue time, any status,
- * so a replica added later (a larger `n`, a re-queue) does not make it newer. A personal
- * template's builds are never kept: its owner's leases and allowance decide (none can be replicas,
- * plan 5 Task 1).
+ * before the flip) supersedes no set. A set's age is its first build's queue time, of the builds
+ * whose use has not ended: a replica added later (a larger `n`, a re-queue after a failure or a
+ * T.unique clash) does not make it newer, and a set made again after its builds were retired (or
+ * rejected by an admin) is as new as its new builds, so a rollback set is staged again. Two sets of
+ * one age are ordered by that first build's handle. A personal template's builds are never kept:
+ * its owner's leases and allowance decide (none can be replicas, plan 5 Task 1).
  */
 export function keptActive(doc: TemplateDoc): Set<string> {
   const out = new Set<string>();
   if (isPersonal(doc)) return out;
-  const sets = new Map<string, { at: number; members: string[] }>();
+  const sets = new Map<string, { at: number; first: string; members: string[] }>();
   for (const b of doc.builds) {
-    if (b.replica === undefined) continue;
+    if (b.replica === undefined || b.status === 'retired' || rejectedByAdmin(b)) continue;
     const inputs = inputsKey(b);
     if (inputs === undefined) continue;
     const at = b.queuedAtMs ?? b.createdAt * 1000;
-    const s = sets.get(inputs) ?? { at, members: [] };
-    s.at = Math.min(s.at, at);
+    const first = b.handle ?? b.buildId;
+    const s = sets.get(inputs) ?? { at, first, members: [] };
+    if (at < s.at || (at === s.at && first < s.first)) Object.assign(s, { at, first });
     if (b.status === 'registered' && hostManaged(b)) s.members.push(b.buildId);
     sets.set(inputs, s);
   }
+  const after = (t: { at: number; first: string }, s: { at: number; first: string }) =>
+    t.at > s.at || (t.at === s.at && t.first > s.first);
   const tagged = new Set(Object.values(doc.tags));
   const named = [...sets.values()].filter((s) => s.members.some((id) => tagged.has(id)));
   for (const s of sets.values())
-    if (named.includes(s) || !named.some((t) => t.at > s.at))
+    if (named.includes(s) || !named.some((t) => after(t, s)))
       for (const id of s.members) out.add(id);
   return out;
 }

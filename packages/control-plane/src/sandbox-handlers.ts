@@ -963,7 +963,13 @@ function lastUsedAt(
  * relay holds its worker's presence record; `unknown` when presence cannot be read; `retired` for
  * a retired build (§5.1); null for any other build that is not registered.
  */
-function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: boolean) {
+function buildBody(
+  d: TemplateDoc,
+  b: TemplateBuild,
+  f: ReadinessFacts,
+  full: boolean,
+  kept: ReadonlySet<string> = keptActive(d),
+) {
   const shared = (b.status === 'retired' || rejectedByAdmin(b)) && f.shared(b);
   // A registered build orphaned on a lost host, waiting for a takeover (host failover §6.4):
   // `unavailable` with reason `host_unavailable`, whatever placement and presence still say, as
@@ -976,7 +982,7 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
         ? null
         : orphan
           ? 'unavailable'
-          : readinessOf(b, f.nowS, f.placement, f.attached, keptActive(d).has(b.buildId));
+          : readinessOf(b, f.nowS, f.placement, f.attached, kept.has(b.buildId));
   const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt, orphan);
   // Waiting for a start slot on its host (§6.5): present only on an `activating` build.
   const line = readiness === 'activating' ? f.queue?.byBuild.get(b.buildId) : undefined;
@@ -1083,7 +1089,9 @@ function templateKind(d: TemplateDoc): 'built-in' | 'system' | 'personal' {
 /** One template on the wire (openapi Template): today's three fields first, then its builds. */
 function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
   const def = resolveBuild(d, {});
-  const defBody = def ? buildBody(d, def, f, false) : null;
+  // Kept active (plan 5, D5): read once for the template, not once per build.
+  const kept = keptActive(d);
+  const defBody = def ? buildBody(d, def, f, false, kept) : null;
   return {
     id: d.id,
     description: d.description,
@@ -1107,7 +1115,7 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
     readiness: defBody?.readiness ?? null,
     ...(defBody?.readinessReason ? { readinessReason: defBody.readinessReason } : {}),
     tags: { ...d.tags },
-    builds: d.builds.map((b) => buildBody(d, b, f, full)),
+    builds: d.builds.map((b) => buildBody(d, b, f, full, kept)),
   };
 }
 
@@ -2380,15 +2388,19 @@ async function takeLeaseLocked(
   if (!queued && (why === 'no_slot' || why === 'memory' || displaces)) {
     // Retry-After: the soonest a slot (or the memory) on one of this build's holders can free, that
     // is the soonest another build placed on one of them loses its last live lease. Other hosts'
-    // builds, and other subjects' leases on a build that stays leased, free nothing here. 60 s when
-    // no leased build holds those slots (draining workers, whose end no lease tells).
+    // builds, other subjects' leases on a build that stays leased, and a build kept active (plan 5
+    // D5: no lease ends it) free nothing here. 60 s when no leased build holds those slots
+    // (draining workers, whose end no lease tells, and kept builds).
     // Held as placement judges it: by the build's pin, when it has one (heldBy).
     const holders = new Set(
       heldBy(hosts, target.buildId, pins.get(target.buildId)).map((h) => h.id),
     );
     const free = Math.min(
       ...trial
-        .flatMap((d) => d.builds)
+        .flatMap((d) => {
+          const kept = keptActive(d);
+          return d.builds.filter((x) => !kept.has(x.buildId));
+        })
         .filter((x) => x.buildId !== target.buildId && holders.has(pl.placed.get(x.buildId) ?? ''))
         .map((x) => Math.max(...liveLeases(x, nowS).map((l) => l.until)) - nowS),
     );
@@ -2401,7 +2413,7 @@ async function takeLeaseLocked(
         ? 'no host holding this build has the memory for its worker now (memory-aware placement)'
         : zero
           ? 'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it'
-          : 'every host holding this build is at its active limit with leased builds',
+          : 'every host holding this build is at its active limit with leased builds or builds kept active',
       undefined,
       why === 'memory'
         ? { readiness: 'unavailable', reason: 'memory' }
@@ -2673,17 +2685,22 @@ async function retireBuilds(
         // #909: a retire or a reject that ends the build `default` names moves `default` to the
         // newest registered build left (builds are newest first; createdAt orders them, the list
         // order breaks a tie), so a bare id keeps resolving. Newest registered, not newest active:
-        // active is per request (leases), so `default` would flap with it.
+        // active is per request (leases), so `default` would flap with it. A replica's tag moves to
+        // a member of its own set left, when one is (plan 5, D5): the newest build may be a staged
+        // set's, and naming it would supersede the set the tag named (keptActive).
         let tags = cur.tags;
         let tagsMeta = cur.tagsMeta;
         const def = Object.hasOwn(cur.tags, 'default') ? cur.tags.default : undefined;
-        if (def !== undefined && done.some((x) => x.buildId === def)) {
-          const next = cur.builds
-            .filter((x) => x.status === 'registered' && !done.includes(x) && x.buildId !== def)
-            .reduce<TemplateBuild | undefined>(
-              (a, x) => (a && a.createdAt >= x.createdAt ? a : x),
-              undefined,
-            );
+        const defBuild = done.find((x) => x.buildId === def);
+        if (def !== undefined && defBuild) {
+          const left = cur.builds.filter(
+            (x) => x.status === 'registered' && !done.includes(x) && x.buildId !== def,
+          );
+          const setOf = defBuild.replica === undefined ? undefined : inputsKey(defBuild);
+          const sameSet = left.filter((x) => x.replica !== undefined && inputsKey(x) === setOf);
+          const next = (setOf !== undefined && sameSet.length > 0 ? sameSet : left).reduce<
+            TemplateBuild | undefined
+          >((a, x) => (a && a.createdAt >= x.createdAt ? a : x), undefined);
           if (next) {
             const [rec] = await appendRecords(prov, [
               {
@@ -4082,7 +4099,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const p = requireReader(ctx, deps.config);
     const d = await visibleTemplate(deps, p, ctx.params.id ?? '');
     const live = await readinessFacts(deps);
-    return { status: 200, body: { builds: d.builds.map((b) => buildBody(d, b, live, true)) } };
+    const kept = keptActive(d);
+    return {
+      status: 200,
+      body: { builds: d.builds.map((b) => buildBody(d, b, live, true, kept)) },
+    };
   },
 
   getTemplateBuild: async (ctx, deps) => {

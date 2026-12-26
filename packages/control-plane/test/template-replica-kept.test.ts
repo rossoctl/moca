@@ -19,7 +19,7 @@ import {
 } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
-import { admin, alice, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import { admin, alice, bob, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 const hash = (c: string) => `sha256:${c.repeat(64)}`;
 type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -144,10 +144,57 @@ describe('keptActive and the wanted order (plan 5, D5)', () => {
     ];
     const next = [member('c', 0, { spec: 's2', atMs: 2000 })];
     expect(kept(docOf([...old, ...next], { default: hash('c') }))).toEqual([hash('c')]);
-    // ...and a member that failed or was retired counts toward the age but is never wanted.
+    // ...and a member that failed counts toward the age (a re-queue does not make a set newer);
+    // neither it nor a retired one is ever wanted.
     const aged = [member('g', 0, { atMs: 500, status: 'failed' }), member('h', 1, { atMs: 2500 })];
     expect(kept(docOf([...aged, ...next], { default: hash('c') }))).toEqual([hash('c')]);
     expect(kept(docOf([...aged, member('i', 1, { status: 'retired' })]))).toEqual([hash('h')]);
+  });
+
+  it('a set made again after its builds were retired (or rejected by an admin) is as new as its new builds: staged (review S1)', () => {
+    const s1 = member('c', 0, { spec: 's2', atMs: 2000 });
+    // S0 at 1000, retired; S1 at 2000, tagged; S0's inputs made again at 3000.
+    const again = member('e', 0, { atMs: 3000 });
+    const retired = member('a', 0, { atMs: 1000, status: 'retired' });
+    expect(kept(docOf([retired, s1, again], { default: hash('c') }))).toEqual(
+      [hash('c'), hash('e')].sort(),
+    );
+    const rejected: TemplateBuild = {
+      ...member('a', 0, { atMs: 1000, status: 'rejected' }),
+      reason: { rule: 'admin', message: 'broken' },
+    };
+    expect(kept(docOf([rejected, s1, again], { default: hash('c') }))).toEqual(
+      [hash('c'), hash('e')].sort(),
+    );
+    // A build rejected at registration (a T.unique clash, re-queued) still ages the set, as a
+    // failed one does.
+    const clashed: TemplateBuild = {
+      ...member('a', 0, { atMs: 1000, status: 'rejected' }),
+      reason: { rule: 'T.unique', message: 'clash' },
+    };
+    expect(kept(docOf([clashed, s1, again], { default: hash('c') }))).toEqual([hash('c')]);
+  });
+
+  it('two sets queued in the same millisecond: the one whose first build has the larger handle is the later (review nit)', () => {
+    const x = member('a', 0, { atMs: 1000 });
+    const y = member('c', 0, { spec: 's2', atMs: 1000 });
+    // y is the later: a tag on it supersedes x; a tag on x leaves y staged.
+    expect(kept(docOf([x, y], { default: hash('c') }))).toEqual([hash('c')]);
+    expect(kept(docOf([x, y], { default: hash('a') }))).toEqual([hash('a'), hash('c')].sort());
+    // The order is the handles', not the list's.
+    expect(kept(docOf([y, x], { default: hash('c') }))).toEqual([hash('c')]);
+    // A set's first handle is its smallest among its builds of that age, wherever it is listed:
+    // x2's builds e and a (first: a) are older than y (c).
+    const x2 = [member('e', 1, { atMs: 1000 }), member('a', 0, { atMs: 1000 })];
+    expect(kept(docOf([...x2, y], { default: hash('c') }))).toEqual([hash('c')]);
+  });
+
+  it('ages by the queue time in milliseconds, not the whole second of createdAt', () => {
+    // Both in second 1; x queued first, though its handle is the larger.
+    const x = member('e', 0, { atMs: 1100 });
+    const y = member('a', 0, { spec: 's2', atMs: 1900 });
+    expect(kept(docOf([x, y], { default: hash('e') }))).toEqual([hash('a'), hash('e')].sort());
+    expect(kept(docOf([x, y], { default: hash('a') }))).toEqual([hash('a')]);
   });
 
   it("a personal template's replicas and every build with no index are unchanged: wanted by leases alone", () => {
@@ -667,5 +714,57 @@ describe('a kept set through the routes (plan 5, D5)', () => {
     presenceMisses = 1;
     expect((await mint(d, id)).status).toBe(200);
     expect(await leases(d)).toEqual([]);
+  });
+
+  it("a full host's Retry-After is the soonest lease's end there, a kept build's slot aside (review S2)", async () => {
+    const { d } = await world();
+    await laterSet(d);
+    await tag(d, H2);
+    // H0 and H1 (the earlier set, wanted no more) both built by host-a now, which runs the kept H2
+    // and has two slots.
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) =>
+        b.buildId === H1 ? { ...b, claim: { ...b.claim!, host: 'host-a' } } : b,
+      ),
+    }));
+    await inventory(d, 'host-a', [H0, H1, H2], [H2], { activeLimit: 2 });
+    const lease = await HANDLERS.activateTemplate!(
+      ctx({ principal: bob, params: { id: 'default' }, body: { build: H0, leaseSeconds: 600 } }),
+      d,
+    );
+    expect((lease.body as Body).host).toBe('host-a');
+    await inventory(d, 'host-a', [H0, H1, H2], [H2, H0], { activeLimit: 2 });
+    const e = (await HANDLERS.activateTemplate!(
+      ctx({ principal: alice, params: { id: 'default' }, body: { build: H1 } }),
+      d,
+    ).catch((x) => x)) as { code: string; message: string; retryAfterS: number };
+    expect(e.code).toBe('no_active_slot');
+    expect(e.retryAfterS).toBe(600);
+    expect(e.message).toBe(
+      'every host holding this build is at its active limit with leased builds or builds kept active',
+    );
+  });
+
+  it('retiring the build `default` names moves the tag to another member of its set, not a newer build (review S3)', async () => {
+    const { d } = await world();
+    await tag(d, H0);
+    // A newer set staged beside it: the newest registered build, but not H0's set.
+    await laterSet(d);
+    const r = await HANDLERS.retireTemplateBuild!(
+      ctx({ principal: admin, params: { id: 'default', build: H0 } }),
+      d,
+    );
+    expect((r.body as Body).default).toMatchObject({ buildId: H1 });
+    expect((await d.templates!.get('default'))!.tags.default).toBe(H1);
+    // The last member retired: the tag moves as before, to the newest registered build left.
+    const left = (await d.templates!.get('default'))!.builds
+      .filter((b) => b.status === 'registered' && b.buildId !== H1)
+      .reduce((a, b) => (a.createdAt >= b.createdAt ? a : b));
+    await HANDLERS.retireTemplateBuild!(
+      ctx({ principal: admin, params: { id: 'default', build: H1 } }),
+      d,
+    );
+    expect((await d.templates!.get('default'))!.tags.default).toBe(left.buildId);
   });
 });
