@@ -1,11 +1,18 @@
 import { CpError } from './errors.js';
 import { auditBestEffort, isAdmin, requireEnrolledPrincipal, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
+import type { BuildOwner } from './build-owner.js';
+import { clearMove, hostLives, moveCheck } from './failover.js';
+import type { HostRecords } from './host-fence.js';
 import {
   drainOf,
   limitsLifted,
   limitsOf,
+  moveOf,
+  parseBuildMove,
   parseHostDrain,
+  type BuildMove,
+  type BuildMoveRecord,
   parseHostLimits,
   type HostDrain,
   type HostDrainRecord,
@@ -13,6 +20,7 @@ import {
   type HostLimitsRecord,
   type HostLimitsStore,
 } from './host-limits.js';
+import { buildByRef, type TemplateBuild, type TemplateDoc } from './template-catalog.js';
 import type { TokenClaims } from './token.js';
 
 /**
@@ -25,11 +33,15 @@ import type { TokenClaims } from './token.js';
  *   PUT    /v1/hosts/{host}/drain   drains the host for maintenance (host failover §6.5, plan 4c
  *                                  D1): no new build is placed there, and it is no move target
  *   DELETE /v1/hosts/{host}/drain   undrains it
+ *   PUT    /v1/admin/builds/{build}/move   moves one build off its owner (plan 5 D7): its
+ *                                  worker drained as a draining host's, the build released to `to`
+ *   DELETE /v1/admin/builds/{build}/move   cancels the move: the worker's drain is undone
  *
  * Any admin reads and narrows. Lifting a narrowing (raising or clearing a limit, auto-install no
  * longer off) needs an admin named in the settings, as widening the policy does; even then the
  * result is never above what the host itself reports. A drain, too, only takes capacity away: any
- * admin drains, and undraining needs an admin named in the settings.
+ * admin drains, and undraining needs an admin named in the settings. A move gives nothing back
+ * when cancelled (its worker serves on where it was), so any admin asks one and cancels it.
  */
 
 const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
@@ -182,6 +194,142 @@ async function changeDrain(
   return { status: 200, body: { ...hostView(deps, id), record } };
 }
 
+const moveView = (id: string, r: BuildMoveRecord | undefined) =>
+  r
+    ? {
+        buildId: id,
+        ...moveOf(r),
+        to: r.to ?? null,
+        host: r.host,
+        epoch: r.epoch,
+        by: r.by,
+        since: r.since,
+      }
+    : null;
+
+/** The registered build `ref` (a build id or a handle) names in any template, with its template. */
+function registeredBuild(
+  docs: readonly TemplateDoc[],
+  ref: string,
+): { doc: TemplateDoc; b: TemplateBuild } | undefined {
+  for (const doc of docs) {
+    const b = buildByRef(doc.builds, ref);
+    if (b?.status === 'registered') return { doc, b };
+  }
+  return undefined;
+}
+
+/** What a move decides from: the ownership records, the host records, the hosts in memory. */
+async function moveInputs(deps: CpDeps): Promise<{
+  owners: Map<string, BuildOwner>;
+  hosts: HostRecords;
+}> {
+  if (!deps.buildOwners || !deps.hostFence)
+    throw new CpError('move_refused', 'this control plane keeps no ownership records', undefined, {
+      reason: 'failover_off',
+    });
+  try {
+    return { owners: (await deps.buildOwners.all()).owners, hosts: await deps.hostFence.all() };
+  } catch {
+    throw new CpError('redis_unavailable', 'redis is not answering');
+  }
+}
+
+/**
+ * An admin's move of one build (plan 5 D7): checked as the wanted answer would decide it
+ * (moveCheck), then stored (hosts.json, so a restart keeps it) for the owner and epoch it was asked
+ * of. The owner's next wanted answer lists the build's worker in `drain`; its `released` moves it.
+ * A request asked again for the same ownership keeps its `since`; any request clears the agent's
+ * earlier drain failures of the worker's builds, so it is tried afresh.
+ */
+async function putMove(
+  ctx: RequestCtx,
+  deps: CpDeps,
+  move: BuildMove,
+): Promise<{ status: number; body: unknown }> {
+  const p = admin(ctx, deps, 'moving a build');
+  const s = store(deps);
+  const ref = ctx.params.build ?? '';
+  const docs = (await deps.templates?.list()) ?? [];
+  const found = registeredBuild(docs, ref);
+  if (!found) throw new CpError('not_found', `no registered build ${ref}`);
+  const { b } = found;
+  const { owners, hosts } = await moveInputs(deps);
+  const nowMs = deps.now();
+  const before = s.move(b.buildId);
+  const o = owners.get(b.buildId);
+  // An edit of the same ownership's request keeps its since: the worker was asked from then.
+  const since =
+    before && o && before.host === o.host && before.epoch === o.epoch
+      ? before.since
+      : seconds(deps);
+  const c = moveCheck(
+    deps,
+    b,
+    { ...(move.to !== undefined ? { to: move.to } : {}), graceS: move.graceSeconds, since },
+    { owners, hosts, docs, live: hostLives(deps), nowMs },
+  );
+  if ('refused' in c)
+    throw new CpError('move_refused', `build ${b.buildId} not moved: ${c.why}`, undefined, {
+      reason: c.refused,
+    });
+  const { record, move: stored } = await s.changeMove(
+    b.buildId,
+    { ...move, host: c.host, epoch: c.epoch },
+    p.sub,
+    seconds(deps),
+    undefined,
+    (next) => deps.hosts?.setMove(b.buildId, next),
+  );
+  if (record) {
+    // A new request is tried afresh: no earlier drain failure of its worker holds it.
+    deps.hosts?.forgetDrainFailed(c.host, c.unit);
+    deps.wantedWake?.fire();
+    await auditBestEffort(deps, 'putBuildMove', b.buildId, {
+      subject: p.sub,
+      decision: 'build_move_set',
+      buildId: b.buildId,
+      fromHost: c.host,
+      ...(move.to !== undefined ? { host: move.to } : {}),
+    });
+  }
+  return { status: 200, body: { move: moveView(b.buildId, stored), record } };
+}
+
+/**
+ * Cancels a build's move (plan 5 D7): the request goes, and with it the worker's entry in its
+ * owner's `drain`; the agent undoes the drain (DELETE /drain on the worker) or starts it again, as
+ * for an undrain. A build already released has moved, and its request is gone with the move: the
+ * cancel then finds none (`move: null`, record null). Its 503 draining ends at once.
+ */
+async function deleteMove(
+  ctx: RequestCtx,
+  deps: CpDeps,
+): Promise<{ status: number; body: unknown }> {
+  const p = admin(ctx, deps, 'cancelling a build’s move');
+  store(deps);
+  const ref = ctx.params.build ?? '';
+  const docs = (await deps.templates?.list()) ?? [];
+  // A request for a build since retired is still cancelled by its id.
+  const buildId = registeredBuild(docs, ref)?.b.buildId ?? ref;
+  const { record, before } = await clearMove(deps, buildId, 'cancelled', p.sub);
+  if (before) {
+    const worker = docs.flatMap((d) => d.builds).find((x) => x.buildId === buildId)?.worker;
+    const unit = docs.flatMap((d) =>
+      d.builds.filter((x) => worker !== undefined && x.worker === worker).map((x) => x.buildId),
+    );
+    for (const id of new Set([buildId, ...unit])) {
+      // Its 503 draining ends now, not at the sweep's next tick; the next answer puts it in `run`.
+      const st = deps.failover?.state(id);
+      if (st?.kind === 'drain' && st.host === before.host) deps.failover!.delete(id);
+      deps.hosts?.forgetRelease(before.host, id);
+    }
+    deps.hosts?.forgetDrainFailed(before.host, [buildId, ...unit]);
+    deps.wantedWake?.fire();
+  }
+  return { status: 200, body: { move: null, record } };
+}
+
 export const HOST_LIMITS_HANDLERS: Record<string, Handler> = {
   listTemplateHosts: async (ctx, deps) => {
     admin(ctx, deps, 'listing the template hosts');
@@ -220,4 +368,16 @@ export const HOST_LIMITS_HANDLERS: Record<string, Handler> = {
   },
 
   deleteHostDrain: async (ctx, deps) => changeDrain(ctx, deps, undefined),
+
+  putBuildMove: async (ctx, deps) => {
+    const { move, problems } = parseBuildMove(ctx.body);
+    if (problems.length) {
+      // The caller's role is checked before its body is judged, so a non-admin learns nothing.
+      admin(ctx, deps, 'moving a build');
+      throw new CpError('invalid_request', problems.join('; '));
+    }
+    return putMove(ctx, deps, move!);
+  },
+
+  deleteBuildMove: async (ctx, deps) => deleteMove(ctx, deps),
 };

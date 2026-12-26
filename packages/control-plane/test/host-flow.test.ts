@@ -15,6 +15,7 @@ import {
 } from '../src/host-handlers.js';
 import { FailoverMemory, sweepFailover } from '../src/failover.js';
 import { MemoryHostFenceStore } from '../src/host-fence.js';
+import { HostLimitsStore } from '../src/host-limits.js';
 import { WantedWake } from '../src/wanted-wake.js';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
 import type { CopyAssignment } from '../src/distribution.js';
@@ -34,6 +35,7 @@ import {
   BUILD_HOST,
   alice,
   bob,
+  admin,
   codeOf,
   ctx,
   makeDeps,
@@ -3175,6 +3177,375 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(await codeOf(() => create(d))).not.toBe('host_unavailable');
     });
   });
+  describe('an admin moves one build off a host that does not drain (plan 5 D7)', () => {
+    const MOVE_SINCE = NOW_S;
+    /** draining()'s world, host-1 not draining, with a hosts store (hosts.json) in `dir`. */
+    async function moving(o: Parameters<typeof draining>[0] = {}) {
+      const r = await draining({ ...o, drain: false });
+      const dir = mkdtempSync(join(tmpdir(), 'cp-move-'));
+      r.d.hostLimits = new HostLimitsStore({ dir, provenance: r.d.provenance! });
+      return { ...r, dir };
+    }
+    const put = (d: TestDeps, body?: unknown, principal = admin, build = HASH) =>
+      HANDLERS.putBuildMove!(ctx({ principal, params: { build }, body }), d);
+    const cancel = (d: TestDeps, principal = admin, build = HASH) =>
+      HANDLERS.deleteBuildMove!(ctx({ principal, params: { build } }), d);
+    /** The `reason` of a 409 move_refused. */
+    async function moveRefusal(p: Promise<unknown>): Promise<string> {
+      try {
+        await p;
+      } catch (e) {
+        const err = e as { code?: string; extra?: Record<string, unknown> };
+        expect(err.code).toBe('move_refused');
+        return String(err.extra?.reason);
+      }
+      throw new Error('not refused');
+    }
+    const cleared = (d: TestDeps) =>
+      d.logLines.filter((l) => l.decision === 'build_move_cleared').map((l) => l.cause);
+    /** A third shared host holding an assigned copy: two targets, host-2 the best by id. */
+    async function third(d: TestDeps) {
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((x) =>
+          x.buildId === HASH
+            ? { ...x, copies: { 'host-2': { at: NOW_S }, 'host-3': { at: NOW_S } } }
+            : x,
+        ),
+      }));
+      await sharedInventory(d, 'host-3', [HASH]);
+    }
+
+    it("lists the worker in its owner's `drain` with the move's grace; `released` moves it, audits cause move, and drops the request", async () => {
+      const { d, owners } = await moving();
+      const r = await put(d);
+      expect(r).toEqual({
+        status: 200,
+        body: {
+          move: {
+            buildId: HASH,
+            graceSeconds: 60,
+            to: null,
+            host: 'host-1',
+            epoch: 2,
+            by: admin.sub,
+            since: MOVE_SINCE,
+          },
+          record: expect.stringMatching(/^sha256:/),
+        },
+      });
+      expect(d.logLines.filter((l) => l.decision === 'build_move_set')).toEqual([
+        expect.objectContaining({ buildId: HASH, fromHost: 'host-1', subject: admin.sub }),
+      ]);
+      const w = await wanted(d, 'host-1');
+      expect(w.drain).toEqual([
+        { worker: WORKER, buildId: HASH, ownerEpoch: 2, graceSeconds: 60, since: MOVE_SINCE },
+      ]);
+      expect(ids(w.run)).not.toContain(HASH);
+      expect(ids(w.stop)).not.toContain(HASH);
+      expect(await wanted(d, 'host-2')).not.toHaveProperty('drain');
+      d.hosts!.get('host-1')!.running = [HASH];
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+      expect(moves(d)).toEqual([
+        expect.objectContaining({
+          buildId: HASH,
+          host: 'host-2',
+          fromHost: 'host-1',
+          cause: 'move',
+        }),
+      ]);
+      expect(d.hosts!.move(HASH)).toBeUndefined();
+      expect(d.hostLimits!.move(HASH)).toBeUndefined();
+      expect(cleared(d)).toEqual(['moved']);
+      const after = await wanted(d, 'host-1');
+      expect(after).not.toHaveProperty('drain');
+      expect(ids(after.run)).not.toContain(HASH);
+      expect(ids((await wanted(d, 'host-2')).run)).toEqual([HASH]);
+    });
+
+    it('`to` names the target, though another ranks first; a host that is no target (or the owner) is refused to_not_target', async () => {
+      const { d, owners } = await moving();
+      await third(d);
+      expect(await moveRefusal(put(d, { to: 'host-9' }))).toBe('to_not_target');
+      expect(await moveRefusal(put(d, { to: 'host-1' }))).toBe('to_not_target');
+      expect(d.hosts!.move(HASH)).toBeUndefined();
+      await put(d, { to: 'host-3', graceSeconds: 5 });
+      expect((await wanted(d, 'host-1')).drain).toEqual([
+        { worker: WORKER, buildId: HASH, ownerEpoch: 2, graceSeconds: 5, since: MOVE_SINCE },
+      ]);
+      expect((await released(d)).body).toEqual({ moved: 'host-3', ownerEpoch: 3 });
+      expect(await owners.get(HASH)).toEqual({ host: 'host-3', epoch: 3 });
+    });
+
+    it('without `to`, the best target (D4), as a drain', async () => {
+      const { d, owners } = await moving();
+      await third(d);
+      await put(d);
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+    });
+
+    it("a `to` no longer a target when the worker reports goes to the best target (the drain's provisional `to`)", async () => {
+      const { d, owners } = await moving();
+      await third(d);
+      await put(d, { to: 'host-3' });
+      d.hosts!.setDrain('host-3', DRAIN);
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+    });
+
+    it("refuses with a drain's hold at the PUT: relay_unchecked, failover_off, worker_tokens_off, not_shared, no_failover_target", async () => {
+      {
+        const { d } = await moving({ checked: false });
+        expect(await moveRefusal(put(d))).toBe('relay_unchecked');
+      }
+      {
+        const { d } = await moving();
+        d.config.failover = false;
+        expect(await moveRefusal(put(d))).toBe('failover_off');
+      }
+      {
+        const { d } = await moving();
+        d.config.workerTokens = false;
+        expect(await moveRefusal(put(d))).toBe('worker_tokens_off');
+      }
+      {
+        const { d } = await moving();
+        await sharedInventory(d, 'host-1', [HASH], { shared: false });
+        expect(await moveRefusal(put(d))).toBe('not_shared');
+      }
+      {
+        const { d } = await moving();
+        await sharedInventory(d, 'host-2', []);
+        expect(await moveRefusal(put(d))).toBe('no_failover_target');
+      }
+    });
+
+    it('refuses a build with no record (no_owner), on a draining host (draining), and on a silent one (host_silent)', async () => {
+      {
+        const { d } = await moving({ record: false });
+        expect(await moveRefusal(put(d))).toBe('no_owner');
+      }
+      {
+        const { d } = await moving();
+        d.hosts!.setDrain('host-1', DRAIN);
+        expect(await moveRefusal(put(d))).toBe('draining');
+      }
+      {
+        const { d } = await moving();
+        at(d, 61);
+        expect(await moveRefusal(put(d))).toBe('host_silent');
+      }
+    });
+
+    it('a hold that arises after the PUT keeps the build running; a new PUT clears the drain failure and asks again', async () => {
+      const { d } = await moving();
+      await put(d);
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      await report(d, { buildId: HASH, event: 'drain_failed', reason: 'no_answer' });
+      // Kept across the host's inventories while the move is asked.
+      await sharedInventory(d, 'host-1', [HASH]);
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run)).toEqual([HASH]);
+      expect(await refusal(released(d))).toBe('drain_failed');
+      await put(d, { graceSeconds: 30 });
+      expect((await wanted(d, 'host-1')).drain).toEqual([
+        { worker: WORKER, buildId: HASH, ownerEpoch: 2, graceSeconds: 30, since: MOVE_SINCE },
+      ]);
+    });
+
+    it('DELETE before the release: back in run, its 503 draining ended, audited; a `released` after it is refused not_draining', async () => {
+      const { d, owners } = await moving();
+      d.failover = new FailoverMemory();
+      at(d, 5);
+      await put(d);
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      expect(d.failover.state(HASH)?.kind).toBe('drain');
+      const r = await cancel(d);
+      expect(r).toEqual({
+        status: 200,
+        body: { move: null, record: expect.stringMatching(/^sha256:/) },
+      });
+      expect(d.failover.state(HASH)).toBeUndefined();
+      expect(cleared(d)).toEqual(['cancelled']);
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run)).toEqual([HASH]);
+      expect(await refusal(released(d))).toBe('not_draining');
+      expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
+      // A second cancel finds none.
+      expect((await cancel(d)).body).toEqual({ move: null, record: null });
+    });
+
+    it('only an admin moves or cancels; a body is judged after the role; an unknown build is not_found', async () => {
+      const { d } = await moving();
+      expect(await codeOf(() => put(d, undefined, alice))).toBe('forbidden');
+      expect(await codeOf(() => put(d, { graceSeconds: -1 }, alice))).toBe('forbidden');
+      expect(await codeOf(() => cancel(d, alice))).toBe('forbidden');
+      expect(await codeOf(() => put(d, { graceSeconds: 3601 }))).toBe('invalid_request');
+      expect(await codeOf(() => put(d, { to: 'Not A Host' }))).toBe('invalid_request');
+      expect(await codeOf(() => put(d, { nope: 1 }))).toBe('invalid_request');
+      expect(await codeOf(() => put(d, undefined, admin, `sha256:${'9'.repeat(64)}`))).toBe(
+        'not_found',
+      );
+      expect(d.hosts!.move(HASH)).toBeUndefined();
+    });
+
+    it('survives a control-plane restart: read back from hosts.json, the worker is still asked', async () => {
+      const { d, dir } = await moving();
+      await put(d, { graceSeconds: 45 });
+      // A new process: the store read from its file, the registry built from it, the hosts report.
+      const store = new HostLimitsStore({ dir, provenance: d.provenance! });
+      d.hostLimits = store;
+      d.hosts = new HostRegistry(store.all(), undefined, store.allDrains(), store.allMoves());
+      d.failover = new FailoverMemory();
+      await sharedInventory(d, 'host-1', [HASH]);
+      await sharedInventory(d, 'host-2', [HASH]);
+      expect((await wanted(d, 'host-1')).drain).toEqual([
+        { worker: WORKER, buildId: HASH, ownerEpoch: 2, graceSeconds: 45, since: MOVE_SINCE },
+      ]);
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+    });
+
+    it('a host drain set mid-move decides the build by the drain; its release spends the request. An undrain before it gives the move back', async () => {
+      {
+        const { d } = await moving();
+        await put(d);
+        d.hosts!.setDrain('host-1', DRAIN);
+        expect((await wanted(d, 'host-1')).drain).toEqual([
+          { worker: WORKER, buildId: HASH, ownerEpoch: 2, graceSeconds: 120, since: NOW_S - 10 },
+        ]);
+        d.hosts!.setDrain('host-1', undefined);
+        expect((await wanted(d, 'host-1')).drain).toEqual([
+          { worker: WORKER, buildId: HASH, ownerEpoch: 2, graceSeconds: 60, since: MOVE_SINCE },
+        ]);
+      }
+      {
+        const { d, owners } = await moving();
+        await put(d);
+        d.hosts!.setDrain('host-1', DRAIN);
+        expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+        expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+        expect(moves(d).map((l) => l.cause)).toEqual(['drain']);
+        expect(d.hosts!.move(HASH)).toBeUndefined();
+        expect(cleared(d)).toEqual(['moved']);
+      }
+    });
+
+    it('a crash takeover mid-move spends the request: no longer asked, a late `released` is stale, and the sweep drops it', async () => {
+      const { d, owners } = await moving();
+      d.failover = new FailoverMemory();
+      await put(d);
+      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
+      // host-1 went silent mid-drain; the crash path moved the record to host-2 at epoch 3.
+      await owners.markOrphan(HASH, 2, NOW_MS, 0);
+      expect(await owners.move(HASH, 2, 'host-2', NOW_MS, 0, NOW_MS)).toBe('moved');
+      // host-1 reports again: nothing of the build is asked of it.
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(await refusal(released(d))).toBe('stale');
+      expect(d.hosts!.move(HASH)).toBeDefined();
+      await sweepFailover(d);
+      expect(d.hosts!.move(HASH)).toBeUndefined();
+      expect(d.hostLimits!.move(HASH)).toBeUndefined();
+      expect(cleared(d)).toEqual(['owner_changed']);
+      expect(await owners.get(HASH)).toMatchObject({ host: 'host-2', epoch: 3 });
+    });
+
+    it('a request is for the ownership it was asked of: moved away and back (a new epoch), it asks nothing', async () => {
+      const { d, owners } = await moving();
+      await put(d);
+      await owners.markOrphan(HASH, 2, NOW_MS, 0);
+      await owners.move(HASH, 2, 'host-2', NOW_MS, 0, NOW_MS);
+      await owners.markOrphan(HASH, 3, NOW_MS, 0);
+      expect(await owners.move(HASH, 3, 'host-1', NOW_MS, 0, NOW_MS)).toBe('moved');
+      await checked(owners, HASH, 4);
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run)).toEqual([HASH]);
+      expect(await refusal(released(d, 4))).toBe('not_draining');
+      // Spent, though its record names the host it was asked of again: the sweep drops it.
+      d.failover = new FailoverMemory();
+      await sweepFailover(d);
+      expect(d.hosts!.move(HASH)).toBeUndefined();
+      expect(cleared(d)).toEqual(['owner_changed']);
+    });
+
+    it('the sweep keeps a request its record still matches', async () => {
+      const { d } = await moving();
+      d.failover = new FailoverMemory();
+      await put(d);
+      await sweepFailover(d);
+      expect(d.hosts!.move(HASH)).toBeDefined();
+      expect(cleared(d)).toEqual([]);
+    });
+
+    describe('one worker, two builds (a plain build may share one): moved as one unit, to one target', () => {
+      const OTHER = `sha256:${'e'.repeat(64)}`;
+      async function twins() {
+        const r = await moving();
+        const { d, owners } = r;
+        const handle = (await d.templates!.get(ID))!.builds[0]!.handle!;
+        const twin = `${handle.slice(0, 14)}${'f'.repeat(14)}`;
+        await d.templates!.update!(ID, async (cur) => ({
+          ...cur!,
+          builds: [
+            ...cur!.builds,
+            {
+              ...cur!.builds[0]!,
+              buildId: OTHER,
+              handle: twin,
+              copies: { 'host-2': { at: NOW_S } },
+            },
+          ],
+        }));
+        await sharedInventory(d, 'host-1', [HASH, OTHER]);
+        await sharedInventory(d, 'host-2', [HASH, OTHER]);
+        await owners.ensure(OTHER, 'host-1');
+        await checked(owners, OTHER, 0);
+        return r;
+      }
+
+      it('a move of one lists both in `drain` with its grace; the first report moves both (releaseMany)', async () => {
+        const { d, owners } = await twins();
+        await put(d);
+        const w = await wanted(d, 'host-1');
+        expect(ids(w.drain).sort()).toEqual([HASH, OTHER].sort());
+        expect((w.drain as Body[]).every((e) => e.worker === WORKER && e.graceSeconds === 60)).toBe(
+          true,
+        );
+        expect(
+          (await report(d, { buildId: OTHER, event: 'released', ownerEpoch: 0 })).body,
+        ).toEqual({ moved: 'host-2', ownerEpoch: 1 });
+        expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+        expect(await owners.get(OTHER)).toEqual({ host: 'host-2', epoch: 1 });
+        expect(moves(d).map((l) => [l.buildId, l.cause])).toEqual([
+          [HASH, 'move'],
+          [OTHER, 'move'],
+        ]);
+        expect(d.hosts!.move(HASH)).toBeUndefined();
+        expect(await refusal(released(d))).toBe('stale');
+      });
+
+      it('a `to` that is a target of one build but not of the other is refused', async () => {
+        const { d } = await twins();
+        await d.templates!.update!(ID, async (cur) => ({
+          ...cur!,
+          builds: cur!.builds.map((x) =>
+            x.buildId === HASH
+              ? { ...x, copies: { 'host-2': { at: NOW_S }, 'host-3': { at: NOW_S } } }
+              : x,
+          ),
+        }));
+        await sharedInventory(d, 'host-3', [HASH, OTHER]);
+        expect(await moveRefusal(put(d, { to: 'host-3' }))).toBe('to_not_target');
+        expect((await put(d, { to: 'host-2' })).status).toBe(200);
+      });
+    });
+  });
+
   describe('a replica kept active (plan 5, D5): being wanted neither blocks a drain nor runs on a draining host', () => {
     /** The build made a replica of a system-wide template: kept active, with no lease. */
     const keep = (d: TestDeps) =>

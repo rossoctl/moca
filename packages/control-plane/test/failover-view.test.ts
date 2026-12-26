@@ -498,7 +498,16 @@ describe('the operator view (GET /v1/admin/failover, plan 4c D10)', () => {
       buildOwners: ro(d.buildOwners!, ['get', 'all']),
       hostFence: ro(d.hostFence!, ['all']),
       failover: ro(d.failover!, ['state', 'drainUntil']),
-      hosts: ro(d.hosts!, ['get', 'all', 'drain', 'draining', 'reportedLimits', 'narrowing']),
+      hosts: ro(d.hosts!, [
+        'get',
+        'all',
+        'drain',
+        'draining',
+        'reportedLimits',
+        'narrowing',
+        'moves',
+        'move',
+      ]),
     });
     expect(got).toEqual(want);
   });
@@ -779,5 +788,111 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
     expect(b.get(D)).toMatchObject({ state: 'orphaned', next: 'mark' });
     expect(b.get(E)).toMatchObject({ state: 'stuck', stuck: 'relay_too_old' });
     await agree(w);
+  });
+});
+
+describe('replica sets and one-build moves in the view (plan 5 D7)', () => {
+  const R0 = id('7');
+  const R1 = id('8');
+  /** World's, plus template tr's two replicas, both owned by host-b (a drain left them so). */
+  async function replicas(o: { apart?: boolean } = {}) {
+    const w = await world();
+    const set = doc(9, R0, 'host-b');
+    const handle1 = `b-${'8'.repeat(26)}`;
+    set.id = 'tr';
+    set.builds[0]!.worker = workerIdOf('tr', set.builds[0]!.handle!);
+    set.builds[0]!.replica = 0;
+    set.builds[0]!.request = { image: 'img@sha256:1', spec: {} };
+    set.builds.push({
+      ...set.builds[0]!,
+      buildId: R1,
+      handle: handle1,
+      worker: workerIdOf('tr', handle1),
+      replica: 1,
+    });
+    w.docs.push(set);
+    await attachedOnce(w.owners, R0, 'host-b');
+    await attachedOnce(w.owners, R1, o.apart ? 'host-d' : 'host-b');
+    w.hosts.set('host-b', hostState(NOW_S, [...ALL, R0, R1]));
+    return w;
+  }
+
+  it('lists a set with its owners, coLocated when two members share one; not when apart', async () => {
+    {
+      const { d } = await replicas();
+      const v = await failoverView(d);
+      expect(v.replicaSets).toEqual([
+        {
+          template: 'tr',
+          members: [
+            {
+              buildId: R0,
+              replica: 0,
+              worker: workerIdOf('tr', `b-${'9'.repeat(26)}`),
+              owner: 'host-b',
+            },
+            {
+              buildId: R1,
+              replica: 1,
+              worker: workerIdOf('tr', `b-${'8'.repeat(26)}`),
+              owner: 'host-b',
+            },
+          ],
+          coLocated: true,
+        },
+      ]);
+    }
+    {
+      const { d } = await replicas({ apart: true });
+      expect((await failoverView(d)).replicaSets.map((r) => r.coLocated)).toEqual([false]);
+    }
+  });
+
+  it('lists a move with its hold (no target here: every other host is silent, draining or stale), and a spent one', async () => {
+    const { d, hosts } = await replicas();
+    hosts.setMove(R0, { host: 'host-b', epoch: 0, graceSeconds: 60, by: 'github:1', since: NOW_S });
+    hosts.setMove(R1, { host: 'host-b', epoch: 7, graceSeconds: 60, by: 'github:1', since: NOW_S });
+    const v = await failoverView(d);
+    expect(v.moves).toEqual([
+      {
+        buildId: R0,
+        template: 'tr',
+        worker: workerIdOf('tr', `b-${'9'.repeat(26)}`),
+        host: 'host-b',
+        epoch: 0,
+        asked: null,
+        graceSeconds: 60,
+        by: 'github:1',
+        since: NOW_S,
+        state: 'asked',
+        to: null,
+        hold: 'no_failover_target',
+        holdDetail: null,
+      },
+      expect.objectContaining({ buildId: R1, state: 'spent', hold: null, to: null }),
+    ]);
+    // The build's own row says the same: held, why.
+    expect(byId(v).get(R0)).toMatchObject({ state: 'held', hold: 'no_failover_target' });
+    expect(byId(v).get(R1)).toMatchObject({ state: 'owned', hold: null });
+  });
+
+  it('a released move: its target, and the build draining', async () => {
+    const { d, hosts, fence } = await replicas();
+    // host-e: a fresh shared target holding both replicas.
+    await fence.put('host-e', record(NOW_S));
+    hosts.set('host-e', hostState(NOW_S, [R0, R1]));
+    const set = (await d.templates!.list())!.find((x) => x.id === 'tr')!;
+    for (const b of set.builds) b.copies = { 'host-e': { at: NOW_S } };
+    hosts.setMove(R0, { host: 'host-b', epoch: 0, graceSeconds: 60, by: 'github:1', since: NOW_S });
+    const v = await failoverView(d);
+    expect(v.moves).toEqual([
+      expect.objectContaining({ buildId: R0, state: 'asked', to: 'host-e', hold: null }),
+    ]);
+    expect(byId(v).get(R0)).toMatchObject({ state: 'draining', to: 'host-e' });
+    // A drain of the owner decides it by the drain.
+    hosts.setDrain('host-b', DRAIN);
+    expect((await failoverView(d)).moves).toEqual([
+      expect.objectContaining({ buildId: R0, state: 'drain' }),
+    ]);
   });
 });

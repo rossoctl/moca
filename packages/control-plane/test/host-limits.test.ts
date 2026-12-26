@@ -749,3 +749,69 @@ describe('PUT/DELETE /v1/hosts/{host}/drain: the maintenance drain (host failove
     expect(new HostLimitsStore({ dir, provenance }).drain(HOST)).toEqual(good);
   });
 });
+
+describe('the move requests in hosts.json (plan 5 D7)', () => {
+  const B = `sha256:${'a'.repeat(64)}`;
+  const store = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-host-moves-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    return { dir, provenance, s: new HostLimitsStore({ dir, provenance }) };
+  };
+
+  it('stores a request for an ownership, keeps its since on an edit of that ownership, renews it for another, and records each change', async () => {
+    const { dir, provenance, s } = store();
+    const a = await s.changeMove(B, { graceSeconds: 60, host: 'kvm-1', epoch: 2 }, 'github:1', 100);
+    expect(a.move).toEqual({
+      graceSeconds: 60,
+      host: 'kvm-1',
+      epoch: 2,
+      by: 'github:1',
+      since: 100,
+    });
+    // The same request again writes nothing.
+    expect(
+      (await s.changeMove(B, { graceSeconds: 60, host: 'kvm-1', epoch: 2 }, 'github:1', 150))
+        .record,
+    ).toBeNull();
+    const b = await s.changeMove(
+      B,
+      { graceSeconds: 5, to: 'kvm-2', host: 'kvm-1', epoch: 2 },
+      'github:2',
+      200,
+    );
+    expect(b.move).toMatchObject({ graceSeconds: 5, to: 'kvm-2', by: 'github:2', since: 100 });
+    const c = await s.changeMove(B, { graceSeconds: 5, host: 'kvm-2', epoch: 3 }, 'github:2', 300);
+    expect(c.move).toMatchObject({ host: 'kvm-2', epoch: 3, since: 300 });
+    // Read back by a new process; a clear empties the key.
+    expect(new HostLimitsStore({ dir, provenance }).allMoves()).toEqual([[B, c.move]]);
+    await s.changeMove(B, undefined, 'control-plane', 400);
+    expect(JSON.parse(readFileSync(join(dir, 'hosts.json'), 'utf8'))).toEqual({ hosts: {} });
+    const chain = await provenance.chain('hosts');
+    expect(chain.map((r) => (r.body as Body).move)).toEqual([
+      { graceSeconds: 60, host: 'kvm-1', epoch: 2 },
+      { graceSeconds: 5, to: 'kvm-2', host: 'kvm-1', epoch: 2 },
+      { graceSeconds: 5, host: 'kvm-2', epoch: 3 },
+      null,
+    ]);
+  });
+
+  it('fails the start on a malformed request', () => {
+    const { dir, provenance } = store();
+    writeFileSync(
+      join(dir, 'hosts.json'),
+      JSON.stringify({
+        hosts: {},
+        moves: { [B]: { graceSeconds: 9999, host: 'kvm-1', epoch: 0, by: 'a', since: 1 } },
+      }),
+    );
+    expect(() => new HostLimitsStore({ dir, provenance })).toThrow(/hosts\.json is invalid/);
+  });
+
+  it('a drain change keeps the moves', async () => {
+    const { s } = store();
+    await s.changeMove(B, { graceSeconds: 60, host: 'kvm-1', epoch: 2 }, 'github:1', 100);
+    await s.changeDrain('kvm-1', { graceSeconds: 30 }, 'github:1', 110);
+    await s.changeDrain('kvm-1', undefined, 'github:1', 120);
+    expect(s.allMoves().map(([id]) => id)).toEqual([B]);
+  });
+});

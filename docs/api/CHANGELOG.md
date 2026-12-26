@@ -37,6 +37,16 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   replicas; the answer lists them all in `replicas`. A create that finds no build handle naming a
   worker of its own in 8 draws is `500 internal_error` and writes nothing (retry it).
 - `replica` on `TemplateBuild`: a build's index in its replica set.
+- `PUT /v1/admin/builds/{build}/move` (`{to?, graceSeconds?}`, any admin or the installer
+  bearer) moves one host-managed build off an owner that does not drain, as a drain of its worker:
+  the owner's wanted answer lists the worker in `drain` with the move's grace (default 60) and
+  since, and its `released` report (accepted for a moved build where it required a draining host)
+  moves the record to `to` when that is a target then, else to the best target; audited
+  `build_moved` with `cause: move`. Every drain hold applies; one that applies now, or a `to` that
+  is no target, refuses it `409 move_refused` with its `reason`. Kept in `hosts.json` across
+  restarts, for the owner and epoch asked of, and dropped once the record moves (audited
+  `build_move_cleared`). `DELETE` cancels it (the worker's drain undone).
+- `moves` and `replicaSets` (with `coLocated`) in `GET /v1/admin/failover`.
 
 ## 1.67.0
 

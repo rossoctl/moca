@@ -84,6 +84,9 @@ describe('the route table', () => {
         'GET /v1/admin/settings',
         // The operator view (host failover plan 4c D10).
         'GET /v1/admin/failover',
+        // One build's move (host failover plan 5 D7).
+        'PUT /v1/admin/builds/{build}/move',
+        'DELETE /v1/admin/builds/{build}/move',
         'PUT /v1/policy',
         'POST /v1/policy/dry-run',
         'GET /v1/quota',
@@ -203,6 +206,9 @@ describe('the route table', () => {
       ['DELETE /v1/hosts/{host}/drain', 'admin'],
       // The operator view (plan 4c D10): read while the identity provider is down, too.
       ['GET /v1/admin/failover', 'admin'],
+      // One build's move (plan 5 D7): cancelled while the identity provider is down, too.
+      ['PUT /v1/admin/builds/{build}/move', 'admin'],
+      ['DELETE /v1/admin/builds/{build}/move', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

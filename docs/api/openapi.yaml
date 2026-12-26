@@ -140,6 +140,7 @@ components:
             - template_retired
             - build_in_use
             - release_refused
+            - move_refused
             - worker_tokens_off
             - templates_not_enabled
             - no_build_host
@@ -201,7 +202,8 @@ components:
             its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason. (1.65.0) host_unavailable:
             `host_unavailable`. (1.67.0) release_refused: why a draining host's ownership release
-            moved nothing (hostWorkerReport)
+            moved nothing (hostWorkerReport). (1.68.0) move_refused: why an admin's move of one
+            build was not asked (putBuildMove)
         rule:
           type: string
           description: |
@@ -1666,7 +1668,20 @@ components:
         now, on the answering replica, computed with the sweep's own decision functions from one read
         of the ownership records and the hosts' fence records. Times are epoch seconds (past ones
         rounded down, `until` rounded up).
-      required: [replica, now, failover, workerTokens, sweep, fence, hosts, builds, malformed]
+      required:
+        [
+          replica,
+          now,
+          failover,
+          workerTokens,
+          sweep,
+          fence,
+          hosts,
+          builds,
+          moves,
+          replicaSets,
+          malformed,
+        ]
       properties:
         replica: { type: string, description: 'the answering control plane (its hostname)' }
         now: { type: integer }
@@ -1706,6 +1721,18 @@ components:
                   }
         hosts: { type: array, items: { $ref: '#/components/schemas/FailoverHost' } }
         builds: { type: array, items: { $ref: '#/components/schemas/FailoverBuild' } }
+        moves:
+          description: 1.68.0, the admins' one-build moves (host failover plan 5 D7), by build id
+          type: array
+          items: { $ref: '#/components/schemas/FailoverMove' }
+        replicaSets:
+          description: |
+            1.68.0, every replica set (plan 5 D2): a template's registered builds with an index and
+            the same inputs, each with its owner. `coLocated` when two members have one owner: a
+            drain or a takeover left them so, and an admin's move (PUT
+            /v1/admin/builds/{build}/move) restores the spread; nothing does it automatically.
+          type: array
+          items: { $ref: '#/components/schemas/ReplicaSet' }
         malformed:
           type: object
           additionalProperties: false
@@ -1925,6 +1952,85 @@ components:
                 reason: { type: string }
                 at: { type: integer }
             - type: 'null'
+    FailoverMove:
+      type: object
+      additionalProperties: false
+      description: |
+        1.68.0, an admin's move of one build (host failover plan 5 D7), as the drain decides it now.
+      required:
+        [
+          buildId,
+          template,
+          worker,
+          host,
+          epoch,
+          asked,
+          graceSeconds,
+          by,
+          since,
+          state,
+          to,
+          hold,
+          holdDetail,
+        ]
+      properties:
+        buildId: { type: string }
+        template: { type: [string, 'null'] }
+        worker: { type: [string, 'null'] }
+        host: { type: string, description: the owner it was asked of }
+        epoch: { type: integer, description: the ownership epoch it was asked at }
+        asked: { type: [string, 'null'], description: 'the host asked for; null: the best target' }
+        graceSeconds: { type: integer, minimum: 0, maximum: 3600 }
+        by: { type: string }
+        since: { type: integer }
+        state:
+          type: string
+          enum: [asked, drain, spent]
+          description: |
+            `asked`: the request names the build's ownership now and is decided as a drain's
+            (released: `to`; held: `hold`); `drain`: its owner drains, and the drain decides it with
+            its own grace (the request is spent once that drain's release moves it); `spent`: the
+            record moved since (the move landed, or a crash takeover): the sweep drops it.
+        to:
+          type: [string, 'null']
+          description: the target as decided now, when released; provisional, as a drain's
+        hold:
+          type: [string, 'null']
+          description: why it is held now (a FailoverBuild `hold` value)
+        holdDetail: { type: [string, 'null'] }
+    BuildMove:
+      type: object
+      additionalProperties: false
+      description: 1.68.0, an admin's move request for one build (plan 5 D7), as stored.
+      required: [buildId, graceSeconds, to, host, epoch, by, since]
+      properties:
+        buildId: { type: string }
+        graceSeconds: { type: integer, minimum: 0, maximum: 3600 }
+        to: { type: [string, 'null'], description: 'the host asked for; null: the best target' }
+        host: { type: string, description: the owner it was asked of }
+        epoch: { type: integer, description: the ownership epoch it was asked at }
+        by: { type: string, description: the admin who asked }
+        since:
+          type: integer
+          description: epoch seconds it was asked; asked again for the same ownership keeps it
+    ReplicaSet:
+      type: object
+      additionalProperties: false
+      required: [template, members, coLocated]
+      properties:
+        template: { type: string }
+        members:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [buildId, replica, worker, owner]
+            properties:
+              buildId: { type: string }
+              replica: { type: integer }
+              worker: { type: string }
+              owner: { type: [string, 'null'], description: null with no ownership record }
+        coLocated: { type: boolean, description: two members have one owner }
     HostDrain:
       type: object
       description: |
@@ -5006,6 +5112,129 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/builds/{build}/move:
+    parameters:
+      - name: build
+        in: path
+        required: true
+        description: a registered build's id (`sha256:...`) or handle (`b-...`)
+        schema: { type: string }
+    put:
+      operationId: putBuildMove
+      summary: Move one build to another host, as a drain of its worker (an admin)
+      description: |
+        1.68.0 (host failover §6.5, plan 5 D7). Moves a host-managed build off its owner, which
+        does not drain: the owner's wanted answer lists its worker in `drain`, the agent drains and
+        stops it, and its `released` report moves the ownership record to `to` when that is still
+        a move target then, else to the best target (fewest of the build's replica siblings, then
+        fewest workers running, then the host id). Every build the worker carries moves with it, to
+        one target, or none does. Each of a drain's holds applies; one that applies now refuses the
+        request (`409 move_refused` with the hold as `reason`), one that arises later holds the
+        build where it runs (shown in GET /v1/admin/failover `moves`). The request is kept in the
+        template store (`hosts.json`) across restarts, for the owner and ownership epoch it was
+        asked of: once the record names another (the move done, a drain's release, a crash
+        takeover), it is spent and dropped, audited `build_move_cleared`. A host drained after the
+        request decides the build by its drain. Audited `build_move_set`; the move itself
+        `build_moved` with `cause: move`. The same request again writes nothing and answers
+        `record: null`; asked again for the same ownership it keeps its `since`, and any request
+        clears the agent's earlier `drain_failed` for the worker. Restores a replica set's spread
+        (`coLocated`). Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                to:
+                  type: string
+                  pattern: '^[a-z0-9][a-z0-9-]{0,30}$'
+                  description: a move target of the build's worker now; absent, the best one
+                graceSeconds: { type: integer, minimum: 0, maximum: 3600, default: 60 }
+      responses:
+        '200':
+          description: the request as stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [move, record]
+                properties:
+                  move: { $ref: '#/components/schemas/BuildMove' }
+                  record:
+                    type: [string, 'null']
+                    description: "the `host` provenance record's digest; null when nothing changed"
+        '400':
+          description: |
+            `invalid_request`: a malformed body (an unknown key, `graceSeconds` not a whole number
+            from 0 to 3600, `to` not a host id), or no template store (SH_PROVENANCE_DIR unset)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: no registered build has that id or handle'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `move_refused`, with `reason`: `not_host_managed` (an imported build), `no_owner` (no
+            ownership record, or its owner does not hold it), `draining` (its owner drains: the
+            drain moves it), `host_silent` (its owner sent no inventory for 60 s: a crash takeover
+            has it), `to_not_target` (`to` is not a move target of its worker now), or a drain hold
+            (`failover_off`, `worker_tokens_off`, `static_worker`, `relay_unchecked`, `not_shared`,
+            `agent_too_old`, `shared_root_not_ok`, `no_failover_target`,
+            `target_shared_root_not_ok`, `worker_shared`, `no_common_target`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`redis_unavailable`: the ownership or fence records could not be read'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteBuildMove
+      summary: Cancel a build's move (an admin)
+      description: |
+        1.68.0. The request goes: the owner's next wanted answer lists the worker in `run` again,
+        and the agent undoes its drain (or starts it again), as for an undrain; its `503 draining`
+        ends at once. A build already released has moved, and its request went with the move: the
+        cancel then answers `record: null`. Audited `build_move_cleared` (`cause: cancelled`). Any
+        admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: no request left
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [move, record]
+                properties:
+                  move: { type: 'null' }
+                  record:
+                    type: [string, 'null']
+                    description: "the `host` provenance record's digest; null when there was none"
+        '400':
+          description: '`invalid_request`: no template store (SH_PROVENANCE_DIR unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/policy:
     get:
       operationId: getPolicy
@@ -6232,8 +6461,11 @@ paths:
                       follow the crash path). The agent drains the worker over its control
                       socket, stops it, checks it is gone (a clean exit, its cgroups empty; for a
                       worker not running, its cgroups empty and the shared root's gate open) and
-                      reports `released` with `ownerEpoch`, or `drain_failed` with why. Absent when
-                      empty
+                      reports `released` with `ownerEpoch`, or `drain_failed` with why. (1.68.0)
+                      Of a host that does not drain, the workers of the builds an admin moves off
+                      it (PUT /v1/admin/builds/{build}/move, for its ownership now), each judged
+                      the same way, with every build that worker carries, and the move's grace and
+                      since. Absent when empty
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -6301,7 +6533,8 @@ paths:
         `ownerEpoch` (and `idle: true` when the worker was not running): the worker drained, its
         unit stopped cleanly and its cgroups are empty, so nothing of the build runs on the host.
         The control plane checks everything again on the report: the build's ownership record
-        names this host at `ownerEpoch`; the host drains and has sent an inventory within 60 s; the
+        names this host at `ownerEpoch`; the host drains (1.68.0: or an admin's move of the build's
+        worker is asked of it, `cause: move` on the audit line) and has sent an inventory within 60 s; the
         `drain` list's conditions hold; and no relay holds a live marker for the build. Then, in
         one epoch-checked step, the record moves to the target at `ownerEpoch + 1` (no fence wait:
         the host attested the stop): answered `{moved, ownerEpoch}`, audited `build_moved` with

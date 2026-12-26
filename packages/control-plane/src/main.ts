@@ -1094,6 +1094,7 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
       stores.hostLimits?.all(),
       Math.floor(Date.now() / 1000),
       stores.hostLimits?.allDrains(),
+      stores.hostLimits?.allMoves(),
     ),
     // github or oidc, per SH_IDENTITY_PROVIDER (identityProviderFromEnv above); the oidc
     // provider additionally carries the browser-callback half the seam defines.

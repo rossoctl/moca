@@ -26,6 +26,7 @@ import {
   type SharedRoot,
 } from './host-fence.js';
 import type { HostDrainRecord } from './host-limits.js';
+import { inputsKey } from './replica-set.js';
 import type { TemplateDoc } from './template-catalog.js';
 
 /**
@@ -101,6 +102,42 @@ export interface FailoverHostView {
   staticWorkers: number;
 }
 
+/**
+ * An admin's move of one build (plan 5 D7) as it stands: `asked`, the request names the build's
+ * ownership now and is decided as a drain's (released: `to` now; held: `hold`); `drain`, its owner
+ * drains, and the drain decides it (its own grace; the request is spent once the drain's release
+ * moves it); `spent`, the record moved since (the move done, a takeover): the sweep drops it.
+ */
+export interface FailoverMoveView {
+  buildId: string;
+  template: string | null;
+  worker: string | null;
+  /** The owner and epoch it was asked of. */
+  host: string;
+  epoch: number;
+  /** The host asked for; null: the best target. */
+  asked: string | null;
+  graceSeconds: number;
+  by: string;
+  since: number;
+  state: 'asked' | 'drain' | 'spent';
+  /** The target as decided now (provisional, as a drain's), when released. */
+  to: string | null;
+  hold: DrainHold | null;
+  holdDetail: string | null;
+}
+
+/**
+ * A replica set (plan 5 D2): a template's registered builds with an index and the same inputs, by
+ * index, each with its owner (null: no record). `coLocated`: two members have one owner, which a
+ * move restores (D7; never automatic).
+ */
+export interface ReplicaSetView {
+  template: string;
+  members: { buildId: string; replica: number; worker: string; owner: string | null }[];
+  coLocated: boolean;
+}
+
 export interface FailoverView {
   replica: string;
   now: number;
@@ -112,6 +149,10 @@ export interface FailoverView {
     | { ok: false; reason: FenceRefusal };
   hosts: FailoverHostView[];
   builds: FailoverBuildView[];
+  /** The move requests (plan 5 D7), by build id. */
+  moves: FailoverMoveView[];
+  /** Every replica set, by template then its first member's id. */
+  replicaSets: ReplicaSetView[];
   malformed: { owners: string[]; hosts: string[] };
 }
 
@@ -275,6 +316,35 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
     }),
   );
 
+  const moves: FailoverMoveView[] = [...(deps.hosts?.moves() ?? [])]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([buildId, m]) => {
+      const o = all.owners.get(buildId);
+      const dr = drainOf.get(buildId);
+      const state =
+        o?.host !== m.host || o.epoch !== m.epoch
+          ? 'spent'
+          : deps.hosts?.drain(m.host)
+            ? 'drain'
+            : 'asked';
+      return {
+        buildId,
+        template: docOf.get(buildId)?.doc.id ?? null,
+        worker: docOf.get(buildId)?.worker ?? null,
+        host: m.host,
+        epoch: m.epoch,
+        asked: m.to ?? null,
+        graceSeconds: m.graceSeconds,
+        by: m.by,
+        since: m.since,
+        state,
+        to: state !== 'spent' && dr?.d.kind === 'release' ? dr.d.to : null,
+        hold: state !== 'spent' && dr?.d.kind === 'hold' ? dr.d.reason : null,
+        holdDetail: state !== 'spent' && dr?.d.kind === 'hold' ? (dr.d.detail ?? null) : null,
+      };
+    });
+  const replicaSets = replicaSetsOf(docs, all.owners);
+
   const startedAt = mem?.startedMs;
   return {
     replica: hostname(),
@@ -288,8 +358,55 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
       : { ok: false, reason: fence.reason },
     hosts: host === undefined ? hosts : hosts.filter((h) => h.id === host),
     builds: host === undefined ? builds : builds.filter((b) => b.owner === host),
+    moves: host === undefined ? moves : moves.filter((m) => m.host === host),
+    replicaSets:
+      host === undefined
+        ? replicaSets
+        : replicaSets.filter((r) => r.members.some((x) => x.owner === host)),
     malformed: { owners: [...all.malformed].sort(), hosts: [...records.malformed].sort() },
   };
+}
+
+/** The replica sets (ReplicaSetView), from the catalog and the ownership records. */
+function replicaSetsOf(
+  docs: readonly TemplateDoc[],
+  owners: ReadonlyMap<string, { host: string }>,
+): ReplicaSetView[] {
+  const out: ReplicaSetView[] = [];
+  for (const d of docs) {
+    const sets = new Map<string, ReplicaSetView['members']>();
+    for (const b of d.builds) {
+      if (b.status !== 'registered' || b.replica === undefined) continue;
+      const k = inputsKey(b);
+      if (k === undefined) continue;
+      sets.set(k, [
+        ...(sets.get(k) ?? []),
+        {
+          buildId: b.buildId,
+          replica: b.replica,
+          worker: b.worker,
+          owner: owners.get(b.buildId)?.host ?? null,
+        },
+      ]);
+    }
+    for (const members of sets.values()) {
+      members.sort(
+        (a, b) =>
+          a.replica - b.replica || (a.buildId < b.buildId ? -1 : a.buildId > b.buildId ? 1 : 0),
+      );
+      const owned = members.flatMap((m) => (m.owner === null ? [] : [m.owner]));
+      out.push({ template: d.id, members, coLocated: new Set(owned).size < owned.length });
+    }
+  }
+  return out.sort((a, b) =>
+    a.template !== b.template
+      ? a.template < b.template
+        ? -1
+        : 1
+      : a.members[0]!.buildId < b.members[0]!.buildId
+        ? -1
+        : 1,
+  );
 }
 
 /** Each fence term's maximum over the counted hosts, as fenceOf reads them (called when ok). */

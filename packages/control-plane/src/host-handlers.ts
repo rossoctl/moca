@@ -12,6 +12,8 @@ import {
   DEFAULT_OWNER_LIVE_S,
   drainDecisions,
   drainReleasesFor,
+  clearMove,
+  liveMoves,
   HOST_SILENT_S,
   hostLives,
   type DrainDecision,
@@ -25,7 +27,13 @@ import {
   sha256Hex,
   type ProvenanceStore,
 } from './provenance.js';
-import { limitsOf, narrowLimits, type HostDrainRecord, type HostLimits } from './host-limits.js';
+import {
+  limitsOf,
+  narrowLimits,
+  type BuildMoveRecord,
+  type HostDrainRecord,
+  type HostLimits,
+} from './host-limits.js';
 import {
   buildById,
   buildByRef,
@@ -339,15 +347,50 @@ export class HostRegistry {
    * `startedAtS`: when this control plane started (epoch s), from which an unseen host may be
    * copying for HOST_STALE_S (mayBeCopying); absent, the first mayBeCopying call's time, which is no
    * earlier, so the window only grows. `drains`: the hosts store's drains, so a draining host is
-   * one before its first inventory.
+   * one before its first inventory. `moves`: the hosts store's move requests (plan 5 D7), so a
+   * restart forgets none.
    */
   constructor(
     narrowings: Iterable<[string, HostLimits]> = [],
     private startedAtS?: number,
     drains: Iterable<[string, HostDrainRecord]> = [],
+    moves: Iterable<[string, BuildMoveRecord]> = [],
   ) {
     for (const [id, n] of narrowings) this.narrowed.set(id, limitsOf(n));
     for (const [id, dr] of drains) this.drained.set(id, { ...dr });
+    for (const [id, m] of moves) this.moveReqs.set(id, { ...m });
+  }
+  /** buildId -> an admin's move request (plan 5 D7), as the hosts store holds it. */
+  private readonly moveReqs = new Map<string, BuildMoveRecord>();
+  /** Sets (or clears, undefined) a build's move request, as the hosts store now holds it. */
+  setMove(buildId: string, m: BuildMoveRecord | undefined): void {
+    if (m) this.moveReqs.set(buildId, { ...m });
+    else this.moveReqs.delete(buildId);
+  }
+  /** A build's move request, if any. */
+  move(buildId: string): BuildMoveRecord | undefined {
+    const m = this.moveReqs.get(buildId);
+    return m && { ...m };
+  }
+  /** Every move request, by build id; of those asked of `host` alone when given. */
+  moves(host?: string): Map<string, BuildMoveRecord> {
+    return new Map(
+      [...this.moveReqs]
+        .filter(([, m]) => host === undefined || m.host === host)
+        .map(([id, m]) => [id, { ...m }]),
+    );
+  }
+  /**
+   * Forgets the agent's drain failures of these builds on `host` (a move asked again or cancelled:
+   * the worker is tried afresh, as any change of a host's drain does for all of them).
+   */
+  forgetDrainFailed(host: string, buildIds: Iterable<string>): void {
+    const st = this.hosts.get(host);
+    if (!st?.drainFailed) return;
+    const f = { ...st.drainFailed };
+    for (const id of buildIds) delete f[id];
+    const { drainFailed: _f, ...rest } = st;
+    this.hosts.set(host, Object.keys(f).length ? { ...rest, drainFailed: f } : rest);
   }
   /**
    * buildId -> its worker, and until when (epoch s) a turn of a session pinned to it keeps that
@@ -1081,7 +1124,10 @@ async function releaseOwnership(
   if (rec.host !== host || rec.epoch !== ownerEpoch)
     return refuse('stale', `its record names ${rec.host} at epoch ${rec.epoch}`);
   const st = deps.hosts!.get(host)!;
-  if (!st.drain) return refuse('not_draining', `host ${host} is not draining`);
+  // A host that does not drain releases only the workers of the builds an admin moves off it (plan
+  // 5 D7), decided below as a drain's (drainDecisions with liveMoves).
+  if (!st.drain && deps.hosts!.moves(host).size === 0)
+    return refuse('not_draining', `host ${host} is not draining, and no move off it is asked`);
   const nowMs = deps.now();
   const hosts = await fence.all();
   const lastS = Math.max(st.at, hosts.records.get(host)?.at ?? -Infinity);
@@ -1093,7 +1139,7 @@ async function releaseOwnership(
   const all = (await owners.all()).owners;
   const ds = drainDecisions({
     host,
-    drain: st.drain,
+    ...(st.drain ? { drain: st.drain } : { moves: liveMoves(deps, host, all) }),
     owners: all,
     hosts,
     docs,
@@ -1110,6 +1156,11 @@ async function releaseOwnership(
   // Not reached: the build is registered, its record names this host and the host holds it (an
   // inventory holds manifest hashes only, so it is host-managed), which is all drainDecisions lists
   // a build for. Refused rather than assumed.
+  if (!d && !st.drain)
+    return refuse(
+      'not_draining',
+      `host ${host} is not draining, and no move of this build is asked`,
+    );
   if (!d)
     return refuse('missing', 'no release decision for it: not a host-managed build held here');
   if (d.kind === 'hold') {
@@ -1171,11 +1222,13 @@ async function releaseOwnership(
     cur.running = cur.running.filter((y) => y !== id);
     if (cur.refused) delete cur.refused[id];
   }
+  // A host's drain, or an admin's move of the worker (plan 5 D7) when it does not drain.
+  const cause = st.drain ? 'drain' : 'move';
   for (const x of unit) {
     const id = x.buildId;
     const epoch = epochOf(id, x);
     console.error(
-      `drain: build ${id} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}${id === buildId ? '' : ` (with ${buildId}: one worker)`}`,
+      `${cause}: build ${id} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}${id === buildId ? '' : ` (with ${buildId}: one worker)`}`,
     );
     // The control plane's decision, as the sweep's crash move is; `cause` tells the two apart.
     await auditBestEffort(deps, 'failover', id, {
@@ -1185,7 +1238,7 @@ async function releaseOwnership(
       host: d.to,
       fromHost: host,
       ownerEpoch: epoch,
-      cause: 'drain',
+      cause,
     });
     const xd =
       id === buildId
@@ -1204,6 +1257,21 @@ async function releaseOwnership(
         ...(idle ? { idle } : {}),
       },
     });
+  }
+  // The unit's move requests are done (a host drain's release spends them too): dropped, best
+  // effort; one left by a failed write is spent (its record moved), and the sweep drops it.
+  for (const x of unit) {
+    if (!deps.hosts!.move(x.buildId)) continue;
+    try {
+      await clearMove(deps, x.buildId, 'moved', 'control-plane', {
+        host,
+        epoch: epochOf(x.buildId, x) - 1,
+      });
+    } catch (e) {
+      console.error(
+        `move: build ${x.buildId}'s move request not cleared: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
   }
   return { status: 200, body: { moved: d.to, ownerEpoch: ownerEpoch + 1 } };
 }
@@ -1945,8 +2013,12 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
     const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
     for (const id of running) delete refused[id];
-    // The agent's drain failures outlive its inventories while the host drains (the view reads them).
-    const drainFailed = deps.hosts?.drain(host) ? deps.hosts.get(host)?.drainFailed : undefined;
+    // The agent's drain failures outlive its inventories while the host drains, or while a build's
+    // move is asked of it (plan 5 D7): they hold the build, and the view reads them.
+    const drainFailed =
+      deps.hosts?.drain(host) || (deps.hosts?.moves(host).size ?? 0) > 0
+        ? deps.hosts!.get(host)?.drainFailed
+        : undefined;
     const at = seconds(deps);
     // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time and
     // `shared` in Redis, every inventory, so the orphan wait and T_fence survive a control-plane
@@ -2651,7 +2723,9 @@ async function drainReleasesOf(
   const out = new Map<string, Extract<DrainDecision, { kind: 'release' }>>();
   const none = { releases: out, decided: true };
   const nowMs = deps.now();
-  if (!mine?.drain || !deps.hostFence || !deps.hosts) return none;
+  // A host that does not drain is asked only for the builds an admin moves off it (plan 5 D7).
+  if (!mine || !deps.hostFence || !deps.hosts) return none;
+  if (!mine.drain && deps.hosts.moves(host).size === 0) return none;
   const registry = deps.hosts;
   // Not decided: the last decided answer's releases, those still held here, registered and not
   // failed since, so the agent goes on with its drain rather than undo it (final review M4).

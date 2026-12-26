@@ -728,6 +728,27 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'getFailoverView',
   },
+  // An admin's move of one build off its owner (host failover plan 5 D7), and its cancel: a drain of
+  // its worker alone. 'admin' as the drain routes, so the installer bearer can cancel one while the
+  // identity provider is down.
+  {
+    method: 'PUT',
+    path: '/v1/admin/builds/{build}/move',
+    auth: 'admin',
+    sessionScoped: false,
+    // No body is a move to the best target with the default grace (parseBuildMove).
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'putBuildMove',
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/admin/builds/{build}/move',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'deleteBuildMove',
+  },
   {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
     // checks inside the handler still bound what any caller may write.

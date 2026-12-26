@@ -57,6 +57,9 @@ const SHARED = [
   'GET /v1/admin/settings',
   // Host failover plan 4c D10: the operator view of crash takeover and the drain.
   'GET /v1/admin/failover',
+  // One build's move (host failover plan 5 D7): an operator act, as the drain is.
+  'PUT /v1/admin/builds/{build}/move',
+  'DELETE /v1/admin/builds/{build}/move',
   'PUT /v1/policy',
   // #1206: the policy write's dry run.
   'POST /v1/policy/dry-run',

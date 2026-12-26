@@ -2479,3 +2479,126 @@ describe('anti-affinity: a replica moves to a host that owns none of its sibling
     ).toEqual(new Map());
   });
 });
+
+describe('drainDecisions: a one-build move on a host that does not drain (plan 5 D7)', () => {
+  const HANDLE = `b-${'1'.repeat(26)}`;
+  const FENCED = workerIdOf('t1', HANDLE);
+  const OTHER = `sha256:${'b'.repeat(64)}`;
+  const OTHER_HANDLE = `b-${'2'.repeat(26)}`;
+  const MOVE = { graceS: 30, since: NOW_S - 5 };
+  /** t1 with BUILD (and OTHER, its own worker), both owned by host-a and held there; b and c copies. */
+  function docs(): TemplateDoc[] {
+    const d = docOf({
+      worker: FENCED,
+      copies: { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S } },
+    });
+    d.builds.push({
+      ...d.builds[0]!,
+      buildId: OTHER,
+      handle: OTHER_HANDLE,
+      worker: workerIdOf('t1', OTHER_HANDLE),
+    });
+    return [d];
+  }
+  const holds = { [BUILD]: 't1', [OTHER]: 't1' };
+  function mIn(
+    moves: Map<string, { to?: string; graceS: number; since: number }>,
+    over: { failover?: boolean; liveV?: boolean; drain?: boolean } = {},
+  ) {
+    const owner = (): BuildOwner => ({
+      host: 'host-a',
+      epoch: 3,
+      ...(over.liveV === false ? {} : { liveV: LIVE_V, liveVAt: NOW_MS - 60_000 }),
+    });
+    return {
+      host: 'host-a',
+      ...(over.drain
+        ? { drain: { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 } }
+        : {}),
+      moves,
+      owners: new Map<string, BuildOwner>([
+        [BUILD, owner()],
+        [OTHER, owner()],
+      ]),
+      hosts: {
+        records: new Map(
+          Object.entries({
+            'host-a': shared(NOW_S - 1),
+            'host-b': shared(NOW_S),
+            'host-c': shared(NOW_S),
+          }),
+        ),
+        malformed: [],
+      },
+      docs: docs(),
+      live: new Map(
+        Object.entries({
+          'host-a': view({ holds }),
+          'host-b': view({ holds }),
+          'host-c': view({ holds }),
+        }),
+      ),
+      draining: new Set<string>(),
+      drainFailed: {},
+      nowMs: NOW_MS,
+      silentS: HOST_SILENT_S,
+      failover: over.failover ?? true,
+      workerTokens: true,
+      drainCapable: true,
+    };
+  }
+
+  it("decides only the moved build's worker, with the move's grace and since, to the best target", () => {
+    expect(drainDecisions(mIn(new Map([[BUILD, MOVE]])))).toEqual([
+      {
+        kind: 'release',
+        buildId: BUILD,
+        worker: FENCED,
+        epoch: 3,
+        to: 'host-b',
+        graceS: 30,
+        since: NOW_S - 5,
+      },
+    ]);
+  });
+
+  it('a `to` among the targets is the target; one that is not, the best', () => {
+    const to = (t: string) =>
+      drainDecisions(mIn(new Map([[BUILD, { ...MOVE, to: t }]]))).map((d) =>
+        d.kind === 'release' ? d.to : d.reason,
+      );
+    expect(to('host-c')).toEqual(['host-c']);
+    expect(to('host-z')).toEqual(['host-b']);
+  });
+
+  it('every drain hold applies to a moved build (relay_unchecked, failover_off)', () => {
+    const hold = (over: Parameters<typeof mIn>[1]) =>
+      drainDecisions(mIn(new Map([[BUILD, MOVE]]), over)).map((d) =>
+        d.kind === 'hold' ? d.reason : d.kind,
+      );
+    expect(hold({ liveV: false })).toEqual(['relay_unchecked']);
+    expect(hold({ failover: false })).toEqual(['failover_off']);
+  });
+
+  it("no move asked and no drain: nothing is decided; a drain decides every build with the drain's grace", () => {
+    expect(drainDecisions(mIn(new Map()))).toEqual([]);
+    const ds = drainDecisions(mIn(new Map([[BUILD, MOVE]]), { drain: true }));
+    expect(ds.map((d) => d.buildId).sort()).toEqual([BUILD, OTHER].sort());
+    expect(ds.every((d) => d.kind === 'release' && d.graceS === 120)).toBe(true);
+  });
+
+  it('two moved replicas of one set on one host go to two hosts (in-pass counting, D4)', () => {
+    const i = mIn(
+      new Map([
+        [BUILD, MOVE],
+        [OTHER, MOVE],
+      ]),
+    );
+    for (const b of i.docs[0]!.builds) {
+      b.replica = b.buildId === BUILD ? 0 : 1;
+      b.request = { image: 'img@sha256:1', spec: {} };
+    }
+    const to = drainDecisions(i).map((d) => (d.kind === 'release' ? d.to : d.reason));
+    expect(new Set(to)).toEqual(new Set(['host-b', 'host-c']));
+  });
+});

@@ -457,7 +457,11 @@ export class OwnershipIndex {
     /** On a `build_moved`: the owner the build moved from, and the ownership epoch it moved to. */
     fromHost?: string;
     ownerEpoch?: number;
-    /** On a `build_moved`: `drain` for a draining host's ownership release (plan 4c D5); absent for a crash move. */
+    /**
+     * On a `build_moved`: `drain` for a draining host's ownership release (plan 4c D5), `move` for
+     * an admin's one-build move (plan 5 D7); absent for a crash move. On a `build_move_cleared`:
+     * `cancelled`, `moved`, `owner_changed` or `build_gone`.
+     */
     cause?: string;
     /** The gating rule ids a policy refusal failed, comma-separated (spec §8.1). */
     rules?: string;
