@@ -87,6 +87,13 @@ export interface Migration {
    * before acknowledging it.
    */
   undoEnded?: true;
+  /**
+   * The Moca Pi sessions the migration repins (re-review 2, M-D), fixed once, while `moved`, before
+   * any is repinned, so a resumed rewrite and the undo act on the same set: of the old template, the
+   * sessions whose key (their id) the agent moved; for a fold into another template, every session
+   * pinned to the old build or of the old template with no build (its only worker was the old one).
+   */
+  sessions?: string[];
 }
 
 /** A migration's close bound past its grace, s: the drain's 90 and a move pass (plan 5). */
@@ -108,6 +115,13 @@ export const MIGRATE_REASON_MAX = 200;
 /** The states in which a migration is open: asked of its host, or being written. */
 export const isOpen = (m: Migration): boolean =>
   m.state === 'draining' || m.state === 'moved' || m.state === 'undoing';
+
+/**
+ * An undo ended early, its outcome not yet acknowledged (re-review M-B and 2): the agent is rolling
+ * it forward, the moved keys going back into the target's root, so those keys still answer 503.
+ */
+export const rollingForward = (m: Migration): boolean =>
+  m.state === 'done' && m.undoEnded === true && m.acked !== m.attempt;
 
 /** The old worker's sandboxes answer 503 `migrating`: every record naming it (D8). */
 export const migratingFrom = (m: Migration): boolean =>
@@ -133,6 +147,7 @@ const KEYS = new Set([
   'acked',
   'movedBack',
   'undoEnded',
+  'sessions',
 ]);
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -170,7 +185,9 @@ export function isMigration(v: unknown): v is Migration {
     isInt(v.attempt, 1, Number.MAX_SAFE_INTEGER) &&
     (v.acked === undefined || isInt(v.acked, 1, Number.MAX_SAFE_INTEGER)) &&
     (v.movedBack === undefined || v.movedBack === true) &&
-    (v.undoEnded === undefined || v.undoEnded === true)
+    (v.undoEnded === undefined || v.undoEnded === true) &&
+    (v.sessions === undefined ||
+      (Array.isArray(v.sessions) && v.sessions.every((k) => typeof k === 'string' && k !== '')))
   );
 }
 
@@ -271,6 +288,11 @@ export class MigrationStore {
    */
   refusalFor(x: { worker: string; wsk?: string; buildId?: string }): Migration | undefined {
     for (const m of Object.values(this.doc.migrations)) {
+      if (rollingForward(m)) {
+        if (x.wsk !== undefined && x.worker === m.to.worker && this.keysOf(m).has(x.wsk))
+          return copyOf(m);
+        continue;
+      }
       if (!isOpen(m)) continue;
       const hit =
         x.wsk === undefined
@@ -298,6 +320,10 @@ export class MigrationStore {
   }): Migration | undefined {
     const pinned = rec.sandboxBuildId?.startsWith('sha256:') === true;
     for (const m of Object.values(this.doc.migrations)) {
+      if (rollingForward(m)) {
+        if (this.keysOf(m).has(rec.sessionId)) return copyOf(m);
+        continue;
+      }
       if (!isOpen(m)) continue;
       const hit = migratingFrom(m)
         ? rec.sandboxBuildId === m.from.buildId ||
@@ -327,7 +353,7 @@ export class MigrationStore {
 
   private keysOf(m: Migration): ReadonlySet<string> {
     let k = this.keySets.get(m);
-    if (!k) this.keySets.set(m, (k = new Set(m.keys ?? [])));
+    if (!k) this.keySets.set(m, (k = new Set([...(m.keys ?? []), ...(m.sessions ?? [])])));
     return k;
   }
 

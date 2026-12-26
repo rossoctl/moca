@@ -496,17 +496,13 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
       );
       if (out === 'rewritten') rewritten++;
     }
-    // The Moca Pi sessions on the old build follow too (review M1): repinned to the target, each by
+    // The Moca Pi sessions whose workspace was on the old worker follow too (review M1), each by
     // one conditional script that moves its build index entry with it, so its turns run on the
-    // target's worker, where its key is. Those the index lists, and those it never did (re-review
-    // Should-fix 2: made before it, or before a template store, with no build but the old
-    // template), found by a bounded scan.
+    // target's worker, where its key is. Which sessions (re-review 2, M-D) is fixed once, before any
+    // is repinned (sessionsToRepin), so a resumed rewrite and the undo act on the same set.
+    const set = await sessionsToRepin(deps, s, worker);
     let repinned = 0;
-    const sids = new Set([
-      ...(await deps.index.sessionsOnBuild(m.from.buildId)),
-      ...(await deps.index.scanSessionIds()),
-    ]);
-    for (const sid of sids)
+    for (const sid of set)
       if (
         await deps.index.repinSession(
           sid,
@@ -536,6 +532,42 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
 }
 
 /**
+ * The sessions a `moved` migration repins (re-review 2, M-D), stored as its `sessions` the first
+ * time (under the lock, before any is repinned), read back after that. Of the old worker's own
+ * template, the data plane placed a session pinned to its imported build by template, so it may
+ * live on a replica already: only those whose key (their id) the agent moved, each read, no scan.
+ * Folded into another template (`default-w2` into `default`), the old worker was the template's
+ * only worker: every session pinned to the old build, or of the old template with no build, found
+ * by the build index and a bounded scan.
+ */
+async function sessionsToRepin(deps: CpDeps, s: MigrationStore, worker: string): Promise<string[]> {
+  const m = s.get(worker)!;
+  if (m.sessions !== undefined) return m.sessions;
+  const fold = m.from.template !== m.to.template;
+  const candidates = fold
+    ? new Set([
+        ...(await deps.index.sessionsOnBuild(m.from.buildId)),
+        ...(await deps.index.scanSessionIds()),
+      ])
+    : new Set(m.keys ?? []);
+  const set: string[] = [];
+  for (const sid of candidates) {
+    const r = await deps.index.get(sid);
+    if (!r) continue;
+    const pinned = r.sandboxBuildId === m.from.buildId;
+    const unpinned = !r.sandboxBuildId && r.sandboxTemplate === m.from.template;
+    if (pinned || unpinned) set.push(sid);
+  }
+  const { migration } = await s.change(
+    worker,
+    (cur) =>
+      cur?.state === 'moved' && cur.sessions === undefined ? { ...cur, sessions: set } : cur!,
+    'control-plane',
+  );
+  return migration.sessions ?? set;
+}
+
+/**
  * The rewrite back of an undo (D10): only the records whose workspace key the migration moved
  * (its `keys`) and that name the target's worker now; a sandbox created on the target since keeps
  * it. Then `undone`.
@@ -558,10 +590,11 @@ function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Mi
       );
       if (out === 'rewritten') rewritten++;
     }
-    // The sessions whose key moved back (a session's key is its id), pinned back to the old build
-    // and template (review M1), indexed or not; one created on the target since keeps it.
+    // The sessions the migration repinned (its `sessions`; a migration from before re-review 2 has
+    // none, and then its moved keys, a session's key being its id), pinned back to the old build and
+    // template (review M1); one created on the target since keeps it.
     let repinned = 0;
-    for (const sid of keys)
+    for (const sid of m.sessions ?? keys)
       if (
         await deps.index.repinSession(
           sid,
@@ -746,6 +779,8 @@ export async function migrationReport(
     await s.change(
       worker,
       (cur) => {
+        if (cur?.state === 'undoing' && cur.attempt === m.attempt && cur.movedBack === true)
+          return cur;
         if (cur?.state !== 'undoing' || cur.attempt !== m.attempt)
           refuse('not_open', `${worker}'s undo is ${cur?.state}: move the keys forward again`);
         return { ...cur, movedBack: true };
@@ -764,6 +799,9 @@ export async function migrationReport(
   await s.change(
     worker,
     (cur) => {
+      // A same-attempt `migrated` that landed first (re-review 2, M-C): the files are reported
+      // moved either way, so this one succeeds too, and finishes the rewrite below.
+      if (cur?.state === 'moved' && cur.attempt === m.attempt) return cur;
       if (cur?.state !== 'draining' || cur.attempt !== m.attempt)
         refuse('not_open', `${worker}'s migration is ${cur?.state}: move the files back`);
       return { ...cur, state: 'moved', keys };
@@ -870,8 +908,13 @@ async function finishUndoReport(
   event: string,
 ): Promise<{ status: number; body: unknown }> {
   const after = await finishUndo(deps, s, worker);
+  // Not reached (movedBack landed for this attempt, and nothing ends it after): a retry, never a
+  // "move the keys forward", which the records may no longer agree with.
   if (after.state !== 'undone')
-    refuse('not_open', `${worker}'s undo is ${after.state}: move the keys forward again`);
+    throw new CpError(
+      'redis_unavailable',
+      `${worker}'s undo rewrite is not finished (${after.state}): send the report again`,
+    );
   return { status: 200, body: { recorded: event } };
 }
 

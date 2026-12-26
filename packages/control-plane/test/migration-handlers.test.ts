@@ -1394,3 +1394,134 @@ describe('sessions outside the build index, and a target gone (re-review Should-
     expect(e!.message).toContain(H0);
   });
 });
+
+describe('re-review 2 (M-C, M-D, should-fix)', () => {
+  async function session(d: TestDeps, template: string) {
+    const r = await HANDLERS.createSession!(
+      ctx({ principal: alice, body: { sandbox: { template } } }),
+      d,
+    );
+    return (r.body as Body).sessionId as string;
+  }
+
+  it('M-C: two same-attempt `migrated` reports racing both answer 200, and the records move once', async () => {
+    const { d, w0 } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    const body = { event: 'migrated', worker: OLD, keys: [s.live] };
+    const out = await Promise.all(
+      [report(d, body), report(d, body)].map((p) =>
+        p.then(
+          (r) => (r.body as Body).recorded,
+          (e: Body) => e.extra?.reason ?? e.code,
+        ),
+      ),
+    );
+    expect(out).toEqual(['migrated', 'migrated']);
+    expect(d.migrations!.get(OLD)?.state).toBe('done');
+    expect((await rec(d, s.live))!.worker).toBe(w0);
+  });
+
+  it('M-D: a same-template migration repins only the sessions whose key moved; one living on replica 1 is left', async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const moved = await session(d, 'default');
+    const elsewhere = await session(d, 'default');
+    for (const sid of [moved, elsewhere])
+      expect((await d.index.get(sid))!.sandboxBuildId).toBe(importedBuildId(OLD));
+    await start(d, { worker: OLD });
+    // `elsewhere`'s workspace lives on replica 1 (the data plane placed it there by template): not
+    // a key of the old worker's root.
+    await report(d, { event: 'migrated', worker: OLD, keys: [moved] });
+    expect(await d.index.get(moved)).toMatchObject({ sandboxBuildId: H0 });
+    expect((await d.index.get(elsewhere))!.sandboxBuildId).toBe(importedBuildId(OLD));
+    await report(d, { event: 'migrate_ack', worker: OLD });
+    await undo(d);
+    await report(d, { event: 'migrated', worker: OLD, undo: true });
+    expect((await d.index.get(moved))!.sandboxBuildId).toBe(importedBuildId(OLD));
+    expect((await d.index.get(elsewhere))!.sandboxBuildId).toBe(importedBuildId(OLD));
+  });
+
+  it('M-D: the fold repins every `default-w2` session, its key moved or not, and the undo reverses that set', async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const a = await session(d, 'default-w2');
+    const b = await session(d, 'default-w2');
+    const other = await session(d, 'default');
+    // A `default` session pinned to replica 1 before the fold: not the fold's, and the undo must not
+    // send it to `default-w2`.
+    const onH1 = await session(d, `default@${H1}`);
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [a] }, 'host-b');
+    for (const sid of [a, b])
+      expect(await d.index.get(sid)).toMatchObject({
+        sandboxTemplate: 'default',
+        sandboxBuildId: H1,
+      });
+    expect((await d.index.get(other))!.sandboxBuildId).toBe(importedBuildId(OLD));
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    await undo(d, OLD2);
+    await report(d, { event: 'migrated', worker: OLD2, undo: true }, 'host-b');
+    for (const sid of [a, b])
+      expect(await d.index.get(sid)).toMatchObject({
+        sandboxTemplate: 'default-w2',
+        sandboxBuildId: importedBuildId(OLD2),
+      });
+    expect(await d.index.get(onH1)).toMatchObject({
+      sandboxTemplate: 'default',
+      sandboxBuildId: H1,
+    });
+    expect(d.migrations!.get(OLD2)?.sessions?.sort()).toEqual([a, b].sort());
+  });
+
+  it('a moved-back undo is finished at start (resumeMigrations)', async () => {
+    const { d, dir, provenance } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    await undo(d);
+    const m = d.migrations!.get(OLD)!;
+    writeFileSync(
+      join(dir, 'migrations.json'),
+      JSON.stringify({ migrations: { [OLD]: { ...m, movedBack: true } } }),
+    );
+    d.migrations = new MigrationStore({ dir, provenance });
+    await resumeMigrations(d);
+    expect(d.migrations.get(OLD)?.state).toBe('undone');
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+  });
+
+  it("after `undo_ended`, the moved keys' sandboxes and sessions answer 503 until the agent's migrate_ack", async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const sid = await session(d, 'default');
+    const s = await oldSandboxes(d);
+    const other = await stored(d, { worker: OLD, buildId: importedBuildId(OLD) });
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live, sid, other.wsk] });
+    await report(d, { event: 'migrate_ack', worker: OLD });
+    await undo(d);
+    await cancel(d);
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'done', undoEnded: true });
+    expect(await refused(mint(d, s.live))).toMatchObject({ migrating: true });
+    expect(
+      sessionMigrationRefusal(
+        d.migrations,
+        { sessionId: sid, sandboxTemplate: 'default', sandboxBuildId: H0 },
+        NOW_S,
+      ),
+    ).not.toBeNull();
+    // A sandbox on the target whose key did not move is not held.
+    const fresh = await stored(d, { worker: (await rec(d, s.live))!.worker, buildId: H0 });
+    expect((await mint(d, fresh.id)).status).toBe(200);
+    await report(d, { event: 'migrate_ack', worker: OLD, undo: true });
+    expect((await mint(d, s.live)).status).toBe(200);
+    expect(
+      sessionMigrationRefusal(
+        d.migrations,
+        { sessionId: sid, sandboxTemplate: 'default', sandboxBuildId: H0 },
+        NOW_S,
+      ),
+    ).toBeNull();
+  });
+});

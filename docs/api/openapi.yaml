@@ -2147,7 +2147,16 @@ components:
           enum: [true]
           description: |
             `done` again because its undo ended early (a cancel, `migrate_failed`, `stale` or
-            `host_silent` while undoing); its entry says `outcome: undo_ended`
+            `host_silent` while undoing); its entry says `outcome: undo_ended`, and its moved keys
+            answer `503 host_unavailable` with `migrating` until the agent's `migrate_ack`
+        sessions:
+          type: array
+          items: { type: string }
+          description: |
+            the Moca Pi sessions the migration repins, fixed once while `moved`: of the old
+            worker's own template, those whose key the agent moved; for a fold into another
+            template, every session pinned to the old build or of the old template with no build.
+            The undo repins back exactly these
     ReplicaSet:
       type: object
       additionalProperties: false
@@ -7018,7 +7027,7 @@ paths:
         mean keep the files; only `409` with `stale`, `host_silent` or `not_open` means move them
         back (an undo's: move the keys forward again). The state change under the store's lock
         decides: a `migrated` that a cancel overtook is answered `not_open`, and an undo's is
-        answered 200 only once its rewrite back ran.
+        answered 200 only once its rewrite back ran. Two `migrated` of one attempt both answer 200.
         `migrate_drained` (with `undo` for an undo): the worker drained and stopped, kept once as
         `drainedAt`. `migrated` with `keys` (every workspace key moved; `openLeases`, how many
         moved lease states were open): taken while the migration is `draining`, the host has sent

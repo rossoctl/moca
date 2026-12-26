@@ -80,6 +80,8 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   The data plane passes an interactive turn's `503 host_unavailable` through with its wait
   fields and Retry-After, and hands a queued turn's refused claim back without charging an
   attempt (for up to two hours).
+  The sessions a migration repins are fixed once as its `sessions`: of the same template, those
+  whose key moved; for a fold, every session of the old template. The undo reverses that set.
 
 ## 1.67.0
 
