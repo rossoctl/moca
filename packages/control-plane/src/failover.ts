@@ -13,6 +13,7 @@ import {
 } from './host-fence.js';
 import { heldBy, workerIdOf } from './host-handlers.js';
 import type { HostDrainRecord } from './host-limits.js';
+import { inputsKey } from './replica-set.js';
 import type { TemplateDoc } from './template-catalog.js';
 
 /**
@@ -276,7 +277,9 @@ export function targetOf(
 /**
  * Every move target targetOf could pick, best first (targetOf's is the first): the rules and the
  * order are targetOf's, and the order is the same for every build (fewest workers running, then the
- * host id), so the targets of several builds keep it when intersected (drainDecisions).
+ * host id), so the targets of several builds keep it when intersected (drainDecisions). `avoid`
+ * (plan 5 D4, siblingsOwned) ranks first when given: fewest siblings, then that order. The callers
+ * that move a unit rank the unit's common targets by its own `avoid` (apart), which is the same.
  */
 export function targetsOf(
   buildId: string,
@@ -287,6 +290,7 @@ export function targetsOf(
   nowMs: number,
   silentS: number,
   draining: ReadonlySet<string>,
+  avoid: ReadonlyMap<string, number> = new Map(),
 ): { to: string[] } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
   const builds = docs.flatMap((d) =>
     d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
@@ -316,7 +320,54 @@ export function targetsOf(
   const ok = held.filter((h) => rootOf(records.get(h.id)!, live.get(h.id)) === 'ok');
   if (ok.length === 0) return { stuck: 'target_shared_root_not_ok' };
   ok.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { to: ok.map((h) => h.id) };
+  const to = ok.map((h) => h.id);
+  return { to: apart(to, avoid) };
+}
+
+/**
+ * `hosts`, in targetsOf's order, ranked again by `avoid` first (plan 5 D4): fewest siblings, then
+ * the order they came in (a stable sort). Never drops a host: anti-affinity is a preference, never a
+ * hold, so a host that owns a sibling is still a target, last among equals.
+ */
+export const apart = (hosts: readonly string[], avoid: ReadonlyMap<string, number>): string[] =>
+  [...hosts].sort((a, b) => (avoid.get(a) ?? 0) - (avoid.get(b) ?? 0));
+
+/**
+ * A move unit's siblings per host (plan 5 D4), its `avoid`: of the replica sets its registered
+ * builds (`unit`, by build id) belong to, the other registered members, counted once per worker (a
+ * replica's worker is its own, D2), at the host this pass decided to move it to (`decided`, by build
+ * id) or else where its ownership record names. A member with no record counts nowhere; a build
+ * with no index has no siblings. Computed once per unit, never per build, so every build of one
+ * unit ranks its targets alike and their intersection keeps the order (plan 4c's common target).
+ */
+export function siblingsOwned(
+  unit: readonly string[],
+  owners: ReadonlyMap<string, BuildOwner>,
+  docs: readonly TemplateDoc[],
+  decided: ReadonlyMap<string, string>,
+): Map<string, number> {
+  const mine = new Set(unit);
+  const sets = new Set<string>();
+  for (const d of docs)
+    for (const b of d.builds) {
+      if (b.status !== 'registered' || !mine.has(b.buildId)) continue;
+      const inputs = b.replica === undefined ? undefined : inputsKey(b);
+      if (inputs !== undefined) sets.add(`${d.id}\n${inputs}`);
+    }
+  const at = new Map<string, string>();
+  if (sets.size > 0)
+    for (const d of docs)
+      for (const b of d.builds) {
+        if (b.status !== 'registered' || b.replica === undefined) continue;
+        if (mine.has(b.buildId)) continue;
+        const inputs = inputsKey(b);
+        if (inputs === undefined || !sets.has(`${d.id}\n${inputs}`)) continue;
+        const host = decided.get(b.buildId) ?? owners.get(b.buildId)?.host;
+        if (host !== undefined) at.set(b.worker, host);
+      }
+  const out = new Map<string, number>();
+  for (const h of at.values()) out.set(h, (out.get(h) ?? 0) + 1);
+  return out;
 }
 
 /**
@@ -408,7 +459,6 @@ export function orphanPlan(i: {
     epoch: number;
     orphanAt?: number;
     until: number;
-    targets: string[];
   }[] = [];
   // A build's stuck reason in the orphaned branch, for its worker's other builds.
   const stuckOf = new Map<string, FailoverRefusal>();
@@ -469,7 +519,6 @@ export function orphanPlan(i: {
       epoch: o.epoch,
       ...(o.orphanAt !== undefined ? { orphanAt: o.orphanAt } : {}),
       until,
-      targets: target.to,
     });
   }
   // One worker can carry two builds (drainDecisions): they move together, to one host, in one step
@@ -485,6 +534,24 @@ export function orphanPlan(i: {
       const u = unitOf(buildId);
       members.set(u, [...(members.get(u) ?? []), buildId]);
     }
+  // Each unit's target, the best of the targets its builds all have: units in id order, each ranked
+  // by its replica siblings (plan 5 D4, siblingsOwned), counting the targets of the units before it
+  // in this pass, so replicas lost together go to different hosts when they can. A waiting unit's
+  // target counts too: it is the view's, and where its move goes once the wait is over.
+  // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
+  const foundBy = new Map<string, string[]>();
+  for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
+  const decided = new Map<string, string>();
+  const chosen = new Map<string, string | null>();
+  for (const u of [...foundBy.keys()].sort()) {
+    const ids = foundBy.get(u)!;
+    const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
+    let common = blocked ? [] : found.get(ids[0]!)!;
+    for (const id of ids) common = common.filter((h) => found.get(id)!.includes(h));
+    const to = apart(common, siblingsOwned(members.get(u)!, i.owners, i.docs, decided))[0] ?? null;
+    chosen.set(u, to);
+    if (to !== null) for (const id of members.get(u)!) decided.set(id, to);
+  }
   const byUnit = new Map<string, typeof pending>();
   for (const p of pending) {
     const u = unitOf(p.buildId);
@@ -493,8 +560,8 @@ export function orphanPlan(i: {
   for (const [u, ps] of byUnit) {
     const all = members.get(u)!;
     const held = all.map((id) => stuckOf.get(id)).find((r) => r !== undefined);
-    let common = ps[0]!.targets;
-    for (const p of ps) common = common.filter((h) => p.targets.includes(h));
+    // Not held: every member's targets were found (one with none is stuck), so the unit's is chosen.
+    const to = chosen.get(u) ?? null;
     const ready =
       all.length === ps.length && ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until);
     const until = Math.max(...ps.map((p) => p.until));
@@ -502,28 +569,20 @@ export function orphanPlan(i: {
       out[p.at] =
         held !== undefined
           ? { kind: 'stuck', buildId: p.buildId, reason: held }
-          : common.length === 0
+          : to === null
             ? { kind: 'stuck', buildId: p.buildId, reason: 'no_failover_target' }
             : ready
               ? {
                   kind: 'move',
                   buildId: p.buildId,
                   epoch: p.epoch,
-                  to: common[0]!,
+                  to,
                   orphanAt: p.orphanAt!,
                 }
               : { kind: 'wait', buildId: p.buildId, until };
   }
   const targets = new Map<string, string | null>();
-  const foundBy = new Map<string, string[]>();
-  for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
-  for (const [u, ids] of foundBy) {
-    // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
-    const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
-    let common = blocked ? [] : found.get(ids[0]!)!;
-    for (const id of ids) common = common.filter((h) => found.get(id)!.includes(h));
-    for (const id of ids) targets.set(id, common[0] ?? null);
-  }
+  for (const [u, ids] of foundBy) for (const id of ids) targets.set(id, chosen.get(u)!);
   return { decisions: out, targets };
 }
 
@@ -685,17 +744,30 @@ export function drainDecisions(i: {
   );
   // A worker's builds are released as one unit (the report releases them together, releaseMany), so
   // to one host: the best of the targets they all have, in targetsOf's order; none in common, all
-  // held.
+  // held. Workers in id order, each ranked by its replica siblings (plan 5 D4, siblingsOwned),
+  // counting the releases decided before it, so a host's replicas go to different hosts when they
+  // can. Each `released` report decides again from the records as they are then: a sibling released
+  // already counts where its record now names, which is where this pass sent it.
   const common = new Map<string, string[]>();
+  const unitOf = new Map<string, string[]>();
   for (const x of kept)
     if (x.kind === 'release') {
       const t = targets.get(x.buildId)!;
       const c = common.get(x.worker);
       common.set(x.worker, c ? c.filter((h) => t.includes(h)) : t);
+      unitOf.set(x.worker, [...(unitOf.get(x.worker) ?? []), x.buildId]);
     }
+  const decided = new Map<string, string>();
+  const toOf = new Map<string, string | undefined>();
+  for (const w of [...common.keys()].sort()) {
+    const unit = unitOf.get(w)!;
+    const to = apart(common.get(w)!, siblingsOwned(unit, i.owners, i.docs, decided))[0];
+    toOf.set(w, to);
+    if (to !== undefined) for (const id of unit) decided.set(id, to);
+  }
   return kept.map((x): DrainDecision => {
     if (x.kind !== 'release') return x;
-    const to = common.get(x.worker)![0];
+    const to = toOf.get(x.worker);
     return to === undefined
       ? { kind: 'hold', buildId: x.buildId, reason: 'no_common_target' }
       : { ...x, to };

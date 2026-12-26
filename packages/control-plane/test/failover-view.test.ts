@@ -675,6 +675,100 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
     }
   });
 
+  it("a replica set's targets: the view shows each replica going where the sweep and the drain send it (plan 5 D4)", async () => {
+    // Template `default`'s set of four: R0 and R1 on the silent host-a, R2 and R3 on the draining
+    // host-d. host-b runs nothing, host-c three workers, host-e one; each holds every replica.
+    const R = [id('1'), id('2'), id('3'), id('4')];
+    const set = async () => {
+      const w = await world();
+      const handle = (k: number) => `b-${String(k).repeat(12)}${'0'.repeat(14)}`;
+      w.docs.push({
+        schema: TEMPLATE_DOC_SCHEMA,
+        id: 'default',
+        owner: null,
+        visibility: 'deployment',
+        description: '',
+        tags: {},
+        createdAt: NOW_S,
+        builds: R.map((buildId, k) => ({
+          handle: handle(k + 1),
+          buildId,
+          status: 'registered' as const,
+          profile: 'default',
+          worker: workerIdOf('default', handle(k + 1)),
+          spec: { tools: [] },
+          request: { image: 'quay.io/moca/default@sha256:1', spec: { tools: [] } },
+          replica: k,
+          createdAt: NOW_S,
+          claim: { host: k < 2 ? 'host-a' : 'host-d', at: NOW_S },
+          copies: Object.fromEntries(['host-b', 'host-c', 'host-e'].map((h) => [h, { at: NOW_S }])),
+        })),
+      });
+      for (const b of R.slice(0, 2)) {
+        await attachedOnce(w.owners, b, 'host-a');
+        await w.owners.markOrphan(b, 0, NOW_MS - 100_000, 90_000);
+      }
+      for (const b of R.slice(2)) await attachedOnce(w.owners, b, 'host-d');
+      w.hosts.set('host-a', hostState(NOW_S - 61, [A, C, F, G, ...R.slice(0, 2)]));
+      w.hosts.set('host-b', hostState(NOW_S, [...ALL, ...R]));
+      w.hosts.set('host-c', hostState(NOW_S, R, { running: ['x', 'y', 'z'] }));
+      w.hosts.set(
+        'host-d',
+        hostState(NOW_S, [D, E, ...R.slice(2)], { running: [D, E, 'sbx_default'] }),
+      );
+      w.hosts.set('host-e', hostState(NOW_S, R, { running: ['x'] }));
+      await w.fence.put('host-c', record(NOW_S));
+      await w.fence.put('host-e', record(NOW_S));
+      return w;
+    };
+    const w = await set();
+    const b = byId(await failoverView(w.d));
+    // The crash path: R0 first, to host-b; R1 then avoids it, to host-e (fewer running than c).
+    expect(b.get(R[0]!)).toMatchObject({ state: 'orphaned', to: 'host-b' });
+    expect(b.get(R[1]!)).toMatchObject({ state: 'orphaned', to: 'host-e' });
+    // The drain decides on its own, from the records: R2 and R3 each to a host that owns neither
+    // of its draining siblings, b then e (host-b's R0 and host-e's R1 are on host-a still).
+    expect(b.get(R[2]!)).toMatchObject({ state: 'draining', to: 'host-b' });
+    expect(b.get(R[3]!)).toMatchObject({ state: 'draining', to: 'host-e' });
+    const all = await w.owners.all();
+    const asked = drainReleasesFor(w.d, 'host-d', {
+      owners: all.owners,
+      hosts: await w.fence.all(),
+      docs: w.docs,
+      live: hostLives(w.d),
+      nowMs: w.clock.ms,
+    });
+    // The wanted answer's drain list says the same (D, of another template, goes to host-b too).
+    expect(Object.fromEntries(asked.map((r) => [r.buildId, r.to]))).toEqual({
+      [D]: 'host-b',
+      [R[2]!]: 'host-b',
+      [R[3]!]: 'host-e',
+    });
+    await agree(w);
+    // The waits over: the sweep moves both where the view said.
+    w.clock.ms = NOW_MS - 100_000 + FENCE_S * 1000;
+    const nowS = Math.floor(w.clock.ms / 1000);
+    for (const h of ['host-b', 'host-c', 'host-d', 'host-e']) await w.fence.put(h, record(nowS));
+    w.hosts.set('host-b', hostState(nowS, [...ALL, ...R]));
+    w.hosts.set('host-c', hostState(nowS, R, { running: ['x', 'y', 'z'] }));
+    w.hosts.set(
+      'host-d',
+      hostState(nowS, [D, E, ...R.slice(2)], { running: [D, E, 'sbx_default'] }),
+    );
+    w.hosts.set('host-e', hostState(nowS, R, { running: ['x'] }));
+    const due = byId(await failoverView(w.d));
+    expect(due.get(R[0]!)).toMatchObject({ next: 'move', to: 'host-b' });
+    expect(due.get(R[1]!)).toMatchObject({ next: 'move', to: 'host-e' });
+    await sweepFailover(w.d);
+    expect((await w.owners.get(R[0]!))!.host).toBe('host-b');
+    expect((await w.owners.get(R[1]!))!.host).toBe('host-e');
+    // Now R0 and R1 own host-b and host-e: the drain's replicas go to host-c, the one owning none,
+    // then (one sibling on every target) the fewest running: host-b.
+    const after = byId(await failoverView(w.d));
+    expect(after.get(R[2]!)).toMatchObject({ state: 'draining', to: 'host-c' });
+    expect(after.get(R[3]!)).toMatchObject({ state: 'draining', to: 'host-b' });
+  });
+
   it('a draining host gone silent: its builds follow the crash path, none drains', async () => {
     const w = await world();
     w.hosts.set('host-d', hostState(NOW_S - 61, [D, E]));

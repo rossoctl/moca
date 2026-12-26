@@ -8,9 +8,12 @@ import {
   FailoverMemory,
   HOST_SILENT_S,
   orphanDecisions,
+  orphanPlan,
+  siblingsOwned,
   startFailoverSweep,
   sweepFailover,
   targetOf,
+  targetsOf,
   type HostLive,
 } from '../src/failover.js';
 import {
@@ -2044,5 +2047,359 @@ describe("the sweep's drain state (plan 4c D7)", () => {
     expect(lines().filter(overdue)).toEqual([
       `failover: build ${BUILD}'s drain off host-a is overdue: due by 2025-09-04T15:36:50Z, not released`,
     ]);
+  });
+});
+
+describe('anti-affinity: a replica moves to a host that owns none of its siblings (plan 5 D4)', () => {
+  /** Replica k of template `default`'s one set: its build id, its handle and its worker. */
+  const RID = (k: number) => `sha256:${'c'.repeat(63)}${k}`;
+  const RHANDLE = (k: number) => `b-${String(k).padStart(12, '0')}${'f'.repeat(14)}`;
+  const RWORKER = (k: number) => workerIdOf('default', RHANDLE(k));
+  const HOSTS = ['host-a', 'host-b', 'host-c', 'host-d', 'host-e'];
+  const at = { at: NOW_S };
+  const replica = (k: number, over: Partial<TemplateBuild> = {}): TemplateBuild => ({
+    handle: RHANDLE(k),
+    buildId: RID(k),
+    status: 'registered',
+    profile: 'default',
+    worker: RWORKER(k),
+    spec: { tools: [] },
+    request: { image: 'quay.io/moca/default@sha256:1', spec: { tools: [] } },
+    replica: k,
+    createdAt: NOW_S,
+    claim: { host: 'host-a', at: NOW_S },
+    copies: Object.fromEntries(HOSTS.map((h) => [h, at])),
+    ...over,
+  });
+  /** Template `default` with `n` replicas of one set, and any `extra` build beside them. */
+  const setDoc = (n: number, extra: TemplateBuild[] = []): TemplateDoc => ({
+    schema: TEMPLATE_DOC_SCHEMA,
+    id: 'default',
+    owner: null,
+    visibility: 'deployment',
+    description: '',
+    tags: {},
+    createdAt: NOW_S,
+    builds: [...extra, ...Array.from({ length: n }, (_, k) => replica(k))],
+  });
+  const ownedBy = (hosts: (string | undefined)[], o: Partial<BuildOwner> = {}) =>
+    new Map<string, BuildOwner>(
+      hosts.flatMap((h, k) =>
+        h === undefined ? [] : [[RID(k), { host: h, epoch: 1, liveV: LIVE_V, ...o }]],
+      ),
+    );
+  /** Fresh shared views of `hosts`, each holding every replica (and `extra`), running as given. */
+  const lives = (running: Record<string, number>, extra: string[] = []) =>
+    Object.fromEntries(
+      Object.entries(running).map(([h, r]) => [
+        h,
+        view({
+          running: r,
+          holds: Object.fromEntries(
+            [...[0, 1, 2, 3].map(RID), ...extra].map((b) => [b, 'default']),
+          ),
+        }),
+      ]),
+    );
+  const recordsOf = (lost: string, fresh: string[]) =>
+    Object.fromEntries([
+      [lost, shared(NOW_S - 61)],
+      ...fresh.map((h) => [h, shared(NOW_S)] as const),
+    ]);
+
+  describe('the crash path', () => {
+    /** host-a silent; its builds orphaned T_fence ago, so each moves this tick. */
+    function crash(
+      docs: TemplateDoc[],
+      owners: Map<string, BuildOwner>,
+      running: Record<string, number>,
+      extra: string[] = [],
+    ) {
+      const i = input({
+        docs,
+        records: recordsOf('host-a', Object.keys(running)),
+        live: lives(running, extra),
+      });
+      i.owners = owners;
+      return orphanDecisions(i);
+    }
+    const movesOf = (ds: ReturnType<typeof orphanDecisions>) =>
+      Object.fromEntries(ds.flatMap((d) => (d.kind === 'move' ? [[d.buildId, d.to]] : [])));
+    const orphaned = { orphanAt: NOW_MS - FENCE_MS };
+
+    it('three hosts (odd), a set of three, host-a lost: to the host with no sibling, else the one with fewer running', () => {
+      // host-d owns no sibling: it wins over less busy hosts that own one.
+      const owners = () => {
+        const m = ownedBy([undefined, 'host-b', 'host-c']);
+        m.set(RID(0), { host: 'host-a', epoch: 1, liveV: LIVE_V, ...orphaned });
+        return m;
+      };
+      expect(
+        movesOf(crash([setDoc(3)], owners(), { 'host-b': 0, 'host-c': 1, 'host-d': 5 })),
+      ).toEqual({ [RID(0)]: 'host-d' });
+      // Three hosts: host-b and host-c each own one; the one with fewer running.
+      expect(movesOf(crash([setDoc(3)], owners(), { 'host-b': 2, 'host-c': 1 }))).toEqual({
+        [RID(0)]: 'host-c',
+      });
+      expect(movesOf(crash([setDoc(3)], owners(), { 'host-b': 1, 'host-c': 2 }))).toEqual({
+        [RID(0)]: 'host-b',
+      });
+    });
+
+    it("counts the pass's own moves: replicas lost together spread over the targets, the third by running", () => {
+      // host-a carried three replicas; host-b runs fewer than host-c. Unit order: by worker id.
+      const owners = ownedBy(['host-a', 'host-a', 'host-a'], orphaned);
+      expect(movesOf(crash([setDoc(3)], owners, { 'host-b': 0, 'host-c': 3 }))).toEqual({
+        [RID(0)]: 'host-b',
+        [RID(1)]: 'host-c',
+        // One sibling on each: the fewest running.
+        [RID(2)]: 'host-b',
+      });
+      // In id order whatever order the records are read in (a Redis scan's is not fixed).
+      const reversed = new Map([...ownedBy(['host-a', 'host-a'], orphaned)].reverse());
+      expect(movesOf(crash([setDoc(2)], reversed, { 'host-b': 0, 'host-c': 3 }))).toEqual({
+        [RID(0)]: 'host-b',
+        [RID(1)]: 'host-c',
+      });
+      // Five hosts (odd), four targets: one each.
+      expect(
+        movesOf(
+          crash([setDoc(3)], ownedBy(['host-a', 'host-a', 'host-a'], orphaned), {
+            'host-b': 0,
+            'host-c': 3,
+            'host-d': 1,
+            'host-e': 2,
+          }),
+        ),
+      ).toEqual({ [RID(0)]: 'host-b', [RID(1)]: 'host-d', [RID(2)]: 'host-e' });
+    });
+
+    it("a waiting replica's target counts too, so the view's targets and the sweep's moves agree", () => {
+      // RID(1) moves off host-a to host-b this pass; RID(0) is on host-a too and waits (just marked),
+      // so its target is the view's: host-c, though host-b runs less.
+      const owners = ownedBy(['host-a', 'host-a']);
+      owners.set(RID(1), { ...owners.get(RID(1))!, ...orphaned });
+      const i = input({
+        docs: [setDoc(2)],
+        records: recordsOf('host-a', ['host-b', 'host-c']),
+        live: lives({ 'host-b': 0, 'host-c': 3 }),
+      });
+      i.owners = owners;
+      const plan = orphanPlan(i);
+      // RID(0)'s unit comes first by worker id: it takes host-b, and RID(1) goes to host-c.
+      expect(plan.targets.get(RID(0))).toBe('host-b');
+      expect(plan.decisions.filter((d) => d.kind === 'move')).toEqual([
+        expect.objectContaining({ buildId: RID(1), to: 'host-c' }),
+      ]);
+    });
+
+    it('the only target owns a sibling: the move still goes through (a preference, never a hold)', () => {
+      const owners = ownedBy([undefined, 'host-b']);
+      owners.set(RID(0), { host: 'host-a', epoch: 1, liveV: LIVE_V, ...orphaned });
+      expect(crash([setDoc(2)], owners, { 'host-b': 0 })).toEqual([
+        { kind: 'move', buildId: RID(0), epoch: 1, to: 'host-b', orphanAt: NOW_MS - FENCE_MS },
+      ]);
+    });
+
+    it("a unit's builds are ranked by the unit's siblings, so their common target is the unit's best", () => {
+      // A build with no index carries replica 0's worker (fixture only: a replica's worker is its
+      // own, D2): the unit is both, and replica 0's sibling on host-b steers both to host-c.
+      const X = `sha256:${'d'.repeat(64)}`;
+      const x = replica(0, { buildId: X, replica: undefined, request: undefined });
+      const owners = new Map<string, BuildOwner>([
+        [X, { host: 'host-a', epoch: 1, liveV: LIVE_V, ...orphaned }],
+        ...ownedBy(['host-a', 'host-b'], orphaned),
+      ]);
+      expect(movesOf(crash([setDoc(2, [x])], owners, { 'host-b': 0, 'host-c': 3 }, [X]))).toEqual({
+        [X]: 'host-c',
+        [RID(0)]: 'host-c',
+      });
+    });
+
+    it('a build with no index: no siblings, the rank as before', () => {
+      const X = `sha256:${'d'.repeat(64)}`;
+      const x = replica(5, { buildId: X, replica: undefined });
+      const owners = new Map<string, BuildOwner>([
+        [X, { host: 'host-a', epoch: 1, liveV: LIVE_V, ...orphaned }],
+        ...ownedBy([undefined, 'host-b']),
+      ]);
+      expect(movesOf(crash([setDoc(2, [x])], owners, { 'host-b': 0, 'host-c': 3 }, [X]))).toEqual({
+        [X]: 'host-b',
+      });
+    });
+  });
+
+  describe('the drain', () => {
+    const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
+    const mark = { liveV: LIVE_V, liveVAt: NOW_MS - 60_000 };
+    function dIn(
+      owners: Map<string, BuildOwner>,
+      running: Record<string, number>,
+      docs = [setDoc(3)],
+    ) {
+      return {
+        host: 'host-a',
+        drain: DRAIN,
+        owners,
+        hosts: {
+          records: new Map(
+            Object.entries({
+              'host-a': shared(NOW_S - 1),
+              ...Object.fromEntries(Object.keys(running).map((h) => [h, shared(NOW_S)])),
+            }),
+          ),
+          malformed: [],
+        },
+        docs,
+        live: new Map(Object.entries(lives({ 'host-a': 0, ...running }))),
+        draining: new Set(['host-a']),
+        drainFailed: {},
+        nowMs: NOW_MS,
+        silentS: HOST_SILENT_S,
+        failover: true,
+        workerTokens: true,
+        drainCapable: true,
+      };
+    }
+    const tos = (ds: ReturnType<typeof drainDecisions>) =>
+      Object.fromEntries(ds.map((d) => [d.buildId, d.kind === 'hold' ? d.reason : d.to]));
+
+    it('a host owning two replicas, two free targets: one to each (the pass counts its releases)', () => {
+      const owners = ownedBy(['host-a', 'host-a'], mark);
+      expect(tos(drainDecisions(dIn(owners, { 'host-b': 0, 'host-c': 3 })))).toEqual({
+        [RID(0)]: 'host-b',
+        [RID(1)]: 'host-c',
+      });
+      // By worker id, whatever the catalog's order.
+      const rev = setDoc(2);
+      rev.builds.reverse();
+      expect(tos(drainDecisions(dIn(owners, { 'host-b': 0, 'host-c': 3 }, [rev])))).toEqual({
+        [RID(0)]: 'host-b',
+        [RID(1)]: 'host-c',
+      });
+      // Three replicas, two targets (three hosts): the third to the one with fewer running.
+      const three = ownedBy(['host-a', 'host-a', 'host-a'], mark);
+      expect(tos(drainDecisions(dIn(three, { 'host-b': 0, 'host-c': 3 })))).toEqual({
+        [RID(0)]: 'host-b',
+        [RID(1)]: 'host-c',
+        [RID(2)]: 'host-b',
+      });
+    });
+
+    it('each `released` decides again, in either order, to the same hosts', () => {
+      // The handler decides on each report from the records as they are then (releaseOwnership).
+      for (const first of [0, 1]) {
+        const owners = ownedBy(['host-a', 'host-a'], mark);
+        const i = dIn(owners, { 'host-b': 0, 'host-c': 3 });
+        const want = tos(drainDecisions(i));
+        owners.set(RID(first), { host: want[RID(first)]!, epoch: 2 });
+        const second = 1 - first;
+        expect(tos(drainDecisions(i))).toEqual({ [RID(second)]: want[RID(second)] });
+      }
+    });
+
+    it('two hosts: the replica goes to the one that owns its sibling, released, not held', () => {
+      const owners = ownedBy(['host-a', 'host-b'], mark);
+      expect(drainDecisions(dIn(owners, { 'host-b': 0 }, [setDoc(2)]))).toEqual([
+        {
+          kind: 'release',
+          buildId: RID(0),
+          worker: RWORKER(0),
+          epoch: 1,
+          to: 'host-b',
+          graceS: 120,
+          since: NOW_S - 10,
+        },
+      ]);
+    });
+
+    it("a worker's builds are released to the unit's best, ranked by the unit's siblings", () => {
+      const X = `sha256:${'d'.repeat(64)}`;
+      const x = replica(0, { buildId: X, replica: undefined, request: undefined });
+      const owners = new Map<string, BuildOwner>([
+        [X, { host: 'host-a', epoch: 1, ...mark }],
+        ...ownedBy(['host-a', 'host-b'], mark),
+      ]);
+      const i = dIn(owners, { 'host-b': 0, 'host-c': 3 }, [setDoc(2, [x])]);
+      for (const h of i.live.values()) h.holds[X] = 'default';
+      expect(tos(drainDecisions(i))).toEqual({ [X]: 'host-c', [RID(0)]: 'host-c' });
+    });
+  });
+
+  it('targetsOf: `avoid` ranks first, then running, then id; it removes no target', () => {
+    const i = input({
+      docs: [docOf({ copies: { 'host-b': at, 'host-c': at, 'host-d': at } })],
+      records: recordsOf('host-a', ['host-b', 'host-c', 'host-d']),
+      live: { 'host-b': view(), 'host-c': view({ running: 3 }), 'host-d': view({ running: 1 }) },
+    });
+    const of = (avoid?: Map<string, number>) =>
+      targetsOf(
+        BUILD,
+        'host-a',
+        i.docs,
+        i.live,
+        i.hosts.records,
+        NOW_MS,
+        HOST_SILENT_S,
+        i.draining,
+        avoid,
+      );
+    expect(of()).toEqual({ to: ['host-b', 'host-d', 'host-c'] });
+    expect(of(new Map([['host-b', 1]]))).toEqual({ to: ['host-d', 'host-c', 'host-b'] });
+    expect(
+      of(
+        new Map([
+          ['host-b', 1],
+          ['host-d', 2],
+          ['host-c', 1],
+        ]),
+      ),
+    ).toEqual({
+      to: ['host-b', 'host-c', 'host-d'],
+    });
+  });
+
+  it("siblingsOwned: the unit's sibling workers per host, a decided move counted at its target", () => {
+    const docs = [setDoc(4)];
+    const owners = ownedBy(['host-a', 'host-b', 'host-b', 'host-c']);
+    expect(siblingsOwned([RID(0)], owners, docs, new Map())).toEqual(
+      new Map([
+        ['host-b', 2],
+        ['host-c', 1],
+      ]),
+    );
+    expect(siblingsOwned([RID(0)], owners, docs, new Map([[RID(3), 'host-d']]))).toEqual(
+      new Map([
+        ['host-b', 2],
+        ['host-d', 1],
+      ]),
+    );
+    // Two members carrying one worker (fixture only: D2 gives each its own) are one sibling unit.
+    const twinned = setDoc(4);
+    twinned.builds[2] = { ...twinned.builds[2]!, worker: RWORKER(1) };
+    expect(siblingsOwned([RID(0)], owners, [twinned], new Map())).toEqual(
+      new Map([
+        ['host-b', 1],
+        ['host-c', 1],
+      ]),
+    );
+    // A retired member is no sibling; a build with no index has none.
+    const retired = setDoc(4);
+    retired.builds[1] = { ...retired.builds[1]!, status: 'retired' };
+    expect(siblingsOwned([RID(0)], owners, [retired], new Map())).toEqual(
+      new Map([
+        ['host-b', 1],
+        ['host-c', 1],
+      ]),
+    );
+    const X = `sha256:${'d'.repeat(64)}`;
+    expect(
+      siblingsOwned(
+        [X],
+        owners,
+        [setDoc(4, [replica(9, { buildId: X, replica: undefined })])],
+        new Map(),
+      ),
+    ).toEqual(new Map());
   });
 });
