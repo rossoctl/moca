@@ -1212,7 +1212,8 @@ export interface ForUse {
  * read per create, the sandbox store scans included); the refusals read the failover sweep's
  * memory, the host registry and the ownership records those facts hold, and nothing more.
  */
-export async function chooseForUse(deps: CpDeps, t: ForUse, key: string): Promise<ForUse> {
+export async function chooseForUse(deps: CpDeps, t0: ForUse, key: string): Promise<ForUse> {
+  const t = await migratedTarget(deps, t0);
   if (t.pinned || t.build.replica === undefined) return t;
   const members = replicaSet(t.doc, t.build);
   if (members.length < 2) return t;
@@ -1232,6 +1233,23 @@ export async function chooseForUse(deps: CpDeps, t: ForUse, key: string): Promis
     (m) => ready.get(m.buildId) === 'active',
   );
   return { ...t, worker: c.worker, buildId: c.buildId, build: c, facts };
+}
+
+/**
+ * A create that names a build whose worker a done migration moved (plan 5, Task 8 review S1): a
+ * bare `default` whose tag still names the imported build before the flip, a folded per-host
+ * template such as `default-w2`, or `id@<that build>`. Its old worker no longer serves, so the
+ * create goes to the migration's target instead, unpinned, and from there to the member of its
+ * replica set the choice picks (the template the target's, so a folded create reads `default`).
+ * `t` itself when no done migration moved its build, or the target is no longer registered.
+ */
+async function migratedTarget(deps: CpDeps, t: ForUse): Promise<ForUse> {
+  const m = deps.migrations?.doneFrom(t.buildId);
+  if (!m) return t;
+  const doc = m.to.template === t.doc.id ? t.doc : await catalog(deps).get(m.to.template);
+  const b = doc?.builds.find((x) => x.buildId === m.to.buildId && x.status === 'registered');
+  if (!doc || !b?.worker) return t;
+  return { id: doc.id, worker: b.worker, buildId: b.buildId, doc, build: b };
 }
 
 /**

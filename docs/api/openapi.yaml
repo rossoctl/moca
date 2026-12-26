@@ -5252,7 +5252,10 @@ paths:
         drains, stops and disables the old worker, moves each workspace into the target's shared
         root and reports `migrated` with the keys. Only then is each record that names the old
         worker (live and retained) rewritten to the target's template, worker and build, one
-        conditional step per record; then `done`. Any failure before that is the agent's rollback
+        conditional step per record (and each Moca Pi session pinned to the old build repinned);
+        then `done`, after which a create that names the old build (its tag, `@build`, or a
+        folded per-host template) goes to the target's replica set. Any failure before that is the
+        agent's rollback
         (`failed`: the old worker serves again). One migration per host at a time. A `failed` or
         `undone` migration is replaced by a new start. Any admin, or the installer bearer.
       security: [{ sessionToken: [] }, { installerToken: [] }]

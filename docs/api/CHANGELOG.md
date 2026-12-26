@@ -68,6 +68,8 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   The session exchanges (`/internal/credentials`, `/internal/turn-credentials`) answer the same
   `503 host_unavailable` with `migrating` for a session on the migrating template's worker, and
   a done migration (or an undo) repins its sessions (`sandboxBuildId`, `sandboxTemplate`).
+  A create (or session create) that names a done migration's old build, by tag, by `@build` or
+  by a folded per-host template such as `default-w2`, goes to the target's replica set instead.
 
 ## 1.67.0
 

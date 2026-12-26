@@ -1043,3 +1043,31 @@ describe('sessions follow the records (review M1)', () => {
     });
   });
 });
+
+describe("a create on a done migration's old build goes to the replica set (review S1)", () => {
+  it('a bare `default` before the flip, `default@<old build>`, and `default-w2` (the fold) land on a replica; undone, the old worker again', async () => {
+    const { d, w0, w1 } = await world();
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [] }, 'host-b');
+    for (const ref of ['default', `default@${importedBuildId(OLD)}`, 'default-w2']) {
+      const r = await create(d, ref);
+      expect(r.status).toBe(201);
+      const got = await rec(d, (r.body as Body).id);
+      expect(got!.template).toBe('default');
+      expect([w0, w1]).toContain(got!.worker);
+      expect([H0, H1]).toContain(got!.buildId);
+    }
+    // Both members are chosen, by the sandbox id's hash, as a create on the set is.
+    const workers = new Set<string>();
+    for (let i = 0; i < 8; i++)
+      workers.add((await rec(d, ((await create(d)).body as Body).id))!.worker);
+    expect(workers).toEqual(new Set([w0, w1]));
+    // Undone: the old build serves its creates again.
+    await undo(d);
+    await report(d, { event: 'migrated', worker: OLD, undo: true });
+    const r = await create(d);
+    expect((await rec(d, (r.body as Body).id))!.worker).toBe(OLD);
+  });
+});

@@ -290,6 +290,18 @@ export class MigrationStore {
     return undefined;
   }
 
+  /**
+   * The `done` migration whose old build is `buildId`, if any (Task 8 review S1): a create that
+   * names that build (a bare `default` before the flip, a folded `default-w2`) goes to the
+   * target's replica set instead, as its old worker no longer serves.
+   */
+  doneFrom(buildId: string): Migration | undefined {
+    const m = Object.values(this.doc.migrations).find(
+      (x) => x.state === 'done' && x.from.buildId === buildId,
+    );
+    return m && copyOf(m);
+  }
+
   /** Whether `buildId` is an open migration's target (the create's choice skips it, N1). */
   isTarget(buildId: string): boolean {
     return Object.values(this.doc.migrations).some((m) => isOpen(m) && m.to.buildId === buildId);
