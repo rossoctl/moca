@@ -498,7 +498,9 @@ final review): the builds one worker carries on one owner are decided and moved 
 drain's release is: stuck together (one's reason for all), waiting until each one's own `T_fence`
 wait is over (and while any of them is not orphaned), and moved in one script, each record against
 its own epoch and `orphanAt`, to one target that holds all of them (`no_failover_target` when none
-does), or none moves. A record that does not
+does), or none moves. Known limit: a group is the builds on one owner host. A sibling with no ownership
+record, or one whose record names another host, is not in it, and the group can move without it;
+the atomic release and move never leave one worker's builds split that way. A record that does not
 parse costs only its own build: the read of all records names it as malformed, and it is pinned to
 its builder and never marked.
 

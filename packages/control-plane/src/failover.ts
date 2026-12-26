@@ -372,7 +372,17 @@ export function unitsOf(
  *   waiting together until each one's wait is over, and moving together to one target they all
  *   have (`no_failover_target` when there is none), which the sweep moves in one step (moveMany).
  */
-export function orphanDecisions(i: {
+export function orphanDecisions(i: Parameters<typeof orphanPlan>[0]): Decision[] {
+  return orphanPlan(i).decisions;
+}
+
+/**
+ * orphanDecisions, with `targets`: for each orphaned build whose wait or move found targets, the
+ * target its worker's builds would move to now, the best they all have (null when they have none in
+ * common), as the sweep's moveMany would take them; in the start-up grace, as it would once the
+ * grace ends. The operator view shows it (failover-view.ts).
+ */
+export function orphanPlan(i: {
   owners: Map<string, BuildOwner>;
   hosts: HostRecords;
   docs: TemplateDoc[];
@@ -384,9 +394,12 @@ export function orphanDecisions(i: {
   startedMs: number;
   /** The draining hosts (HostRegistry.draining): none is a move target. */
   draining: ReadonlySet<string>;
-}): Decision[] {
+}): { decisions: Decision[]; targets: Map<string, string | null> } {
   const out: Decision[] = [];
   const unknown = unknownHosts(i.owners, i.hosts);
+  // Every target-found orphaned build's targets, in the grace too: the view's target per unit.
+  const found = new Map<string, string[]>();
+  const noTarget = new Set<string>();
   const fence = fenceOf(i.hosts, i.marginS);
   // The builds whose target was found: their wait or move is decided per worker, below.
   const pending: {
@@ -429,10 +442,6 @@ export function orphanDecisions(i: {
       continue;
     }
     const until = orphanAt + fence.fenceS * 1000;
-    if (graced) {
-      out.push({ kind: 'wait', buildId, until });
-      continue;
-    }
     const target = targetsOf(
       buildId,
       o.host,
@@ -443,6 +452,12 @@ export function orphanDecisions(i: {
       i.silentS,
       i.draining,
     );
+    if ('stuck' in target) noTarget.add(buildId);
+    else found.set(buildId, target.to);
+    if (graced) {
+      out.push({ kind: 'wait', buildId, until });
+      continue;
+    }
     if ('stuck' in target) {
       stuck(buildId, target.stuck);
       continue;
@@ -499,7 +514,17 @@ export function orphanDecisions(i: {
                 }
               : { kind: 'wait', buildId: p.buildId, until };
   }
-  return out;
+  const targets = new Map<string, string | null>();
+  const foundBy = new Map<string, string[]>();
+  for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
+  for (const [u, ids] of foundBy) {
+    // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
+    const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
+    let common = blocked ? [] : found.get(ids[0]!)!;
+    for (const id of ids) common = common.filter((h) => found.get(id)!.includes(h));
+    for (const id of ids) targets.set(id, common[0] ?? null);
+  }
+  return { decisions: out, targets };
 }
 
 /**
@@ -741,17 +766,24 @@ export function failoverDecisions(
     nowMs: number;
     startedMs: number;
   },
-): { orphans: Decision[]; orphaned: Set<string>; drains: Map<string, DrainDecision[]> } {
-  const orphans =
+): {
+  orphans: Decision[];
+  orphaned: Set<string>;
+  drains: Map<string, DrainDecision[]>;
+  /** orphanPlan's targets: each orphaned build's unit target now. */
+  targets: Map<string, string | null>;
+} {
+  const plan =
     deps.config.failover === true
-      ? orphanDecisions({
+      ? orphanPlan({
           ...i,
           silentS: HOST_SILENT_S,
           liveS: deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S,
           marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
           draining: deps.hosts?.draining() ?? new Set(),
         })
-      : [];
+      : { decisions: [], targets: new Map<string, string | null>() };
+  const orphans = plan.decisions;
   const orphaned = new Set(orphans.filter((d) => d.kind !== 'clear').map((d) => d.buildId));
   const drains = new Map<string, DrainDecision[]>();
   for (const host of deps.hosts?.draining() ?? [])
@@ -759,7 +791,7 @@ export function failoverDecisions(
       host,
       drainDecisionsFor(deps, host, i).filter((d) => !orphaned.has(d.buildId)),
     );
-  return { orphans, orphaned, drains };
+  return { orphans, orphaned, drains, targets: plan.targets };
 }
 
 /** The fresh-host views the failover rules read (HostLive), from the in-memory host registry. */

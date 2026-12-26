@@ -548,7 +548,9 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
   async function agree(w: Awaited<ReturnType<typeof world>>) {
     const v = await failoverView(w.d);
     const before = new Map(
-      await Promise.all(ALL.map(async (b) => [b, await w.owners.get(b)] as const)),
+      await Promise.all(
+        v.builds.map(async ({ buildId: b }) => [b, await w.owners.get(b)] as const),
+      ),
     );
     // The wanted answer's drain list, per draining host, from the same reads.
     const all = await w.owners.all();
@@ -616,6 +618,61 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
     const b = byId(await failoverView(w.d));
     expect(b.get(A)).toMatchObject({ state: 'owned', next: 'clear', orphanAt: NOW_S - 100 });
     await agree(w);
+  });
+
+  it("a worker's two builds: the view's target is the one host that has both, where the sweep moves them (final review I1, N1)", async () => {
+    // X1 and X2 share template t8's worker on the silent host-a. host-b is best for X1 alone (it
+    // runs nothing) but has no copy of X2; host-c, busier, has both.
+    const X1 = id('7');
+    const X2 = id('8');
+    const twins = async (o: { restarted?: boolean; x2Copies?: string[] } = {}) => {
+      const w = await world(o);
+      const t8 = doc(8, X1, 'host-a');
+      const b0 = t8.builds[0]!;
+      const copies = (hs: string[]) => Object.fromEntries(hs.map((h) => [h, { at: NOW_S }]));
+      t8.builds = [
+        { ...b0, copies: copies(['host-b', 'host-c']) },
+        { ...b0, buildId: X2, copies: copies(o.x2Copies ?? ['host-c']) },
+      ];
+      w.docs.push(t8);
+      for (const b of [X1, X2]) {
+        await attachedOnce(w.owners, b, 'host-a');
+        await w.owners.markOrphan(b, 0, NOW_MS - 100_000, 90_000);
+      }
+      w.hosts.set('host-a', hostState(NOW_S - 61, [A, C, F, G, X1, X2]));
+      w.hosts.set('host-b', hostState(NOW_S, [...ALL, X1, X2]));
+      w.hosts.set('host-c', hostState(NOW_S, [X1, X2], { running: ['x', 'y', 'z'] }));
+      await w.fence.put('host-c', record(NOW_S));
+      return w;
+    };
+    // Waiting: both show host-c, and once the wait is over the sweep moves both there.
+    {
+      const w = await twins();
+      const b = byId(await failoverView(w.d));
+      expect(b.get(X1)).toMatchObject({ state: 'orphaned', next: null, to: 'host-c' });
+      expect(b.get(X2)).toMatchObject({ state: 'orphaned', next: null, to: 'host-c' });
+      await agree(w);
+      w.clock.ms = NOW_MS - 100_000 + FENCE_S * 1000;
+      const nowS = Math.floor(w.clock.ms / 1000);
+      for (const h of ['host-b', 'host-c', 'host-d']) await w.fence.put(h, record(nowS));
+      w.hosts.set('host-b', hostState(nowS, [...ALL, X1, X2]));
+      w.hosts.set('host-c', hostState(nowS, [X1, X2], { running: ['x', 'y', 'z'] }));
+      w.hosts.set('host-d', hostState(nowS, [D, E], { running: [D, E, 'sbx_default'] }));
+      const due = byId(await failoverView(w.d));
+      expect(due.get(X1)).toMatchObject({ next: 'move', to: 'host-c' });
+      expect(due.get(X2)).toMatchObject({ next: 'move', to: 'host-c' });
+      await sweepFailover(w.d);
+      expect((await w.owners.get(X1))!.host).toBe('host-c');
+      expect((await w.owners.get(X2))!.host).toBe('host-c');
+    }
+    // In the start-up grace, with no host that has both: none, for both.
+    {
+      const w = await twins({ restarted: true, x2Copies: ['host-d'] });
+      const b = byId(await failoverView(w.d));
+      expect(b.get(X1)).toMatchObject({ state: 'orphaned', to: null });
+      expect(b.get(X2)).toMatchObject({ state: 'orphaned', to: null });
+      await agree(w);
+    }
   });
 
   it('a draining host gone silent: its builds follow the crash path, none drains', async () => {

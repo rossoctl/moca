@@ -9,7 +9,6 @@ import {
   hostLives,
   lostRoot,
   rootOf,
-  targetOf,
   unknownHosts,
   type DrainDecision,
   type DrainHold,
@@ -151,7 +150,7 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
   const mem = deps.failover;
   const live = hostLives(deps);
   const unknown = unknownHosts(all.owners, records);
-  const { orphans, drains } = failoverDecisions(deps, {
+  const { orphans, drains, targets } = failoverDecisions(deps, {
     owners: all.owners,
     hosts: records,
     docs,
@@ -210,21 +209,10 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
           wait(d.orphanAt + fence.fenceS * 1000),
         );
     }
-    // A wait's target, as its move would take it now (orphanDecisions' own targetOf; in the
-    // start-up grace it answers a wait without one).
-    if (base.state === 'orphaned' && base.to === null) {
-      const t = targetOf(
-        buildId,
-        o.host,
-        docs,
-        live,
-        records.records,
-        nowMs,
-        HOST_SILENT_S,
-        deps.hosts?.draining() ?? new Set(),
-      );
-      if ('to' in t) base.to = t.to;
-    }
+    // A wait's target, as its move would take it now: its worker's builds' common target, the one
+    // the sweep's moveMany would use (orphanPlan; in the start-up grace, as once it ends); none
+    // (null) when they have no host in common.
+    if (base.state === 'orphaned' && base.to === null) base.to = targets.get(buildId) ?? null;
     const dr = drainOf.get(buildId);
     if (dr && dr.d.kind === 'release') {
       const untilMs =
