@@ -154,27 +154,32 @@ export function fnv1a(s: string): number {
 
 /**
  * The member of a replica set a new sandbox goes to (plan 5, D6): of `members` (replicaSet's),
- * those `refused` would not refuse, the `active` ones among them when there are any, picked by
- * fnv1a(`key`, the new sandbox's id) over them by index, then build id. So the same id gives the
- * same member while the set and its states are unchanged. With every member refused, or a set of
- * one, `named`: the build the reference names, whose own answer the create then gives.
+ * those `refusal` ranks 0 (not refused), the `active` ones among them when there are any, picked
+ * by fnv1a(`key`, the new sandbox's id) over them by index, then build id. So the same id gives
+ * the same member while the set and its states are unchanged. With every member refused, the one
+ * with the lowest rank (the most waitable refusal), `named` first among equals, else the first of
+ * them by index: its answer is the create's. A set of one: `named`.
  */
 export function chooseReplica(
   members: TemplateBuild[],
   named: TemplateBuild,
   key: string,
-  refused: (b: TemplateBuild) => boolean,
+  refusal: (b: TemplateBuild) => number,
   active: (b: TemplateBuild) => boolean,
 ): TemplateBuild {
   if (members.length < 2) return named;
-  const open = members
-    .filter((b) => !refused(b))
-    .sort(
-      (x, y) =>
-        (x.replica ?? 0) - (y.replica ?? 0) ||
-        (x.buildId < y.buildId ? -1 : x.buildId > y.buildId ? 1 : 0),
-    );
-  if (open.length === 0) return named;
+  const byIndex = [...members].sort(
+    (x, y) =>
+      (x.replica ?? 0) - (y.replica ?? 0) ||
+      (x.buildId < y.buildId ? -1 : x.buildId > y.buildId ? 1 : 0),
+  );
+  const rank = new Map(byIndex.map((b) => [b.buildId, refusal(b)]));
+  const open = byIndex.filter((b) => rank.get(b.buildId) === 0);
+  if (open.length === 0) {
+    const least = Math.min(...rank.values());
+    if (rank.get(named.buildId) === least) return named;
+    return byIndex.find((b) => rank.get(b.buildId) === least)!;
+  }
   const live = open.filter(active);
   const pool = live.length > 0 ? live : open;
   return pool[fnv1a(key) % pool.length]!;

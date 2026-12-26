@@ -2597,7 +2597,7 @@ export async function pinsOf(
  * pinsOf's pins, and the ownership records it read them from (with their epochs, for the wanted
  * answer's `drain`): undefined when it read none (worker tokens off, no store, a failed read).
  */
-async function pinsAndOwnersOf(
+export async function pinsAndOwnersOf(
   deps: CpDeps,
   docs: readonly TemplateDoc[],
 ): Promise<{ pins: Map<string, string>; owners: Map<string, BuildOwner> | undefined }> {

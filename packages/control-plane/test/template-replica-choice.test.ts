@@ -2,16 +2,23 @@
 // that names a replica resolves to one registered member of its set, never one a create would
 // refuse now (a drain, a takeover wait or stuck, its host lost or draining, its worker gone),
 // `active` first, then by FNV-1a of the new sandbox's id (a session's, on the combined profile)
-// over the members by index; with every member refused, the named build and its own answer.
-// `id@build` names that build alone. Only a create chooses: a sandbox keeps its member.
+// over the members by index; with every member refused, the member whose refusal is the most
+// waitable (a drain, a wait, stuck, unavailable; the named build first among equals) answers.
+// `id@build` names that build alone. Only a create chooses: a sandbox keeps its member. A kept
+// member takes no first-use lease, and a create reads the readiness facts once.
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MemoryBuildOwners } from '../src/build-owner.js';
-import { DRAIN_RETRY_S, FailoverMemory, type FailoverState } from '../src/failover.js';
+import {
+  DRAIN_RETRY_S,
+  FailoverMemory,
+  HOST_SILENT_S,
+  type FailoverState,
+} from '../src/failover.js';
 import { HANDLERS } from '../src/handlers.js';
-import { HOST_STALE_S, HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import { HostRegistry, workerIdOf } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import { chooseReplica } from '../src/sandbox-handlers.js';
 import { FileTemplateCatalog, type TemplateBuild } from '../src/template-catalog.js';
@@ -53,7 +60,9 @@ describe('chooseReplica (plan 5, D6)', () => {
   const keyFor = (i: number, n: number) => {
     for (let x = 0; ; x++) if (fnv(`k${x}`) % n === i) return `k${x}`;
   };
-  const none = () => false;
+  /** Refusal ranks (replicaRefusal's): 0 open, else the higher the less waitable. */
+  const none = () => 0;
+  const shut = () => 5;
   const all = () => true;
 
   it('picks by FNV-1a of the key over the members by index, each member for some key', () => {
@@ -73,7 +82,7 @@ describe('chooseReplica (plan 5, D6)', () => {
   });
 
   it('never picks a refused member while another is not refused', () => {
-    const refused = (b: TemplateBuild) => b.buildId !== hash('b');
+    const refused = (b: TemplateBuild) => (b.buildId !== hash('b') ? 2 : 0);
     for (let x = 0; x < 20; x++)
       expect(chooseReplica(set, set[0]!, `k${x}`, refused, all).buildId).toBe(hash('b'));
   });
@@ -86,14 +95,27 @@ describe('chooseReplica (plan 5, D6)', () => {
     const k = keyFor(1, 2);
     expect(chooseReplica(set, set[0]!, k, none, two).buildId).toBe(hash('c'));
     // A refused member is never picked for being active.
-    expect(chooseReplica(set, set[0]!, k, (b) => b.buildId === hash('c'), active).buildId).toBe(
-      set[[0, 1][fnv(k) % 2]!]!.buildId,
-    );
+    expect(
+      chooseReplica(set, set[0]!, k, (b) => (b.buildId === hash('c') ? 1 : 0), active).buildId,
+    ).toBe(set[[0, 1][fnv(k) % 2]!]!.buildId);
   });
 
-  it('every member refused: the named build', () => {
+  it('every member refused: the named build among the most waitable, else the first of those by index', () => {
     for (let x = 0; x < 10; x++)
-      expect(chooseReplica(set, set[2]!, `k${x}`, all, all).buildId).toBe(hash('c'));
+      expect(chooseReplica(set, set[2]!, `k${x}`, shut, all).buildId).toBe(hash('c'));
+    // b's refusal is the most waitable (a drain's move, say): b, whatever the named build or key.
+    const ranks: Record<string, number> = { [hash('a')]: 4, [hash('b')]: 2, [hash('c')]: 3 };
+    const rank = (b: TemplateBuild) => ranks[b.buildId]!;
+    for (const named of set)
+      for (let x = 0; x < 10; x++)
+        expect(chooseReplica(set, named, `k${x}`, rank, all).buildId).toBe(hash('b'));
+    // a and c tie as the most waitable: the named one when it is one, else the first by index.
+    const tie = (b: TemplateBuild) => (b.buildId === hash('b') ? 4 : 2);
+    expect(chooseReplica(set, set[2]!, 'k', tie, all).buildId).toBe(hash('c'));
+    expect(chooseReplica(set, set[1]!, 'k', tie, all).buildId).toBe(hash('a'));
+    expect(chooseReplica([set[2]!, set[0]!, set[1]!], set[1]!, 'k', tie, all).buildId).toBe(
+      hash('a'),
+    );
   });
 
   it('a set of one, or a build with no set: the named build', () => {
@@ -289,6 +311,12 @@ describe('a create chooses a member of the set (plan 5, D6)', () => {
     expect(r.status).toBe(201);
     return r.body as Body;
   };
+  /** The build's ownership record marked orphaned, as the sweep marks it before a wait or stuck. */
+  const orphan = async (d: TestDeps, buildId: string, host: string) => {
+    const o = await d.buildOwners!.ensure(buildId, host);
+    expect(await d.buildOwners!.markOrphan(buildId, o.epoch, NOW_MS, 0)).toBe('marked');
+  };
+
   const drain = (until = NOW_MS + 600_000, host = 'host-a'): FailoverState => ({
     kind: 'drain',
     until,
@@ -320,9 +348,10 @@ describe('a create chooses a member of the set (plan 5, D6)', () => {
     });
   }
 
-  it('a member whose host is lost (silent past HOST_STALE_S) is never picked, its worker still listed', async () => {
+  it('a member whose host is lost (silent past HOST_SILENT_S) is never picked, its worker still listed', async () => {
     const { d } = await world();
-    d.now = () => NOW_MS + (HOST_STALE_S + 1) * 1000;
+    // Silent past HOST_SILENT_S, though placement still counts it (HOST_STALE_S): lost here.
+    d.now = () => NOW_MS + (HOST_SILENT_S + 1) * 1000;
     await inventory(d, 'host-a', [H0, H1]);
     for (const off of [0, 1]) expect((await builtOn(d, rawFor(1, off))).buildId).toBe(H0);
   });
@@ -349,9 +378,7 @@ describe('a create chooses a member of the set (plan 5, D6)', () => {
     // whose answer would be template_unavailable.
     for (const off of [0, 1])
       expect((await refusal(create(d, rawFor(1, off))))!.code).toBe('template_not_active');
-    expect(
-      (await d.templates!.get('default'))!.builds.find((b) => b.buildId === H1)!.leases ?? [],
-    ).toEqual([]);
+    expect((await d.templates!.get('default'))!.builds.flatMap((b) => b.leases ?? [])).toEqual([]);
   });
 
   it('an active member before an activating one', async () => {
@@ -372,12 +399,6 @@ describe('a create chooses a member of the set (plan 5, D6)', () => {
     expect(await d.sandboxes!.listByOwner(alice.sub, NOW_MS / 1000)).toEqual([]);
   });
 
-  /** The build's ownership record marked orphaned, as the sweep marks it before a wait or stuck. */
-  const orphan = async (d: TestDeps, buildId: string, host: string) => {
-    const o = await d.buildOwners!.ensure(buildId, host);
-    expect(await d.buildOwners!.markOrphan(buildId, o.epoch, NOW_MS, 0)).toBe('marked');
-  };
-
   it('every member waiting for a takeover: the named build and its 503 with the wait, never a no_slot', async () => {
     const { d } = await world();
     d.failover!.set(H0, { kind: 'wait', until: NOW_MS + 60_000 });
@@ -390,14 +411,97 @@ describe('a create chooses a member of the set (plan 5, D6)', () => {
     expect(e!.message).toContain(`build ${H0}'s host is unavailable; another host is due`);
   });
 
-  it('every member refused for different reasons: the named one answers, whatever the hash says', async () => {
+  it('every member refused: the most waitable refusal answers, a drain before a stuck one (review S2)', async () => {
     const { d } = await world();
+    // The named build (replica 0) is stuck, replica 1 drains: the drain's 503, whatever the hash.
     d.failover!.set(H0, { kind: 'stuck', reason: 'no_failover_target' });
     d.failover!.set(H1, drain(NOW_MS + 600_000, 'host-b'));
     await orphan(d, H0, 'host-a');
-    const e = await refusal(create(d, rawFor(1)));
+    for (const raw of [rawFor(0), rawFor(1)]) {
+      const e = await refusal(create(d, raw));
+      expect(e).toMatchObject({ code: 'host_unavailable', retryAfterS: DRAIN_RETRY_S });
+      expect(e!.message).toContain(`build ${H1}'s host is being drained`);
+    }
+  });
+
+  it("every member refused: a takeover's wait answers before the named build's 409 unavailable (review S2)", async () => {
+    const { d } = await world();
+    attached = [];
+    await HANDLERS.hostWorkerReport!(
+      asHost(
+        'host-a',
+        {},
+        { buildId: H0, event: 'refused', reason: 'unit failed', code: 'start_failed' },
+      ),
+      d,
+    );
+    d.failover!.set(H1, { kind: 'wait', until: NOW_MS + 60_000 });
+    await orphan(d, H1, 'host-b');
+    const e = await refusal(create(d, rawFor(0)));
     expect(e!.code).toBe('host_unavailable');
-    expect(e!.message).toContain(`build ${H0}'s host is unavailable, and it cannot move`);
+    expect(e!.message).toContain(`build ${H1}'s host is unavailable; another host is due`);
+  });
+
+  it("a member whose record is orphaned while its host still reports, the sweep's state not yet set, is never picked (review S1)", async () => {
+    const { d } = await world();
+    // Within a restart's first ticks: presence lists the worker, the host reports, no sweep state.
+    d.failover!.settled = false;
+    await orphan(d, H1, 'host-b');
+    expect(d.failover!.state(H1)).toBeUndefined();
+    for (const off of [0, 1, 2]) expect((await builtOn(d, rawFor(1, off))).buildId).toBe(H0);
+  });
+
+  it("with failover off, neither a sweep state left in memory nor a record's orphanAt refuses a member (N4)", async () => {
+    const { d } = await world();
+    d.config.failover = false;
+    d.failover!.set(H1, drain(NOW_MS + 600_000, 'host-b'));
+    await orphan(d, H1, 'host-b');
+    expect((await builtOn(d, rawFor(1))).buildId).toBe(H1);
+  });
+
+  /** Counts the sandbox store's full scans (listAll) from now on. */
+  const countScans = (d: TestDeps) => {
+    const store = d.sandboxes!;
+    const listAll = store.listAll.bind(store);
+    const n = { scans: 0 };
+    store.listAll = async (...a: Parameters<typeof listAll>) => {
+      n.scans++;
+      return listAll(...a);
+    };
+    return n;
+  };
+
+  it("a replica create reads the readiness facts once, as a pinned build's create does (review S3)", async () => {
+    const { d } = await world();
+    const n = countScans(d);
+    await builtOn(d, rawFor(0), `default@${H0}`);
+    const pinned = n.scans;
+    expect(pinned).toBeGreaterThan(0);
+    n.scans = 0;
+    await builtOn(d, rawFor(1));
+    expect(n.scans).toBe(pinned);
+  });
+
+  it('an Idempotency-Key replay reads no readiness facts (N5)', async () => {
+    const { d } = await world();
+    await create(d, rawFor(1), 'default', 'k-2');
+    const n = countScans(d);
+    const replay = await create(d, rawFor(0), 'default', 'k-2');
+    expect(replay.headers?.['Idempotency-Replayed']).toBe('true');
+    expect(n.scans).toBe(0);
+  });
+
+  it('creates on kept members still starting take no first-use lease, on any member, however often retried (review S4)', async () => {
+    const { d } = await world();
+    attached = [];
+    for (const raw of [rawFor(0), rawFor(1), rawFor(0, 1), rawFor(1, 1)]) {
+      const e = await refusal(create(d, raw));
+      expect(e!.code).toBe('template_not_active');
+    }
+    expect((await d.templates!.get('default'))!.builds.flatMap((b) => b.leases ?? [])).toEqual([]);
+    expect(
+      (await d.provenance!.chain('template/default')).filter((x) => x.kind === 'activate'),
+    ).toEqual([]);
   });
 
   it('default@<build> creates on that build alone, refused or not', async () => {

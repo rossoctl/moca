@@ -60,6 +60,7 @@ import {
   hostViewsOf,
   liveSnapshots,
   ownRegistryHashes,
+  pinsAndOwnersOf,
   pinsOf,
   workerIdOf,
 } from './host-handlers.js';
@@ -858,6 +859,11 @@ interface ReadinessFacts {
    * memory (deps.failover), never Redis; undefined with failover off.
    */
   orphan: (buildId: string) => FailoverState | undefined;
+  /**
+   * The ownership records the pins were read from (pinsAndOwnersOf), when any host agent has
+   * reported and they could be read; create's choice reads their `orphanAt` (plan 5, D6).
+   */
+  owners: Map<string, BuildOwner> | undefined;
 }
 
 /** The host views, or null on a deployment without host agents (no `heldBy` to report). */
@@ -874,7 +880,9 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   // Every template, not only those the caller sees: sharing is judged across the catalog.
   const all = docs ?? (await catalog(deps).list());
   const shared = liveSnapshots(all);
-  const pins = hosts.length > 0 ? await pinsOf(deps, all) : undefined;
+  const read = hosts.length > 0 ? await pinsAndOwnersOf(deps, all) : undefined;
+  const pins = read?.pins;
+  const owners = read?.owners;
   const placement = hosts.length > 0 ? place(all, hosts, nowS, busy, pins) : null;
   const preempt = placement ? deps.hosts!.preemptInputs(nowS) : undefined;
   if (placement) planPreemption(all, hosts, placement, nowS, preempt!, pins);
@@ -918,6 +926,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       trusted,
       buildWait,
       orphan,
+      owners,
     };
   }
   const inUse = new Map<string, number>();
@@ -944,6 +953,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     trusted,
     buildWait,
     orphan,
+    owners,
   };
 }
 
@@ -1129,21 +1139,16 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
  * template_retired` (§5.1). Whether the build is active is requireActive's question (§6.4).
  *
  * `key`, the new sandbox's id (a session's, for its create): a bare id or a tag that names a
- * replica resolves to the member of its set chooseMember picks for it (host failover plan 5, D6).
- * Without it (no create), or with `id@build`, the build the reference names.
+ * replica resolves to the member of its set chooseForUse picks for it (host failover plan 5, D6),
+ * with the readiness facts it read (`facts`), which the create hands to requireActive so it reads
+ * them once. Without it (no create), or with `id@build`, the build the reference names.
  */
 export async function resolveForUse(
   deps: CpDeps,
   p: TokenClaims,
   ref: string,
   key?: string,
-): Promise<{
-  id: string;
-  worker: string;
-  buildId: string;
-  doc: TemplateDoc;
-  build: TemplateBuild;
-}> {
+): Promise<ForUse> {
   const at = ref.indexOf('@');
   const colon = at < 0 ? ref.indexOf(':') : -1;
   const id = at >= 0 ? ref.slice(0, at) : colon >= 0 ? ref.slice(0, colon) : ref;
@@ -1171,66 +1176,99 @@ export async function resolveForUse(
   if (!d || !b || b.status !== 'registered' || !b.worker) {
     throw new CpError('unknown_template', 'no such template (GET /v1/templates lists them)');
   }
-  const c = key !== undefined && !('build' in r) ? await chooseMember(deps, d, b, key) : b;
-  return { id: d.id, worker: c.worker, buildId: c.buildId, doc: d, build: c };
+  const named: ForUse = {
+    id: d.id,
+    worker: b.worker,
+    buildId: b.buildId,
+    doc: d,
+    build: b,
+    ...('build' in r ? { pinned: true } : {}),
+  };
+  return key === undefined ? named : chooseForUse(deps, named, key);
 }
 
 /**
- * The member of `named`'s replica set a create with id `key` goes to (plan 5, D6, chooseReplica):
- * not one replicaRefused refuses, `active` first, by the id's hash. A build with no set, a set of
- * one, or a set whose every member is refused: `named`, whose answer (its 503 or 409) the create
- * gives as a single build's. Reads the readiness facts once, and no record: the refusals are the
- * failover sweep's memory and the host registry's, as the 503s' own fast paths read them.
+ * A resolved reference (resolveForUse): the build and its worker; `pinned` for `id@build`, which
+ * no create's choice moves; `facts`, the readiness facts the choice read, for requireActive.
  */
-async function chooseMember(
-  deps: CpDeps,
-  d: TemplateDoc,
-  named: TemplateBuild,
-  key: string,
-): Promise<TemplateBuild> {
-  if (named.replica === undefined) return named;
-  const members = replicaSet(d, named);
-  if (members.length < 2) return named;
+export interface ForUse {
+  id: string;
+  worker: string;
+  buildId: string;
+  doc: TemplateDoc;
+  build: TemplateBuild;
+  pinned?: true;
+  facts?: ReadinessFacts;
+}
+
+/**
+ * The member of `t`'s replica set a create with id `key` goes to (plan 5, D6, chooseReplica): one
+ * replicaRefusal does not refuse, `active` first, by the id's hash; with every member refused, the
+ * one whose refusal is the most waitable (a drain's move before a takeover's wait, before a stuck
+ * one, before a build unavailable), the named build first among equals, so the create answers that
+ * member's 503 or 409 as a single build's. `t` itself for `id@build`, a build with no set, or a set
+ * of one. The readiness facts are read once and returned with the choice, for requireActive (one
+ * read per create, the sandbox store scans included); the refusals read the failover sweep's
+ * memory, the host registry and the ownership records those facts hold, and nothing more.
+ */
+export async function chooseForUse(deps: CpDeps, t: ForUse, key: string): Promise<ForUse> {
+  if (t.pinned || t.build.replica === undefined) return t;
+  const members = replicaSet(t.doc, t.build);
+  if (members.length < 2) return t;
   const facts = await readinessFacts(deps);
-  const kept = keptActive(d);
+  const kept = keptActive(t.doc);
   const ready = new Map(
     members.map((m) => [
       m.buildId,
       readinessOf(m, facts.nowS, facts.placement, facts.attached, kept.has(m.buildId)),
     ]),
   );
-  return chooseReplica(
+  const c = chooseReplica(
     members,
-    named,
+    t.build,
     key,
-    (m) => replicaRefused(deps, m, ready.get(m.buildId)!, facts),
+    (m) => replicaRefusal(deps, m, ready.get(m.buildId)!, facts),
     (m) => ready.get(m.buildId) === 'active',
   );
+  return { ...t, worker: c.worker, buildId: c.buildId, build: c, facts };
 }
 
 /**
- * Whether a create on member `b` would be refused now, or soon, while another member may serve
- * (plan 5, D6):
- * - the failover sweep holds a state for it (a drain's move, a takeover's wait, or stuck), with
- *   failover on: orphanRefusal's `503 host_unavailable`;
- * - its pin (its owner, else its builder) is not a fresh host (lost: silent past HOST_STALE_S),
- *   or is draining, though its worker may still be listed: a takeover or a drain's move follows;
- * - it reads `unavailable`: its worker won't start (goneOf's `template_unavailable`), its pin does
- *   not hold it, or no room is left for it (`template_not_active` with no start coming).
+ * Whether, and how, a create on member `b` would be refused now, or soon, while another member may
+ * serve (plan 5, D6): 0 when not; else a rank, the more waitable the lower, which picks the member
+ * that answers when every member is refused (review S2: a client waits out a drain's move, and may
+ * give up on a 409):
+ * 1. its pin (its owner, else its builder) is not heard within HOST_SILENT_S (lost, though its
+ *    worker may still be listed: the crash path follows; after a restart, a host not reported yet),
+ *    or is draining (a drain's move follows), and nothing else refuses it: a create there is
+ *    answered as a single build's, and may well be served;
+ * 2. the failover sweep's `drain` state (orphanRefusal's 503 draining), with failover on;
+ * 3. its `wait` state, or, with none yet, its ownership record's `orphanAt` (a restart's first
+ *    ticks, before the sweep has set a state: review S1), with failover on;
+ * 4. its `stuck` state, with failover on;
+ * 5. it reads `unavailable`: its worker won't start (goneOf's template_unavailable), its pin does
+ *    not hold it, or no room is left for it (template_not_active with no start coming).
+ * Task 8 adds an open migration's target that is not done.
  */
-function replicaRefused(
+function replicaRefusal(
   deps: CpDeps,
   b: TemplateBuild,
   readiness: string,
   facts: ReadinessFacts,
-): boolean {
-  if (deps.config.failover === true && deps.failover?.state(b.buildId) !== undefined) return true;
+): number {
+  const failover = deps.config.failover === true;
+  const state = failover ? deps.failover?.state(b.buildId) : undefined;
+  if (state?.kind === 'drain') return 2;
+  if (state?.kind === 'wait') return 3;
+  if (state?.kind === 'stuck') return 4;
+  if (failover && facts.owners?.get(b.buildId)?.orphanAt !== undefined) return 3;
+  if (readiness === 'unavailable') return 5;
   const pin = facts.pins?.get(b.buildId);
   if (pin !== undefined) {
     const host = facts.hosts.find((h) => h.id === pin);
-    if (!host || host.draining === true) return true;
+    if (!host || facts.nowS - (host.at ?? 0) > HOST_SILENT_S || host.draining === true) return 1;
   }
-  return readiness === 'unavailable';
+  return 0;
 }
 
 /**
@@ -3270,7 +3308,7 @@ function firstUseWait(facts: ReadinessFacts, build: TemplateBuild): number {
 export async function requireActive(
   deps: CpDeps,
   p: TokenClaims,
-  t: { doc: TemplateDoc; build: TemplateBuild },
+  t: { doc: TemplateDoc; build: TemplateBuild; facts?: ReadinessFacts },
   activate: boolean,
   mayActivate = true,
 ): Promise<void> {
@@ -3278,14 +3316,12 @@ export async function requireActive(
   // A build imported from SH_SANDBOX_TEMPLATES is the deployment's to run, never a host's: no gate,
   // as on a deployment without host agents.
   if (!hostManaged(t.build)) return;
-  let facts = await readinessFacts(deps);
-  const readiness = readinessOf(
-    t.build,
-    facts.nowS,
-    facts.placement,
-    facts.attached,
-    keptActive(t.doc).has(t.build.buildId),
-  );
+  // The facts a replica set's choice read for this create (chooseForUse), else read here: once.
+  let facts = t.facts ?? (await readinessFacts(deps));
+  // A kept-active build (plan 5, D5) is wanted with no lease: its worker is starting, or waits for
+  // room, whoever asks, so a create only waits on it and takes none (review S4).
+  const kept = keptActive(t.doc).has(t.build.buildId);
+  const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached, kept);
   // A build orphaned while it waits for a takeover: 503 first, before the active shortcut, the
   // lost host's placement failure and the first-use lease (orphanRefusal, host failover §6.4).
   const lost = await orphanRefusal(deps, t.doc.id, t.build.buildId, readiness !== 'active');
@@ -3313,6 +3349,7 @@ export async function requireActive(
     activate &&
     mayActivate &&
     !leased &&
+    !kept &&
     (readiness === 'inactive' || readiness === 'deactivating' || readiness === 'activating')
   ) {
     // Its refusals (no_active_slot, quota_exceeded, template_unavailable) answer as activate's.
@@ -4411,9 +4448,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         throw new CpError('invalid_request', 'template is required');
       if (b.activate !== undefined && typeof b.activate !== 'boolean')
         throw new CpError('invalid_request', 'activate must be true or false');
-      // Drawn before the resolution: a replica set's member is chosen by it (plan 5, D6).
-      const id = sandboxId(deps.newId());
-      const template = await resolveForUse(deps, p, b.template, id);
+      // The reference as named; a replica set's member is chosen below, by the new id (plan 5, D6).
+      const named = await resolveForUse(deps, p, b.template);
       if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
         throw new CpError('invalid_request', `name must match ${NAME_RE}`);
       }
@@ -4499,6 +4535,10 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       // failure must not release the claim -- a retry with the key would create a second one.
       let stored = false;
       try {
+        // Drawn after the Idempotency-Key claim, so a replay reads nothing more (review N5), and
+        // before the choice, which it keys (plan 5, D6); requireActive reads the choice's facts.
+        const id = sandboxId(deps.newId());
+        const template = await chooseForUse(deps, named, id);
         await requireActive(deps, p, template, activate);
         // The record's clock reads after activation, as it did before the claim moved ahead of it.
         now = seconds(deps);
