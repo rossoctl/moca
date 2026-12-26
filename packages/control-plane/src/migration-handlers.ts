@@ -496,15 +496,23 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
       );
       if (out === 'rewritten') rewritten++;
     }
-    // The Moca Pi sessions pinned to the old build follow too (review M1): repinned to the target,
-    // each by one conditional script, so its turns run on the target's worker, where its key is.
+    // The Moca Pi sessions on the old build follow too (review M1): repinned to the target, each by
+    // one conditional script that moves its build index entry with it, so its turns run on the
+    // target's worker, where its key is. Those the index lists, and those it never did (re-review
+    // Should-fix 2: made before it, or before a template store, with no build but the old
+    // template), found by a bounded scan.
     let repinned = 0;
-    for (const sid of await deps.index.sessionsOnBuild(m.from.buildId))
+    const sids = new Set([
+      ...(await deps.index.sessionsOnBuild(m.from.buildId)),
+      ...(await deps.index.scanSessionIds()),
+    ]);
+    for (const sid of sids)
       if (
-        await deps.index.repinSession(sid, m.from.buildId, {
-          buildId: m.to.buildId,
-          template: m.to.template,
-        })
+        await deps.index.repinSession(
+          sid,
+          { buildId: m.from.buildId, template: m.from.template },
+          { buildId: m.to.buildId, template: m.to.template },
+        )
       )
         repinned++;
     const { migration } = await s.change(
@@ -550,16 +558,16 @@ function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Mi
       );
       if (out === 'rewritten') rewritten++;
     }
-    // The sessions whose key moved back, pinned back to the old build and template (review M1);
-    // one created on the target since keeps it.
+    // The sessions whose key moved back (a session's key is its id), pinned back to the old build
+    // and template (review M1), indexed or not; one created on the target since keeps it.
     let repinned = 0;
-    for (const sid of await deps.index.sessionsOnBuild(m.to.buildId))
+    for (const sid of keys)
       if (
-        keys.has(sid) &&
-        (await deps.index.repinSession(sid, m.to.buildId, {
-          buildId: m.from.buildId,
-          template: m.from.template,
-        }))
+        await deps.index.repinSession(
+          sid,
+          { buildId: m.to.buildId, template: '' },
+          { buildId: m.from.buildId, template: m.from.template },
+        )
       )
         repinned++;
     const { migration } = await s.change(

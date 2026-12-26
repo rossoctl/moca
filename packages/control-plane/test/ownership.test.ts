@@ -474,3 +474,22 @@ describe('the session model fields', () => {
     expect((await index.get('sid-m'))?.model).toBeUndefined();
   });
 });
+
+describe('repinSession (host failover plan 5, re-review Should-fix 3)', () => {
+  it('moves the build index in the same script as the pin: no index write of its own', async () => {
+    const fake = fakeRedis();
+    const index = new OwnershipIndex(fake.redis);
+    await index.create(rec({ sandboxTemplate: 'default-w2', sandboxBuildId: 'imported:w2' }));
+    const before = fake.ops.length;
+    expect(
+      await index.repinSession(
+        'sid-1',
+        { buildId: 'imported:w2', template: '' },
+        { buildId: 'sha256:1', template: 'default' },
+      ),
+    ).toBe(true);
+    expect(fake.ops.slice(before)).toEqual([`eval repin ${sessionKey('sid-1')}`]);
+    expect(await index.sessionsOnBuild('sha256:1')).toEqual(['sid-1']);
+    expect(await index.sessionsOnBuild('imported:w2')).toEqual([]);
+  });
+});

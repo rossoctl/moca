@@ -48,7 +48,11 @@ describe('OwnershipIndex.repinSession on Redis (plan 5, review M1)', () => {
       await index.create(other);
       expect(await index.sessionsOnBuild(FROM)).toEqual([a.sessionId]);
       expect(
-        await index.repinSession(a.sessionId, FROM, { buildId: TO, template: 'default' }),
+        await index.repinSession(
+          a.sessionId,
+          { buildId: FROM, template: '' },
+          { buildId: TO, template: 'default' },
+        ),
       ).toBe(true);
       expect(await index.get(a.sessionId)).toEqual({
         ...a,
@@ -58,18 +62,30 @@ describe('OwnershipIndex.repinSession on Redis (plan 5, review M1)', () => {
       expect(await index.sessionsOnBuild(TO)).toEqual([a.sessionId]);
       expect(await index.sessionsOnBuild(FROM)).toEqual([]);
       expect(
-        await index.repinSession(a.sessionId, FROM, { buildId: TO, template: 'default' }),
+        await index.repinSession(
+          a.sessionId,
+          { buildId: FROM, template: '' },
+          { buildId: TO, template: 'default' },
+        ),
       ).toBe(false);
       expect(
-        await index.repinSession(other.sessionId, FROM, { buildId: TO, template: 'default' }),
+        await index.repinSession(
+          other.sessionId,
+          { buildId: FROM, template: '' },
+          { buildId: TO, template: 'default' },
+        ),
       ).toBe(false);
       expect(await index.get(other.sessionId)).toEqual(other);
       // A session that is gone is not brought back as a partial hash.
       expect(
-        await index.repinSession(`test-repin-${randomUUID()}`, FROM, {
-          buildId: TO,
-          template: 'x',
-        }),
+        await index.repinSession(
+          `test-repin-${randomUUID()}`,
+          { buildId: FROM, template: '' },
+          {
+            buildId: TO,
+            template: 'x',
+          },
+        ),
       ).toBe(false);
     } finally {
       await client.del([
@@ -79,6 +95,67 @@ describe('OwnershipIndex.repinSession on Redis (plan 5, review M1)', () => {
         buildSessionsKey(other.sandboxBuildId!),
       ]);
       await client.zRem(ownerKey('github:1'), [a.sessionId, other.sessionId]);
+    }
+  });
+
+  it('repins a session with no build (made before a store) by its template, only when asked to, into the index', async () => {
+    const index = new OwnershipIndex(client as unknown as CpRedisLike);
+    const u = session({ sandboxBuildId: undefined });
+    try {
+      await index.create(u);
+      expect(await index.sessionsOnBuild(FROM)).toEqual([]);
+      // Pinned-only (no template given): left.
+      expect(
+        await index.repinSession(
+          u.sessionId,
+          { buildId: FROM, template: '' },
+          { buildId: TO, template: 'default' },
+        ),
+      ).toBe(false);
+      // Another template: left.
+      expect(
+        await index.repinSession(
+          u.sessionId,
+          { buildId: FROM, template: 'other' },
+          { buildId: TO, template: 'default' },
+        ),
+      ).toBe(false);
+      expect(
+        await index.repinSession(
+          u.sessionId,
+          { buildId: FROM, template: 'default-w2' },
+          { buildId: TO, template: 'default' },
+        ),
+      ).toBe(true);
+      expect(await index.get(u.sessionId)).toMatchObject({
+        sandboxTemplate: 'default',
+        sandboxBuildId: TO,
+      });
+      // The index moved in the same script: listed under the target at its createdAt.
+      expect(await client.zScore(buildSessionsKey(TO), u.sessionId)).toBe(100);
+    } finally {
+      await client.del([sessionKey(u.sessionId), buildSessionsKey(TO), buildSessionsKey(FROM)]);
+      await client.zRem(ownerKey('github:1'), [u.sessionId]);
+    }
+  });
+
+  it('scanSessionIds lists session hashes, not their runtime hashes', async () => {
+    const index = new OwnershipIndex(client as unknown as CpRedisLike);
+    const a = session();
+    try {
+      await index.create(a);
+      await index.putRuntime(a.sessionId, { harnessPod: 'pod-1' });
+      expect(await client.exists(`${sessionKey(a.sessionId)}:runtime`)).toBe(1);
+      const ids = await index.scanSessionIds();
+      expect(ids).toContain(a.sessionId);
+      expect(ids.some((id) => id.includes(':'))).toBe(false);
+    } finally {
+      await client.del([
+        sessionKey(a.sessionId),
+        `${sessionKey(a.sessionId)}:runtime`,
+        buildSessionsKey(FROM),
+      ]);
+      await client.zRem(ownerKey('github:1'), [a.sessionId]);
     }
   });
 });

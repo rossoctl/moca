@@ -22,6 +22,7 @@ import {
   type Migration,
 } from '../src/migrations.js';
 import { ProvenanceStore } from '../src/provenance.js';
+import { buildSessionsKey, sessionKey, type CpRedisLike } from '../src/ownership.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
 import { FileTemplateCatalog, importedBuildId } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
@@ -1339,5 +1340,57 @@ describe('the transition under the lock decides (re-review M-A, M-B)', () => {
     await p;
     expect(await refusal(c)).toBe('not_open');
     expect(d.migrations!.get(OLD)).toMatchObject({ state: 'failed', reason: 'vmm_differs' });
+  });
+});
+
+describe('sessions outside the build index, and a target gone (re-review Should-fix 2, 3, F4)', () => {
+  async function session(d: TestDeps, template: string) {
+    const r = await HANDLERS.createSession!(
+      ctx({ principal: alice, body: { sandbox: { template } } }),
+      d,
+    );
+    return (r.body as Body).sessionId as string;
+  }
+
+  it('a pre-index `default-w2` session (no build, or its build but no index entry) is repinned at done, into the index; the undo repins it back by its key', async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const noBuild = await session(d, 'default-w2');
+    const unindexed = await session(d, 'default-w2');
+    // As sessions made before the index (one with its build, one before a store, with none).
+    const redis = (d.index as unknown as { redis: CpRedisLike }).redis;
+    await redis.zRem(buildSessionsKey(importedBuildId(OLD2)), [noBuild, unindexed]);
+    await redis.hSet(sessionKey(noBuild), { sandboxBuildId: '' });
+    expect(await d.index.sessionsOnBuild(importedBuildId(OLD2))).toEqual([]);
+    expect((await d.index.get(noBuild))!.sandboxBuildId).toBeUndefined();
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [noBuild, unindexed] }, 'host-b');
+    for (const sid of [noBuild, unindexed])
+      expect(await d.index.get(sid)).toMatchObject({
+        sandboxTemplate: 'default',
+        sandboxBuildId: H1,
+      });
+    expect((await d.index.sessionsOnBuild(H1)).sort()).toEqual([noBuild, unindexed].sort());
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    await undo(d, OLD2);
+    await report(d, { event: 'migrated', worker: OLD2, undo: true }, 'host-b');
+    for (const sid of [noBuild, unindexed])
+      expect(await d.index.get(sid)).toMatchObject({
+        sandboxTemplate: 'default-w2',
+        sandboxBuildId: importedBuildId(OLD2),
+      });
+  });
+
+  it("a create on a done migration's old build whose target is no longer registered: 409, not the old worker", async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => (b.buildId === H0 ? { ...b, status: 'retired' as const } : b)),
+    }));
+    const e = await refused(create(d));
+    expect(e).toMatchObject({ code: 'template_unavailable' });
+    expect(e!.message).toContain(H0);
   });
 });

@@ -170,6 +170,11 @@ export function fakeRedis() {
     // unrecognised one is a programming error rather than something to guess at. Each body mirrors
     // its script exactly -- CAS_STATE_LUA's ARGV is [allowedCount, ...allowedStates, ...field,
     // value], RESERVE_RUNNING_LUA's is [score, member, cap].
+    // One round, every match: a cursor of '0' ends the scan. Only the hash keys are scanned.
+    async scan(_cursor, { MATCH }) {
+      const prefix = MATCH.endsWith('*') ? MATCH.slice(0, -1) : MATCH;
+      return { cursor: '0', keys: [...hashes.keys()].filter((k) => k.startsWith(prefix)) };
+    },
     async eval(script, { keys, arguments: argv }) {
       if (script === RESERVE_RUNNING_LUA) {
         ops.push(`eval reserve-running ${keys[0]}`);
@@ -181,11 +186,25 @@ export function fakeRedis() {
         return n;
       }
       if (script === REPIN_SESSION_LUA) {
-        // KEYS: session. ARGV: from build, to build, to template.
+        // KEYS: session, old index, new index. ARGV: from build, from template, to build, to
+        // template, session id. Mirrors the script, the index moves included.
         ops.push(`eval repin ${keys[0]}`);
         const h = hashes.get(keys[0]!);
-        if (!h?.owner || h.sandboxBuildId !== argv[0]) return 0;
-        hashes.set(keys[0]!, { ...h, sandboxBuildId: argv[1]!, sandboxTemplate: argv[2]! });
+        if (!h?.owner) return 0;
+        const b = h.sandboxBuildId ?? '';
+        const t = h.sandboxTemplate ?? '';
+        if (b !== argv[0] && !(b === '' && argv[1] !== '' && t === argv[1])) return 0;
+        hashes.set(keys[0]!, { ...h, sandboxBuildId: argv[2]!, sandboxTemplate: argv[3]! });
+        const add = zsets.get(keys[2]!) ?? [];
+        zsets.set(keys[2]!, [
+          ...add.filter((m) => m.value !== argv[4]),
+          { score: Number(h.createdAt) || 0, value: argv[4]! },
+        ]);
+        if (b !== '')
+          zsets.set(
+            keys[1]!,
+            (zsets.get(keys[1]!) ?? []).filter((m) => m.value !== argv[4]),
+          );
         return 1;
       }
       if (script !== CAS_STATE_LUA) throw new Error(`this fake does not know this script`);

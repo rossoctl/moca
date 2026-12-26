@@ -1241,14 +1241,22 @@ export async function chooseForUse(deps: CpDeps, t0: ForUse, key: string): Promi
  * template such as `default-w2`, or `id@<that build>`. Its old worker no longer serves, so the
  * create goes to the migration's target instead, unpinned, and from there to the member of its
  * replica set the choice picks (the template the target's, so a folded create reads `default`).
- * `t` itself when no done migration moved its build, or the target is no longer registered.
+ * `t` itself when no done migration moved its build; `409 template_unavailable` when its target is
+ * no longer registered (re-review F4), since the old worker does not serve either.
  */
 async function migratedTarget(deps: CpDeps, t: ForUse): Promise<ForUse> {
   const m = deps.migrations?.doneFrom(t.buildId);
   if (!m) return t;
   const doc = m.to.template === t.doc.id ? t.doc : await catalog(deps).get(m.to.template);
   const b = doc?.builds.find((x) => x.buildId === m.to.buildId && x.status === 'registered');
-  if (!doc || !b?.worker) return t;
+  // Its target gone (retired, rejected), the old worker does not serve either (re-review F4).
+  if (!doc || !b?.worker)
+    throw new CpError(
+      'template_unavailable',
+      `template '${t.doc.id}' build ${t.buildId}'s worker was migrated to ${m.to.template}'s build ${m.to.buildId}, which is no longer registered: undo the migration, or name another build`,
+      undefined,
+      { readiness: 'unavailable' },
+    );
   return { id: doc.id, worker: b.worker, buildId: b.buildId, doc, build: b };
 }
 

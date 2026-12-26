@@ -46,6 +46,14 @@ export interface CpRedisLike {
    */
   zRemRangeByScore(key: string, min: number | string, max: number | string): Promise<unknown>;
   del(keys: string[]): Promise<unknown>;
+  /**
+   * One SCAN round (node-redis's shape): the next cursor ('0' at the end) and the keys it found.
+   * Optional, so a fake need not offer it; only a migration's repin of unindexed sessions reads it.
+   */
+  scan?(
+    cursor: string,
+    opts: { MATCH: string; COUNT: number },
+  ): Promise<{ cursor: string | number; keys: string[] }>;
   xAdd(
     key: string,
     id: string,
@@ -171,17 +179,29 @@ export const buildSessionsKey = (buildId: string): string =>
   `sh:cp:build:${subjectHash(buildId)}:sessions`;
 
 /**
- * A migration's session repin (host failover plan 5, Task 8 review M1), one session hash: while the
- * session is pinned to `ARGV[1]`, its build becomes `ARGV[2]` and its template `ARGV[3]`; a session
- * pinned elsewhere since (or gone) is left, so the repin is idempotent. 1 when it repinned.
- * KEYS: session. ARGV: from build, to build, to template.
+ * A migration's session repin (host failover plan 5, Task 8 review M1, re-review Should-fix 2 and 3),
+ * one session, atomically with its build index: while the session is pinned to `ARGV[1]`, or (when
+ * `ARGV[2]` is not empty) has no build and is of template `ARGV[2]` (one made before a template
+ * store), its build becomes `ARGV[3]` and its template `ARGV[4]`, it is listed under the new build
+ * (KEYS[3], at its createdAt) and leaves the old one's (KEYS[2]). A session pinned elsewhere since,
+ * or gone, is left, so the repin is idempotent. 1 when it repinned.
+ * KEYS: session, old build's index, new build's index. ARGV: from build, from template ('' for
+ * pinned only), to build, to template, session id.
  */
 export const REPIN_SESSION_LUA = `
 if redis.call('HGET', KEYS[1], 'owner') == false then return 0 end
-if redis.call('HGET', KEYS[1], 'sandboxBuildId') ~= ARGV[1] then return 0 end
-redis.call('HSET', KEYS[1], 'sandboxBuildId', ARGV[2], 'sandboxTemplate', ARGV[3])
+local b = redis.call('HGET', KEYS[1], 'sandboxBuildId') or ''
+local t = redis.call('HGET', KEYS[1], 'sandboxTemplate') or ''
+if b ~= ARGV[1] and not (b == '' and ARGV[2] ~= '' and t == ARGV[2]) then return 0 end
+redis.call('HSET', KEYS[1], 'sandboxBuildId', ARGV[3], 'sandboxTemplate', ARGV[4])
+redis.call('ZADD', KEYS[3], tonumber(redis.call('HGET', KEYS[1], 'createdAt')) or 0, ARGV[5])
+if b ~= '' then redis.call('ZREM', KEYS[2], ARGV[5]) end
 return 1
 `;
+
+/** The most SCAN rounds scanSessionIds makes (COUNT SCAN_COUNT each): a bound, logged when hit. */
+export const SCAN_ROUNDS_MAX = 100_000;
+const SCAN_COUNT = 1000;
 
 /** Keys of session DATA the cascade can address by name (plan gap #10). */
 const dataKeys = (sid: string): string[] => [
@@ -323,32 +343,56 @@ export class OwnershipIndex {
   }
 
   /**
-   * A migration's repin of one session (plan 5, review M1): while it is pinned to `fromBuild`, its
-   * pin becomes `to` (REPIN_SESSION_LUA, one script over its hash), then the build index follows
-   * (added under the new build before it leaves the old one, so a crash between the two leaves it
-   * listed twice, which the index's readers tolerate, rather than nowhere). False when the session
-   * was not pinned to `fromBuild`, and then nothing changes.
+   * A migration's repin of one session (plan 5, review M1; re-review Should-fix 2, 3): while it is
+   * pinned to `from.buildId`, or, `from.template` given, has no build and is of that template, its
+   * pin becomes `to`, and its build index entry moves with it, in one script (REPIN_SESSION_LUA).
+   * False when it was neither, and then nothing changes.
    */
   async repinSession(
     sid: string,
-    fromBuild: string,
+    from: { buildId: string; template: string },
     to: { buildId: string; template: string },
   ): Promise<boolean> {
     const done = await this.guard(() =>
       this.redis.eval(REPIN_SESSION_LUA, {
-        keys: [sessionKey(sid)],
-        arguments: [fromBuild, to.buildId, to.template],
+        keys: [sessionKey(sid), buildSessionsKey(from.buildId), buildSessionsKey(to.buildId)],
+        arguments: [from.buildId, from.template, to.buildId, to.template, sid],
       }),
     );
-    if (Number(done) !== 1) return false;
-    const createdAt = Number(
-      (await this.guard(() => this.redis.hGet(sessionKey(sid), 'createdAt'))) ?? 0,
-    );
-    await this.guard(() =>
-      this.redis.zAdd(buildSessionsKey(to.buildId), { score: createdAt, value: sid }),
-    );
-    await this.guard(() => this.redis.zRem(buildSessionsKey(fromBuild), sid));
-    return true;
+    return Number(done) === 1;
+  }
+
+  /**
+   * Every session's id, by a SCAN of the session hashes (their runtime hashes left out), for a
+   * migration's repin of the sessions the build index never listed (made before it, or before a
+   * template store: re-review Should-fix 2). Bounded: SCAN_ROUNDS_MAX rounds of SCAN_COUNT, a hit
+   * logged. Empty, logged, on a client without SCAN (a test fake that offers none).
+   */
+  async scanSessionIds(): Promise<string[]> {
+    const scan = this.redis.scan?.bind(this.redis);
+    if (!scan) {
+      console.error(
+        '[control-plane] this Redis client offers no SCAN: unindexed sessions are not found',
+      );
+      return [];
+    }
+    const prefix = sessionKey('');
+    const ids = new Set<string>();
+    let cursor = '0';
+    for (let round = 0; ; round++) {
+      if (round >= SCAN_ROUNDS_MAX) {
+        console.error(`[control-plane] session scan stopped after ${SCAN_ROUNDS_MAX} rounds`);
+        break;
+      }
+      const r = await this.guard(() => scan(cursor, { MATCH: `${prefix}*`, COUNT: SCAN_COUNT }));
+      for (const k of r.keys) {
+        const id = k.slice(prefix.length);
+        if (id && !id.includes(':')) ids.add(id);
+      }
+      cursor = String(r.cursor);
+      if (cursor === '0') break;
+    }
+    return [...ids];
   }
 
   async get(sid: string): Promise<SessionRecord | null> {

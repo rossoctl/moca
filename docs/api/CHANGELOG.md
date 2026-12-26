@@ -74,6 +74,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   and a move of the target `409 move_refused`, both with `reason: migration_open`.
   An undo that ends early (cancelled, failed or refused) is listed `done` with `undo: true`,
   `outcome: undo_ended` and its `keys`, for the agent to roll forward and acknowledge.
+  The sessions repinned at `done` include those the build index never listed (made before it, or
+  before a template store, with no build but the old template). A create on a done migration's
+  old build whose target is no longer registered is `409 template_unavailable`.
 
 ## 1.67.0
 
