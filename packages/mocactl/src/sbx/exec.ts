@@ -185,14 +185,14 @@ export function hostUnavailableText(
 }
 
 /** A host_unavailable given up on after the wait: its own line, not the server's "retry after". */
-export const gaveUp = (err: ApiError, nowMs: number, subject?: string): ApiError =>
+export const gaveUp = (err: ApiError, nowMs: number, subject?: string, hint?: string): ApiError =>
   err.code !== 'host_unavailable'
     ? err
     : new ApiError(
         err.source,
         err.status,
         err.code,
-        hostUnavailableText(err, nowMs, subject),
+        hostUnavailableText(err, nowMs, subject) + (hint ? `; ${hint}` : ''),
         err.retryAfterS,
         err.causeCode,
         err.reason,

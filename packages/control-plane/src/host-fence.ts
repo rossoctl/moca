@@ -272,8 +272,10 @@ export type Fence = { ok: true; fenceS: number } | { ok: false; reason: FenceRef
  *
  * `stopWatchS` (plan 4c D11) stands beside `flushS`, not after it: a worker that stops instead of
  * fencing (at the latest when its fence would have begun) writes until the host's watch kills it
- * and starts the cut, at most `stopWatchS` later, as a fence's writes end within `flushS`. Its 12 s
- * default changes no number. A counted host without it (no watch, or a watch whose heartbeat is not
+ * and starts the cut, at most `stopWatchS` later, as a fence's writes end within `flushS`. Its
+ * default, 20 s (SBX_SHARED_STOPPED_S 10 plus twice the agent's 5 s heartbeat window), and its
+ * largest, 40, are under the worker's 60 s `flushS`, so it changes no number (host-fence.test.ts
+ * pins this against both sources). A counted host without it (no watch, or a watch whose heartbeat is not
  * fresh) is `incomplete`, as for any missing term (plan 4c Ruling 4): the stopped-worker limit is
  * open on that host.
  *

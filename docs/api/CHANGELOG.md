@@ -68,8 +68,8 @@ design §6.5). Additive:
   waits on it waits on a drain too.
 - The inventory's `fence.stopWatchS`, `T_watch`: how long after a shared worker stops (`SIGSTOP`,
   `ptrace`, a frozen cgroup) the host's stopped-worker watch (`sbx-shared-watch.service`) has
-  killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 2 (12 s at the
-  default). The agent sends it only while the watch runs with a fresh heartbeat. `T_fence`'s
+  killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 10 (a watch pass of up
+  to its heartbeat's 5 s freshness window, charged twice: 20 s at the default, 40 at most). The agent sends it only while the watch runs with a fresh heartbeat. `T_fence`'s
   workers' side takes it beside `flushS`: max(max `sessionAutocloseS` + max `freezeS`, max
   `detectS` + max `fsyncS` + max `selfFenceS` + max(max `flushS`, max `stopWatchS`)) +
   `SH_FAILOVER_MARGIN_SECONDS`, which changes no number (336 s at the defaults, 220 s at the target

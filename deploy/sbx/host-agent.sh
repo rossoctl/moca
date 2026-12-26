@@ -365,9 +365,10 @@
 #   SBX_SHARED_STOPPED_S     2 to 30, default 10 (empty is the default): how long a shared worker
 #                            stays stopped (SIGSTOP, a debugger, a frozen cgroup) before the
 #                            stopped-worker watch (sbx-shared-watch.service, plan 4c D11) cuts the
-#                            shared root under it; its bound, this plus 2, is the inventory's
-#                            fence.stopWatchS, sent only while that unit is active and its
-#                            heartbeat ($SBX_SHARED_STATE/watch.beat) at most 5 s old (watch_beat).
+#                            shared root under it; its bound, this plus 10 (twice the heartbeat's
+#                            5 s freshness window), is the inventory's fence.stopWatchS, sent only
+#                            while that unit is active and its heartbeat
+#                            ($SBX_SHARED_STATE/watch.beat) at most 5 s old (watch_beat).
 #                            --check fails otherwise: without it no build moves anywhere
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
@@ -909,10 +910,10 @@ fence_report() {
 # back: no proof either).
 # The bound with a pass of P seconds (a 1 s tick plus its reads) is about SBX_SHARED_STOPPED_S + 2P:
 # a stop is first seen up to a pass late, and acted on at the first pass a full SBX_SHARED_STOPPED_S
-# later; stopWatchS (+ 2) assumes P = 1. A beat at most 5 s old admits P up to 5, so a slow watch
-# still reported leaves the bound at most SBX_SHARED_STOPPED_S + 10 (20 s at the default, 40 at 30),
-# under T_flush (60 s), which the control plane's max(flushS, stopWatchS) charges anyway: the takeover
-# time it computes still holds. A live watch is nowhere near 5 s; a slower one is failover off.
+# later. A beat at most WATCH_BEAT_FRESH_S old admits P up to that, so the watch reports
+# SBX_SHARED_STOPPED_S + 2 x WATCH_BEAT_FRESH_S (shared-root.sh BOUND_S, the same 5): 20 s at the
+# default, 40 at 30, under T_flush (60 s), so the control plane's max(flushS, stopWatchS) changes no
+# takeover time. A live watch is nowhere near 5 s a pass; a slower one is failover off.
 WATCH_BEAT_FRESH_S=5
 watch_beat() {
   local f="${SBX_SHARED_STATE:-/run/sbx/shared}/watch.beat" at sw age

@@ -1088,10 +1088,24 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(await cmdActivate(w.c, 'my-python', { wait: false })).toBe(SBX_EXIT.failed);
     expect(w.slept).toEqual([]);
     expect(w.cp.calls).toHaveLength(1);
+    // It names the template, and says how to wait for it (N1).
     expect(w.io.errs.join('')).toContain(
-      'its host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z',
+      "template my-python's host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z; run it again with --wait to wait for it",
     );
     expect(w.io.errs.join('')).not.toContain('retry after the wait');
+  });
+
+  it('--wait: a sleep that moves no clock still spends the timeout on host_unavailable (as create and mint)', async () => {
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        hostUnavailable({ stuck: 'no_failover_target' }, '30'),
+    });
+    w.c.rt.sleep = async (ms: number) => void w.slept.push(ms);
+    w.c.rt.now = () => 0;
+    expect(await cmdActivate(w.c, 'my-python', { wait: true, timeoutS: 40 })).toBe(
+      SBX_EXIT.timedOut,
+    );
+    expect(w.slept).toEqual([30_000, 10_000]);
   });
 
   it('--wait: a build read host_unavailable is polled, never stopped, saying each takeover once', async () => {

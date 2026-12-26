@@ -119,8 +119,10 @@
 # mid-way acts again), stands until the worker's slice is empty. On a host without the marker it only
 # logs (unarmed, once per stop), as the worker's fence cuts only an armed host: there no recovery runs,
 # and no gated shared worker can be running (the gate is written after the marker). It acts whatever
-# the state (a recovery under way gains the kill), and its bound is SBX_SHARED_STOPPED_S + 2 (a tick of
-# lag, and a second for the kill and the cut's start): `watch --times`, which the agent reports as
+# the state (a recovery under way gains the kill), and its bound is SBX_SHARED_STOPPED_S + 2 x
+# WATCH_BEAT_FRESH_S (BOUND_S): a stop is first seen up to a pass late and acted on at the first pass a
+# full SBX_SHARED_STOPPED_S later, and the agent reports the bound while the heartbeat is at most
+# WATCH_BEAT_FRESH_S old, so a pass may take that long: `watch --times`, which the agent reports as
 # fence.stopWatchS while sbx-shared-watch.service is active and the watch's heartbeat is fresh. The
 # heartbeat: at the end of every pass, $STATE/watch.beat ({"at":<epoch s>,"stopWatchS":<the bound>},
 # written whole and renamed; the agent reports the bound from it),
@@ -217,11 +219,16 @@ if [[ "$MODE" == status ]]; then
   exit 0
 fi
 # The watch's bound, and watch --times (the agent's fence.stopWatchS), before anything else is read.
+# WATCH_BEAT_FRESH_S is the agent's (host-agent.sh watch_beat): the oldest heartbeat it reports the
+# bound from, so the longest pass the bound must allow for, charged twice (seen a pass late, acted on a
+# pass late): 20 s at the default, 40 at 30, under T_flush (60 s).
 STOPPED_S="${SBX_SHARED_STOPPED_S:-10}"
+WATCH_BEAT_FRESH_S=5
 if [[ "$MODE" == watch ]]; then
   secs SBX_SHARED_STOPPED_S "$STOPPED_S" 30 2
+  BOUND_S=$((STOPPED_S + 2 * WATCH_BEAT_FRESH_S))
   if [[ -n "$TIMES" ]]; then
-    jq -nc --argjson s "$((STOPPED_S + 2))" '{stopWatchS: $s}'
+    jq -nc --argjson s "$BOUND_S" '{stopWatchS: $s}'
     exit 0
   fi
 fi
@@ -816,7 +823,7 @@ watch() {
   local ticks=0 max="${SBX_SHARED_WATCH_TICKS:-}" id seen tracked='' UP=''
   [[ -z "$max" || "$max" =~ ^[1-9][0-9]{0,8}$ ]] || refuse "SBX_SHARED_WATCH_TICKS='$max' must be a whole number, at least 1"
   uptime_cs || refuse "$SYS/proc/uptime does not read: the watch times a stop on it"
-  wlog start stoppedS "$STOPPED_S" boundS "$((STOPPED_S + 2))"
+  wlog start stoppedS "$STOPPED_S" boundS "$BOUND_S"
   while :; do
     uptime_cs || refuse "$SYS/proc/uptime does not read: the watch times a stop on it"
     seen=' '
@@ -828,7 +835,7 @@ watch() {
     for id in $tracked; do [[ "$seen" == *" $id "* ]] || unset "WS_$id" "WU_$id"; done
     tracked="$seen"
     # The heartbeat, once the pass is done (the agent reads it: see the header).
-    printf '{"at":%s,"stopWatchS":%s}\n' "$(date +%s)" "$((STOPPED_S + 2))" >"$STATE/.watch.beat.$$.tmp"
+    printf '{"at":%s,"stopWatchS":%s}\n' "$(date +%s)" "$BOUND_S" >"$STATE/.watch.beat.$$.tmp"
     mv -f "$STATE/.watch.beat.$$.tmp" "$STATE/watch.beat"
     ticks=$((ticks + 1))
     [[ -z "$max" ]] || ((ticks < max)) || break

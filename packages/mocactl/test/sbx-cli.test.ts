@@ -1723,6 +1723,37 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     ]);
   });
 
+  it("says a create's wait once while it does not change, as activate does", async () => {
+    const { home, env, io } = setup();
+    const answers = [
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ until: 900 }, '7'),
+    ];
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => answers[n++] ?? { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(slept).toEqual([5_000, 5_000, 5_000, 7_000]);
+    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox'))).toEqual([
+      "sbx: the sandbox's host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z; retrying in 5 s",
+      "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:15:00Z; retrying in 7 s",
+    ]);
+  });
+
   it('gives up on host_unavailable at the create after 10 minutes, with the takeover in words', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({

@@ -1787,6 +1787,8 @@ export async function cmdActivate(
       said = why;
     };
     let lease;
+    // The time slept counts even when the clock does not move it (as create's and the mint's).
+    let slept = 0;
     for (;;) {
       try {
         lease = await c.api.activateTemplate(id, body);
@@ -1794,7 +1796,13 @@ export async function cmdActivate(
       } catch (err) {
         if (!(err instanceof ApiError)) throw err;
         const lost = hostUnavailableWaits(err);
-        if (lost && !opts.wait) throw gaveUp(err, c.rt.now(), 'its host');
+        if (lost && !opts.wait)
+          throw gaveUp(
+            err,
+            c.rt.now(),
+            `template ${sanitizeRemote(id)}'s host`,
+            'run it again with --wait to wait for it',
+          );
         if (!(opts.wait && (lost || err.code === 'no_active_slot'))) throw err;
         say(
           lost
@@ -1805,10 +1813,12 @@ export async function cmdActivate(
                 ? 'its host has not listed the new build yet (at its next inventory)'
                 : 'no active slot: every host holding it is at its limit with leased builds',
         );
-        const left = end - c.rt.now();
+        const left = end - Math.max(start + slept, c.rt.now());
         if (left <= 0)
           return timedOut(c, lost ? `${id}'s host` : `an active slot for ${id}`, timeoutS);
-        await c.rt.sleep(retryWaitMs(err, left), c.signal);
+        const waitMs = retryWaitMs(err, left);
+        await c.rt.sleep(waitMs, c.signal);
+        slept += waitMs;
         if (c.signal?.aborted) throw err;
       }
     }

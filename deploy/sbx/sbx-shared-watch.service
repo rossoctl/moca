@@ -1,7 +1,7 @@
 # deploy/sbx/sbx-shared-watch.service -- the stopped-worker watch (host failover §6.4, plan 4c D11):
 # a shared worker that stays stopped (SIGSTOP, a debugger, a frozen cgroup) for SBX_SHARED_STOPPED_S
 # (default 10 s) has the gate closed, its VMs and itself killed, the shared mount cut and a recovery
-# requested, by SBX_SHARED_STOPPED_S + 2 s. See deploy/sbx/shared-root.sh. Installed, enabled and
+# requested, by SBX_SHARED_STOPPED_S + 10 s. See deploy/sbx/shared-root.sh. Installed, enabled and
 # started by install-host.sh --host-agent when host-agent.env sets SBX_SHARED. The agent reports the
 # watch's bound (fence.stopWatchS) only while this unit is active: without it the control plane reads
 # the host's fence as incomplete, and no build moves anywhere (fail closed).

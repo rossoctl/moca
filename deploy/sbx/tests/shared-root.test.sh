@@ -957,7 +957,7 @@ while IFS= read -r l; do jq -e . >/dev/null 2>&1 <<<"$l" || fail "an output line
 [[ -z "$(find "$SBX_SHARED_STATE" -name '.recover-*')" ]] || fail "the request's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
 ! grep -q '^mount \|^umount -l\|^systemctl\|^dd ' "$MOCK_LOG" || fail "the watch did more than its four steps: $(cat "$MOCK_LOG")"
 [[ ! -e "$MP" ]] || fail 'the watch created the mount point'
-[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 10)),\"stopWatchS\":12}" ]] || fail "the heartbeat is not the last pass's: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
+[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 10)),\"stopWatchS\":20}" ]] || fail "the heartbeat is not the last pass's: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
 [[ -z "$(find "$SBX_SHARED_STATE" -name '.watch.beat*')" ]] || fail "the heartbeat's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
 pass 'watch: a shared worker stopped (T) for SBX_SHARED_STOPPED_S: the gate unlinked, its VMs and the worker killed, the mount cut in the background and a recovery requested, in that order; no mount read; the heartbeat is the last pass'"'"'s'
 
@@ -966,12 +966,12 @@ wsetup
 pstate 41 T
 watch 10 || fail "watch exited $?"
 quiet 'stopped one tick short of the bound'
-[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 9)),\"stopWatchS\":12}" ]] || fail "the heartbeat is not written on every pass: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
+[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 9)),\"stopWatchS\":20}" ]] || fail "the heartbeat is not written on every pass: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
 rm -f "$SBX_SHARED_STATE/watch.beat"
 ln -s "$TMP/beat-sentinel" "$SBX_SHARED_STATE/watch.beat"
 at=$(($(cat "$MOCK_STATE/now-ds") / 10))
 watch 1 || fail "watch exited $?"
-[[ ! -e "$TMP/beat-sentinel" && ! -L "$SBX_SHARED_STATE/watch.beat" && "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$at,\"stopWatchS\":12}" ]] ||
+[[ ! -e "$TMP/beat-sentinel" && ! -L "$SBX_SHARED_STATE/watch.beat" && "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$at,\"stopWatchS\":20}" ]] ||
   fail "the heartbeat was written through its final name, not renamed into place"
 pass 'watch: a stop one tick short of the bound is left alone; the heartbeat (watch.beat, with the bound it enforces) is written whole at the end of every pass'
 
@@ -1174,8 +1174,9 @@ sr recover || fail "recover exited $?"
 [[ "$(state)" == ok ]] || fail "a watch's cut long ended: $(state)"
 pass "recover waits up to SBX_SHARED_CUT_S for a watch's background cut (cutPid) before it detaches and mounts; one still running at the bound is stale, cut_failed"
 
-# watch --times: SBX_SHARED_STOPPED_S + 2 (12 at the default); a bad setting is exit 2.
-for c in ':12' '2:4' '30:32'; do
+# watch --times: SBX_SHARED_STOPPED_S + 2 x 5, the agent's heartbeat freshness window charged twice
+# (20 at the default); a bad setting is exit 2.
+for c in ':20' '2:12' '30:40'; do
   v="${c%%:*}"
   (if [[ -n "$v" ]]; then export SBX_SHARED_STOPPED_S="$v"; else unset SBX_SHARED_STOPPED_S; fi; "$BASH" "$SCRIPT" watch --times) >"$TMP/out" 2>&1 ||
     fail "watch --times (SBX_SHARED_STOPPED_S=$v) exited $?"
@@ -1192,4 +1193,4 @@ rc=0; "$BASH" "$SCRIPT" watch --now >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" == 2 ]] || fail "watch --now was taken (rc $rc)"
 (unset SBX_SHARED; SBX_SHARED_WATCH_TICKS=1 "$BASH" "$SCRIPT" watch) >"$TMP/out" 2>&1 || fail 'watch without SBX_SHARED failed'
 jq -e 'select(.sharedRoot == "off")' "$TMP/out" >/dev/null || fail "watch without SBX_SHARED does not say off: $(cat "$TMP/out")"
-pass 'watch --times prints SBX_SHARED_STOPPED_S + 2 (12 at the default); 1, 31 and malformed values are exit 2; without SBX_SHARED the watch is off'
+pass 'watch --times prints SBX_SHARED_STOPPED_S + 10 (20 at the default), a pass up to the beat window charged twice; 1, 31 and malformed values are exit 2; without SBX_SHARED the watch is off'

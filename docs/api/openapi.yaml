@@ -5568,7 +5568,7 @@ paths:
                       minimum: 0
                       description: |
                         1.67.0: T_watch, the host's stopped-worker watch bound,
-                        SBX_SHARED_STOPPED_S + 2 (12); the workers' side takes the larger of it and
+                        SBX_SHARED_STOPPED_S + 10 (20 at the default); the workers' side takes the larger of it and
                         flushS. Sent only while sbx-shared-watch.service runs with a fresh
                         heartbeat; missing, no build anywhere fails over
                 copying:

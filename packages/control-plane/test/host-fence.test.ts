@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createClient } from 'redis';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
@@ -26,7 +28,8 @@ afterAll(async () => void client.destroy());
 
 /**
  * The defaults: Ceph's autoclose 300 and timeout 60, the worker's detect 40, fsync 30, self 60,
- * flush 60 and freeze 6, and the host's stopped-worker watch 12 (plan 4c D11).
+ * flush 60 and freeze 6, and the host's stopped-worker watch 20 (plan 4c D11: SBX_SHARED_STOPPED_S
+ * 10 plus twice the agent's 5 s heartbeat window).
  */
 const DEFAULTS: Required<FenceReport> = {
   sessionTimeoutS: 60,
@@ -37,7 +40,7 @@ const DEFAULTS: Required<FenceReport> = {
   detectS: 40,
   flushS: 60,
   freezeS: 6,
-  stopWatchS: 12,
+  stopWatchS: 20,
 };
 /** A shared host per fence block given, an unshared one (no block) per undefined. */
 const recs = (...fences: (FenceReport | undefined)[]): HostRecords => ({
@@ -221,6 +224,38 @@ describe('fenceOf (host failover §6.4)', () => {
   });
 });
 
+describe("the watch's bound beside the worker's flush (plan 4c D11)", () => {
+  const ROOT = resolve(__dirname, '../../..');
+  const src = (f: string) => readFileSync(resolve(ROOT, f), 'utf8');
+  /** A whole number a source sets, by its regex's first group. */
+  const num = (f: string, re: RegExp) => {
+    const m = re.exec(src(f));
+    expect(m, `${f}: ${re}`).not.toBeNull();
+    return Number(m![1]);
+  };
+
+  it("the worker's default flushS is at least the watch's bound, default and largest: max(flushS, stopWatchS) changes no T_fence", () => {
+    // flushS is 2 x fenceCloseBound (fence_times.go), the worker's own bounded close and syncfs.
+    const worker = 'remote-worker/cmd/microvm-worker';
+    expect(src(`${worker}/fence_times.go`)).toMatch(/FlushS:\s*s\(2 \* fenceCloseBound\)/);
+    const flushS = 2 * num(`${worker}/shared.go`, /fenceCloseBound\s*=\s*(\d+) \* time\.Second/);
+    // The watch's bound: SBX_SHARED_STOPPED_S (default 10, at most 30) + 2 x WATCH_BEAT_FRESH_S.
+    const sh = 'deploy/sbx/shared-root.sh';
+    expect(src(sh)).toMatch(/BOUND_S=\$\(\(STOPPED_S \+ 2 \* WATCH_BEAT_FRESH_S\)\)/);
+    const fresh = num(sh, /^WATCH_BEAT_FRESH_S=(\d+)$/m);
+    expect(num('deploy/sbx/host-agent.sh', /^WATCH_BEAT_FRESH_S=(\d+)$/m)).toBe(fresh);
+    const stopped = num(sh, /^STOPPED_S="\$\{SBX_SHARED_STOPPED_S:-(\d+)\}"$/m);
+    const most = num(sh, /secs SBX_SHARED_STOPPED_S "\$STOPPED_S" (\d+) 2/);
+    for (const bound of [stopped + 2 * fresh, most + 2 * fresh]) {
+      expect(flushS, `flushS ${flushS} vs the watch's ${bound}`).toBeGreaterThanOrEqual(bound);
+      expect(fenceOf(recs({ ...DEFAULTS, flushS, stopWatchS: bound }), 30)).toEqual({
+        ok: true,
+        fenceS: 336,
+      });
+    }
+  });
+});
+
 describe('parseFence', () => {
   it('keeps the known fields and drops a non-number, negative or wrongly typed value', () => {
     expect(parseFence(DEFAULTS)).toEqual(DEFAULTS);
@@ -237,6 +272,18 @@ describe('parseFence', () => {
       }),
     ).toEqual({ fsyncS: 0, flushS: 60.5 });
     expect(parseFence({})).toEqual({});
+  });
+
+  it('drops a stopWatchS that is not a finite number at least 0: the fence then reads incomplete', () => {
+    for (const stopWatchS of [-1, '12', null, Number.NaN, Number.POSITIVE_INFINITY, true]) {
+      const got = parseFence({ ...DEFAULTS, stopWatchS });
+      expect(got, String(stopWatchS)).not.toHaveProperty('stopWatchS');
+      expect(fenceOf(recs(DEFAULTS, got), 30), String(stopWatchS)).toEqual({
+        ok: false,
+        reason: 'incomplete',
+      });
+    }
+    expect(parseFence({ ...DEFAULTS, stopWatchS: 0 })?.stopWatchS).toBe(0);
   });
 
   it('is undefined for anything but an object', () => {

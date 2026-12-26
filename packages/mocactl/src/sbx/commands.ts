@@ -761,6 +761,7 @@ export async function createWaitingForActivation(
   let nameTries = 1;
   // Time is what was slept or what the clock says passed, whichever is more (as the mint's wait).
   let slept = 0;
+  let said = '';
   for (;;) {
     try {
       return await c.api.createSandbox(body);
@@ -797,7 +798,9 @@ export async function createWaitingForActivation(
       const text = lost
         ? sanitizeRemote(hostUnavailableText(err, c.rt.now()))
         : `${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}`;
-      c.io.err(`sbx: ${text}; retrying in ${Math.ceil(waitMs / 1000)} s`);
+      // Said when it changes, as activate says its wait: a drain answered every 5 s says it once.
+      if (text !== said) c.io.err(`sbx: ${text}; retrying in ${Math.ceil(waitMs / 1000)} s`);
+      said = text;
       await c.rt.sleep(waitMs, c.signal);
       slept += waitMs;
       if (c.signal?.aborted) throw err;
