@@ -35,7 +35,7 @@ mkdir -p "$TMP/bin" "$TMP/srv/templates" "$TMP/srv/snapshots" "$TMP/state"
 cat >"$TMP/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >>"$MOCK_LOG"
-args=("$@") hdr='' url='' data='' method=GET outf='' wfmt=''
+args=("$@") hdr='' url='' data='' method=GET outf='' wfmt='' ddata=''
 for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[$i]}" == -H && "${args[$((i + 1))]:-}" == @* ]] && hdr="${args[$((i + 1))]#@}"
   [[ "${args[$i]}" == --data-binary ]] && data="${args[$((i + 1))]#@}"
@@ -43,13 +43,25 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[$i]}" == https://* ]] && url="${args[$i]}"
   [[ "${args[$i]}" == -o ]] && outf="${args[$((i + 1))]}"
   [[ "${args[$i]}" == -w ]] && wfmt=1
+  [[ "${args[$i]}" == -d ]] && ddata="${args[$((i + 1))]}"
 done
 # A worker's control socket (step 2's drain-if-idle): no bearer, no --proto. The worker's answer is
 # $MOCK_STATE/drain-<worker>; with no such file, no socket (curl exit 7). Each call's worker goes to
-# drain-calls.
+# drain-calls. The maintenance drain's /drain (plan 4c D4): each call goes to ctl-calls as
+# `<method> <worker> <body>`; the answer is $MOCK_STATE/ctl-post-<worker> (POST) or ctl-delete-<worker>
+# (DELETE); ctl-post-status-<worker> (or ctl-delete-status-<worker>) makes it an HTTP error, as -f
+# reports one (exit 22); with no answer file, no socket (exit 7).
 if [[ " $* " == *" --unix-socket "* ]]; then
   for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[$i]}" != --unix-socket ]] || sock="${args[$((i + 1))]}"; done
   w="${sock#/run/sbx/workers/}"; w="${w%/control.sock}"
+  if [[ "${!#}" == http://localhost/drain ]]; then
+    printf '%s %s %s\n' "$method" "$w" "${ddata:-}" >>"$MOCK_STATE/ctl-calls"
+    [[ " $* " != *" --proto "* && -z "$hdr" ]] || { echo 'curl: the control socket was called with --proto or a header' >&2; exit 2; }
+    m=post; [[ "$method" != DELETE ]] || m=delete
+    [[ ! -f "$MOCK_STATE/ctl-$m-status-$w" ]] || { echo "curl: (22) The requested URL returned error: $(<"$MOCK_STATE/ctl-$m-status-$w")" >&2; exit 22; }
+    [[ -f "$MOCK_STATE/ctl-$m-$w" ]] || { echo "curl: (7) Couldn't connect to server" >&2; exit 7; }
+    cat "$MOCK_STATE/ctl-$m-$w"; exit 0
+  fi
   printf '%s\n' "$w" >>"$MOCK_STATE/drain-calls"
   [[ " $* " != *" --proto "* && -z "$hdr" ]] || { echo 'curl: the control socket was called with --proto or a header' >&2; exit 2; }
   [[ -f "$MOCK_STATE/drain-$w" ]] || { echo "curl: (7) Couldn't connect to server" >&2; exit 7; }
@@ -92,7 +104,19 @@ case "$method $path" in
       cat "$body"
     fi
   fi ;;
-"POST /v1/hosts/host-1/workers/report") jq -c . "$data" >>"$MOCK_STATE/worker-reports"; echo '{"recorded":"x"}' ;;
+"POST /v1/hosts/host-1/workers/report")
+  jq -c . "$data" >>"$MOCK_STATE/worker-reports"
+  # As api_status calls it (-o, -w: the drain's `released`): release-status (default 200; 000: no
+  # answer) and release-answer (default: moved to host-2 at the report's ownerEpoch + 1).
+  if [[ -n "$outf" ]]; then
+    st=200; [[ ! -f "$MOCK_STATE/release-status" ]] || st="$(<"$MOCK_STATE/release-status")"
+    [[ "$st" != 000 ]] || { echo 'curl: (28) Operation timed out' >&2; printf 000; exit 28; }
+    if [[ -f "$MOCK_STATE/release-answer" ]]; then cat "$MOCK_STATE/release-answer" >"$outf"
+    else jq -c '{moved: "host-2", ownerEpoch: (.ownerEpoch + 1)}' "$data" >"$outf"; fi
+    printf '%s' "$st"
+  else
+    echo '{"recorded":"x"}'
+  fi ;;
 "POST /v1/hosts/host-1/distribution")
   # dist-status: the status to answer (default 200), with an unknown_build body for any other. As
   # api() calls it (-fsS, the body on stdout) or as api_status does (-o, -w).
@@ -1014,8 +1038,26 @@ list-units)
 start)
   [[ " $* " != *" --wait "* && " $* " != *" --block "* ]] || sleep 40
   [[ -f "$MOCK_STATE/start-skipped-${!#}" || -f "$MOCK_STATE/start-exited-${!#}" ]] || touch "$MOCK_STATE/active-${!#}" ;;
-show) if [[ "$*" == *ConditionResult* && -f "$MOCK_STATE/start-skipped-${!#}" ]]; then echo no; elif [[ "$*" == *ConditionResult* ]]; then echo yes; fi ;;
-stop) [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1; rm -f "$MOCK_STATE/active-$2" ;;
+# show -p ConditionResult --value UNIT: no only for a start its conditions skipped. show -p ActiveState
+# ... UNIT (the drain's check): KEY=VALUE lines, in systemd's order, not the asked one: ActiveState
+# from state-<unit> (default active with active-<unit>, else inactive), Result from result-<unit>
+# (default success), ExecMainStatus from status-<unit> (0), NRestarts from nrestarts-<unit> (0),
+# InvocationID from inv-<unit> (inv1).
+show)
+  u="${!#}"
+  if [[ "$*" == *ConditionResult* && -f "$MOCK_STATE/start-skipped-$u" ]]; then echo no
+  elif [[ "$*" == *ConditionResult* ]]; then echo yes
+  elif [[ "$*" == *ActiveState* ]]; then
+    a=inactive; [[ ! -f "$MOCK_STATE/active-$u" ]] || a=active; [[ ! -f "$MOCK_STATE/state-$u" ]] || a="$(<"$MOCK_STATE/state-$u")"
+    printf 'NRestarts=%s\nExecMainStatus=%s\nResult=%s\nInvocationID=%s\nActiveState=%s\n' \
+      "$(cat "$MOCK_STATE/nrestarts-$u" 2>/dev/null || echo 0)" "$(cat "$MOCK_STATE/status-$u" 2>/dev/null || echo 0)" \
+      "$(cat "$MOCK_STATE/result-$u" 2>/dev/null || echo success)" "$(cat "$MOCK_STATE/inv-$u" 2>/dev/null || echo inv1)" "$a"
+  fi ;;
+# stop-nrestarts-<unit>: the stop finds the unit restarted (by Restart=on-failure) that many times.
+stop)
+  [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1
+  rm -f "$MOCK_STATE/active-$2"
+  [[ ! -f "$MOCK_STATE/stop-nrestarts-$2" ]] || cp "$MOCK_STATE/stop-nrestarts-$2" "$MOCK_STATE/nrestarts-$2" ;;
 esac
 MOCK
 chmod +x "$TMP/bin/systemctl"
@@ -3389,6 +3431,285 @@ for st in 503 000; do
 done
 lp_reset; printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'each held wanted read logs one round line (start, length, outcome answer, time-up or failed, the HTTP status); a 504 is one error line naming the Route'"'"'s timeout and SBX_AGENT_WANTED_WAIT_S'
+
+# 64-72. The maintenance drain (host failover §6.5, plan 4c D5): for each wanted answer's `drain` entry
+#     the agent asks the worker to drain (POST /drain on its control socket) until it answers
+#     drained, then stops it and checks the stop (Result success, ExecMainStatus 0, NRestarts as when
+#     first asked, both cgroups empty) before it reports `released` with the owner epoch; an
+#     inactive, never-asked unit with empty cgroups and an ok gate is released idle. Anything else is
+#     `drain_failed`, said once, and never a release. The drain file ($SBX_SRV/drain/<worker>)
+#     remembers the ask; a worker that is in `run` again with one is undone (DELETE /drain) or
+#     stopped and started again; a run worker with none is sent DELETE /drain on the run's first
+#     activation (a lost file).
+DSH="$TMP/dshared"
+mkdir -p "$DSH"
+WD=sbx_dr1 HD="sha256:$(printf 'd%.0s' {1..64})"
+UD="sbx-worker@$WD.service" DF="$TMP/srv/drain/$WD" DCG="$SYS/sys/fs/cgroup/sbx.slice/sbx-$WD.slice"
+POST_LINE="curl -fsS --max-time 5 --unix-socket /run/sbx/workers/$WD/control.sock -X POST -d {\"graceSeconds\":30} http://localhost/drain"
+DELETE_LINE="curl -fsS --max-time 5 --unix-socket /run/sbx/workers/$WD/control.sock -X DELETE http://localhost/drain"
+dr_answer() { # dr_answer [drain|run]: WD in the answer's drain (epoch 3, grace 30) or back in run
+  if [[ "${1:-drain}" == run ]]; then
+    jq -n --arg h "$HD" --arg w "$WD" '{run: [{template: "tpl-d", buildId: $h, worker: $w}], stop: [], starting: []}' >"$TMP/state/wanted-answer"
+  else
+    jq -n --arg h "$HD" --arg w "$WD" '{run: [], stop: [], starting: [], drain: [{worker: $w, buildId: $h, ownerEpoch: 3, graceSeconds: 30, since: 1000}]}' \
+      >"$TMP/state/wanted-answer"
+  fi
+}
+dr_setup() { # dr_setup: WD a shared worker, running, its cgroups empty, no drain file, in the answer's drain
+  rm -f "$TMP/state/active-"* "$TMP/state/ctl-"* "$TMP/state/state-"* "$TMP/state/result-"* "$TMP/state/status-"* \
+    "$TMP/state/nrestarts-"* "$TMP/state/inv-"* "$TMP/state/release-"* "$TMP/state/drain-"* "$TMP/state/shared-status" \
+    "$TMP/state/fail-stop-"* "$TMP/state/stop-nrestarts-"* "$TMP/srv/start-times" "$TMP/workers/"* "$TMP/manifest"
+  rm -rf "$TMP/srv/drain" "$DCG" "$TMP/shared-state/.agent-held"
+  printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WD.env"
+  touch "$TMP/state/active-$UD"
+  mkdir -p "$DCG/$UD" "$DCG/pool-1"
+  echo 'populated 0' >"$DCG/$UD/cgroup.events"
+  echo 'populated 0' >"$DCG/pool-1/cgroup.events"
+  dr_answer
+}
+dr_run() { : >"$TMP/state/worker-reports"; rm -f "$TMP/state/ctl-calls" "$TMP/state/drain-calls"; SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$DSH" wo; }
+dreports() { jq -cs --arg h "${1:-$HD}" 'map(select(.buildId == $h))' "$TMP/state/worker-reports"; }
+ctl() { [[ ! -f "$TMP/state/ctl-calls" ]] || tr '\n' '|' <"$TMP/state/ctl-calls"; }
+said() { grep -c "\"agent\":\"$1\"" "$TMP/out" || true; }
+DRAINING='{"state":"draining","since":1000,"inFlight":1,"leaseVMs":2}'
+DRAINED='{"state":"drained","leasesEnded":2,"leasesLeftOpen":0,"execsCut":0}'
+RELEASED="[{\"buildId\":\"$HD\",\"event\":\"released\",\"ownerEpoch\":3}]"
+
+# 64. the inventory says it drains; an answer without `drain` asks nothing; a worker answering
+#     draining is asked again each run, never stopped, and the line is said once while it holds
+dr_setup
+dr_answer run
+dr_run || fail 'the run without a drain failed'
+jq -e '.limits.drain == true' "$INV" >/dev/null || fail "the inventory does not say drain true: $(jq -c .limits "$INV")"
+[[ "$(ctl)" != *POST* && ! -e "$DF" ]] || fail "an answer without drain asked a drain: $(ctl)"
+dr_answer
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the draining run failed'
+grep -qxF -- "$POST_LINE" "$MOCK_LOG" || fail "POST /drain was not called as D4 says: $(grep -- '--unix-socket' "$MOCK_LOG")"
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a worker that is still draining'
+[[ "$(dreports)" == '[]' ]] || fail "a draining worker was reported: $(dreports)"
+grep '"agent":"draining"' "$TMP/out" | jq -e --arg w "$WD" '. == {agent: "draining", worker: $w, inFlight: 1, leaseVMs: 2}' >/dev/null ||
+  fail "the draining line: $(grep draining "$TMP/out")"
+[[ "$(awk -F '\t' '{ print $1 " " $2 }' "$DF")" == "$HD 3" && "$(awk -F '\t' '{ print $3 }' "$DF")" =~ ^[0-9]+$ ]] || fail "the drain file: $(cat "$DF")"
+[[ "$( { stat -c %a "$DF" 2>/dev/null || stat -f %Lp "$DF"; } )" == 600 ]] || fail 'the drain file is not 0600'
+dr_run || fail 'the second draining run failed'
+grep -qxF -- "$POST_LINE" "$MOCK_LOG" || fail 'a draining worker was not asked again'
+[[ "$(said draining)" == 0 ]] || fail 'the same draining line was said twice'
+printf '{"state":"draining","since":1000,"inFlight":0,"leaseVMs":1}' >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the third draining run failed'
+[[ "$(said draining)" == 1 ]] || fail 'a changed draining line was not said'
+pass 'the inventory says drain; an answer without drain asks nothing; a draining worker is asked again each run, not stopped, said once per change, its ask kept 0600'
+
+# 65. drained: stopped, checked, released with the owner epoch; the file goes on the move
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the drained run failed'
+grep -q "systemctl stop $UD" "$MOCK_LOG" || fail 'the drained worker was not stopped'
+grep -q "systemctl show -p ActiveState -p Result -p ExecMainStatus -p NRestarts -p InvocationID $UD" "$MOCK_LOG" || fail 'the stop was not checked'
+[[ "$(dreports)" == "$RELEASED" ]] || fail "the release: $(dreports)"
+grep '"agent":"released"' "$TMP/out" | jq -e --arg w "$WD" '. == {agent: "released", worker: $w, to: "host-2", ownerEpoch: 4}' >/dev/null ||
+  fail "the released line: $(grep released "$TMP/out")"
+[[ ! -e "$DF" ]] || fail 'the drain file outlived the move'
+grep -q '"drained":1' "$TMP/out" || fail 'the release is not counted in the summary'
+# An idle worker answers drained at its first ask: one run.
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the first-ask drained run failed'
+[[ "$(dreports)" == "$RELEASED" && ! -e "$DF" ]] || fail "a worker drained at its first ask was not released in that run: $(dreports)"
+pass 'a drained worker is stopped, its stop checked, and its build released with the owner epoch; the move removes its drain file'
+
+# 66. a stop that is not clean is drain_failed unit_failed, said once, never a release: a fence
+#     (76) or relay loss (75) after the worker's checks, a failed Result, a restart (NRestarts)
+for c in 'exit-code 76' 'success 75' 'exit-code 0' 'timeout 0'; do
+  dr_setup
+  printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+  echo "${c% *}" >"$TMP/state/result-$UD"; echo "${c#* }" >"$TMP/state/status-$UD"
+  dr_run || fail "the run with a stop of $c failed"
+  [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: ${c% *}/${c#* }\"}]" ]] || fail "a stop of $c: $(dreports)"
+  [[ "$(said drain_failed)" == 1 ]] || fail "a stop of $c is not said"
+  dr_run || fail "the second run with a stop of $c failed"
+  [[ "$(dreports)" == '[]' && "$(said drain_failed)" == 0 && "$(ctl)" != *POST* ]] || fail "a stop of $c was said, asked or released again: $(dreports) $(ctl)"
+done
+# Restarted by systemd between the drained answer and the stop (NRestarts moved): unit_failed, not
+# a release, though the stop it then saw was clean.
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+echo 1 >"$TMP/state/stop-nrestarts-$UD"
+dr_run || fail 'the run with a restart before the stop failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: restarted\"}]" ]] || fail "a unit restarted since the ask: $(dreports)"
+pass 'a stop whose Result is not success, whose ExecMainStatus is not 0 (76, 75) or whose unit restarted since the ask is drain_failed unit_failed, said once, never released'
+
+# 67. a worker that dies mid-drain, or is restarted fresh by systemd, is drain_failed unit_failed:
+#     never released idle, its new process never asked
+dr_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the ask before the exit failed'
+rm -f "$TMP/state/active-$UD"; echo failed >"$TMP/state/state-$UD"; echo exit-code >"$TMP/state/result-$UD"; echo 76 >"$TMP/state/status-$UD"
+dr_run || fail 'the run after an exit 76 failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: exit-code/76\"}]" ]] || fail "a worker that exited 76 mid-drain: $(dreports)"
+[[ "$(ctl)" != *POST* ]] || fail 'asked a failed unit to drain'
+# Restarted by Restart=on-failure, a fresh worker that is not draining: never asked, never released.
+dr_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the ask before the restart failed'
+echo 1 >"$TMP/state/nrestarts-$UD"; printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the run after a restart failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: restarted\"}]" ]] || fail "a restarted worker: $(dreports)"
+[[ "$(ctl)" != *POST* ]] && ! grep -q "systemctl stop $UD" "$MOCK_LOG" || fail "asked or stopped the restarted worker: $(ctl)"
+# The same, told by its invocation alone (a manual restart leaves NRestarts as it was).
+dr_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the ask before the manual restart failed'
+echo inv2 >"$TMP/state/inv-$UD"
+dr_run || fail 'the run after a manual restart failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: restarted\"}]" && "$(ctl)" != *POST* ]] ||
+  fail "a manually restarted worker: $(dreports) $(ctl)"
+pass 'a worker that dies mid-drain or is restarted (NRestarts, invocation) is drain_failed unit_failed: never released idle, the new process never asked'
+
+# 68. a cgroup left populated (a pool-N VM, or the unit's own) is drain_failed cgroup_left
+for cg in pool-1 "$UD"; do
+  dr_setup
+  printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+  echo 'populated 1' >"$DCG/$cg/cgroup.events"
+  dr_run || fail "the run with $cg populated failed"
+  [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"cgroup_left\"}]" ]] || fail "$cg populated: $(dreports)"
+done
+pass 'a populated pool-N or unit cgroup after the stop is drain_failed cgroup_left, never released'
+
+# 69. an inactive unit never asked, its cgroups empty and the gate ok, is released idle; behind a
+#     gate not ok nothing is asked or reported; a 404 is worker_too_old and no answer no_answer,
+#     nothing stopped
+dr_setup
+rm -f "$TMP/state/active-$UD"
+dr_run || fail 'the idle run failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"released\",\"ownerEpoch\":3,\"idle\":true}]" ]] || fail "the idle release: $(dreports)"
+[[ "$(ctl)" == '' && ! -e "$DF" ]] || fail "an idle unit was asked: $(ctl)"
+dr_setup
+rm -f "$TMP/state/active-$UD"
+echo 'populated 1' >"$DCG/pool-1/cgroup.events"
+dr_run || fail 'the idle run with a VM left failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"cgroup_left\"}]" ]] || fail "an idle unit with a VM left: $(dreports)"
+for st in active inactive; do
+  dr_setup
+  [[ "$st" == active ]] || rm -f "$TMP/state/active-$UD"
+  printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+  printf '{"state":"recovering","since":7,"reason":"fence"}\n' >"$TMP/state/shared-status"
+  dr_run || fail "the $st run behind a recovering gate failed"
+  [[ "$(dreports)" == '[]' && "$(ctl)" == '' ]] && ! grep -q "systemctl stop $UD" "$MOCK_LOG" || fail "an $st worker behind a recovering gate: $(dreports) $(ctl)"
+done
+dr_setup
+echo 404 >"$TMP/state/ctl-post-status-$WD"
+dr_run || fail 'the 404 run failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"worker_too_old\"}]" ]] || fail "a 404: $(dreports)"
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a worker too old to drain'
+dr_setup
+dr_run || fail 'the no-socket run failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"no_answer\"}]" ]] || fail "no socket: $(dreports)"
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a worker that did not answer'
+# An unshared worker on a shared host keeps its workspaces local: never asked, never released.
+dr_setup
+printf 'SH_WORKSPACE_SHARED=0\n' >"$TMP/workers/$WD.env"
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the unshared run failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"not_shared\"}]" && "$(ctl)" == '' ]] || fail "an unshared worker: $(dreports) $(ctl)"
+pass 'an idle unit is released idle (a VM left: cgroup_left); behind a gate not ok nothing is asked or reported; a 404 is worker_too_old, no answer no_answer, an unshared worker not_shared, nothing stopped'
+
+# 70. a refused release is kept and sent again after the same checks (live, no answer) until it is
+#     taken; stale or missing forgets it; each refusal said once
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+echo 409 >"$TMP/state/release-status"; echo '{"error":"release_refused","reason":"live","message":"x"}' >"$TMP/state/release-answer"
+dr_run || fail 'the live run failed'
+[[ "$(dreports)" == "$RELEASED" && -e "$DF" ]] || fail "a live refusal: $(dreports)"
+grep '"agent":"release_refused"' "$TMP/out" | jq -e --arg w "$WD" '. == {agent: "release_refused", worker: $w, reason: "live"}' >/dev/null || fail 'the refusal is not said'
+dr_run || fail 'the second live run failed'
+[[ "$(dreports)" == "$RELEASED" && "$(said release_refused)" == 0 ]] || fail "the live release was not sent again, or said twice: $(dreports)"
+[[ "$(ctl)" != *POST* ]] || fail 'asked a stopped worker to drain again'
+grep -q "systemctl show -p ActiveState -p Result -p ExecMainStatus -p NRestarts -p InvocationID $UD" "$MOCK_LOG" || fail 'the re-sent release was not checked again'
+# The checks again: a unit started since (by hand) is no release.
+touch "$TMP/state/active-$UD"
+dr_run || fail 'the run with the unit started again failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: active\"}]" ]] || fail "a unit running again: $(dreports)"
+# No answer: kept, an error; sent again, taken.
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+echo 000 >"$TMP/state/release-status"
+dr_run || fail 'the unanswered release run failed'
+[[ "$(dreports)" == "$RELEASED" && -e "$DF" ]] || fail "an unanswered release: $(dreports)"
+grep -q '"agent":"error".*release of build' "$TMP/out" || fail 'an unanswered release is not an error line'
+rm -f "$TMP/state/release-status"
+dr_run || fail 'the release run after no answer failed'
+[[ "$(dreports)" == "$RELEASED" && ! -e "$DF" ]] && grep -q '"agent":"released"' "$TMP/out" || fail "the release was not taken on its re-send: $(dreports)"
+for r in stale missing; do
+  dr_setup
+  printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+  echo 409 >"$TMP/state/release-status"; printf '{"error":"release_refused","reason":"%s"}' "$r" >"$TMP/state/release-answer"
+  dr_run || fail "the $r run failed"
+  [[ ! -e "$DF" ]] || fail "a $r refusal kept the drain file"
+  [[ "$(said release_refused)" == 1 ]] || fail "a $r refusal is not said"
+done
+pass 'a refused release (live, no answer) is kept and sent again after the same checks until taken; stale or missing forgets it; each refusal said once'
+
+# 71. back in run (an undrain, or a drain_failed hold): DELETE /drain; undone, the file goes and it
+#     runs on; not undone (closed), it is stopped and started again; its unit gone (a failed drain),
+#     it is started; a run worker with no file gets DELETE /drain too (a lost file)
+dr_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the ask before the undrain failed'
+dr_answer run
+printf '{"undone":true}' >"$TMP/state/ctl-delete-$WD"
+dr_run || fail 'the undone run failed'
+grep -qxF -- "$DELETE_LINE" "$MOCK_LOG" || fail "DELETE /drain was not sent: $(ctl)"
+[[ ! -e "$DF" ]] && ! grep -q "systemctl stop $UD" "$MOCK_LOG" || fail 'an undone drain kept its file or stopped the worker'
+dr_answer
+dr_run || fail 'the ask before the closed undrain failed'
+dr_answer run
+printf '{"undone":false,"state":"drained"}' >"$TMP/state/ctl-delete-$WD"
+dr_run || fail 'the closed undo run failed'
+grep -q "systemctl stop $UD" "$MOCK_LOG" && grep -q "systemctl start $UD" "$MOCK_LOG" || fail 'a closed worker was not stopped and started again'
+[[ ! -e "$DF" && -f "$TMP/state/active-$UD" ]] || fail 'a closed worker kept its file or is not running'
+[[ "$(jq -rs 'map(.event) | join(" ")' "$TMP/state/worker-reports")" == 'detached attached' ]] || fail "the undo's reports: $(cat "$TMP/state/worker-reports")"
+# After a drain_failed (the unit exited 76 and stayed failed): started again, the file gone.
+dr_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the ask before the failure failed'
+rm -f "$TMP/state/active-$UD"; echo exit-code >"$TMP/state/result-$UD"; echo 76 >"$TMP/state/status-$UD"
+dr_run || fail 'the failure run failed'
+dr_answer run
+dr_run || fail 'the run after the drain_failed failed'
+grep -q "systemctl start $UD" "$MOCK_LOG" && [[ ! -e "$DF" ]] || fail 'the worker was not started again after a failed drain'
+# A lost file: a running run worker on a shared host is sent DELETE /drain; one that will not serve
+# again is stopped and started; one that serves is left; without SBX_SHARED nothing is sent.
+dr_setup
+dr_answer run
+printf '{"undone":false,"state":"draining"}' >"$TMP/state/ctl-delete-$WD"
+dr_run || fail 'the lost-file run failed'
+grep -qxF -- "$DELETE_LINE" "$MOCK_LOG" || fail 'a run worker with no drain file was not sent DELETE /drain'
+grep -q "systemctl stop $UD" "$MOCK_LOG" && grep -q "systemctl start $UD" "$MOCK_LOG" || fail 'a draining worker with no file was not stopped and started again'
+printf '{"undone":true}' >"$TMP/state/ctl-delete-$WD"
+dr_run || fail 'the lost-file run with a serving worker failed'
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a serving worker with no drain file'
+rm -f "$TMP/state/ctl-calls"
+wo || fail 'the unshared lost-file run failed'
+[[ "$(ctl)" == '' ]] || fail "DELETE /drain was sent without SBX_SHARED: $(ctl)"
+pass 'a run worker with a drain file is undone (DELETE /drain), or stopped and started again when closed or failed; one with none is sent DELETE /drain (a lost file), only on a shared host'
+
+# 72. a worker both in preempt and in drain is drained, not preempted
+dr_setup
+jq --arg h "$HD" --arg w "$WD" '.preempt = [{template: "tpl-d", buildId: $h, worker: $w, for: "sha256:x"}]' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" &&
+  mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+printf '{"drained":true}' >"$TMP/state/drain-$WD"; printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the preempt-and-drain run failed'
+[[ ! -e "$TMP/state/drain-calls" && "$(ctl)" == *POST* ]] || fail "a worker in preempt and drain was preempted: $(ctl)"
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'a draining worker in preempt was stopped'
+[[ "$(dreports)" == '[]' ]] || fail "a worker in preempt and drain was reported: $(dreports)"
+# A malformed entry: an error line, nothing asked.
+dr_setup
+jq '.drain[0].ownerEpoch = "3"' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+dr_run || fail 'the malformed drain run failed'
+[[ "$(ctl)" == '' ]] && grep -q '"agent":"error","why":"a drain entry is malformed' "$TMP/out" || fail "a malformed drain entry was asked: $(ctl)"
+rm -rf "$TMP/srv/drain" "$DCG" "$DSH"; rm -f "$TMP/workers/"* "$TMP/state/active-"* "$TMP/state/ctl-"*
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass 'a worker in both preempt and drain is drained, not preempted; a malformed drain entry is an error line, nothing asked'
 
 # 63. A journal read never stalls the run. systemd starts the units with SIGPIPE ignored unless they
 #     say IgnoreSIGPIPE=no, and bash cannot un-ignore a signal ignored at its start: journalctl piped
