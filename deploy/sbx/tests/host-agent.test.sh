@@ -3835,6 +3835,19 @@ grep -q "systemctl stop $UD" "$MOCK_LOG" && grep -q "systemctl start $UD" "$MOCK
 printf '{"undone":true}' >"$TMP/state/ctl-delete-$WD"
 dr_run || fail 'the lost-file run with a serving worker failed'
 grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a serving worker with no drain file'
+# One the answer also lists in `preempt` (a drain-if-idle mark from a stop that failed answers
+# {"undone":false} too): left to preemption, neither sent DELETE /drain nor stopped as a lost drain.
+dr_setup
+dr_answer run
+jq --arg h "$HD" --arg w "$WD" '.preempt = [{template: "tpl-d", buildId: $h, worker: $w, for: "sha256:x"}]' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" &&
+  mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+printf '{"undone":false,"state":"draining"}' >"$TMP/state/ctl-delete-$WD"
+printf '{"drained":false,"inFlight":1,"leaseVMs":0}' >"$TMP/state/drain-$WD"
+dr_run || fail 'the lost-file run with a preempt ask failed'
+grep -qxF -- "$DELETE_LINE" "$MOCK_LOG" && fail 'a worker with a preempt ask was swept as a lost drain'
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'a busy worker with a preempt ask was stopped'
+grep -q 'a drain with no drain file' "$TMP/out" && fail 'a preempt ask was logged as a drain with no drain file'
+grep -q '"agent":"preempt_refused"' "$TMP/out" || fail 'the preempt ask was not handled by preemption'
 rm -f "$TMP/state/ctl-calls"
 wo || fail 'the unshared lost-file run failed'
 [[ "$(ctl)" == '' ]] || fail "DELETE /drain was sent without SBX_SHARED: $(ctl)"
@@ -3849,7 +3862,7 @@ for f in file none; do
   [[ "$(ctl)" == '' ]] && ! grep -qE "systemctl (stop|start) $UD" "$MOCK_LOG" || fail "an undo behind a closed gate ($f): $(ctl)"
   [[ "$f" == none || -e "$DF" ]] || fail 'an undo behind a closed gate dropped the drain file'
 done
-pass 'a run worker with a drain file is undone (DELETE /drain), or stopped and started again when closed or failed; one with none is sent DELETE /drain (a lost file), only on a shared host; behind a closed gate neither is'
+pass 'a run worker with a drain file is undone (DELETE /drain), or stopped and started again when closed or failed; one with none is sent DELETE /drain (a lost file), only on a shared host and not while a preempt ask lists it; behind a closed gate neither is'
 
 # 72. a worker both in preempt and in drain is drained, not preempted
 dr_setup

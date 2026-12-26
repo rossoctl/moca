@@ -1752,7 +1752,8 @@ preemption() {
 # starts it in the same run. A shared worker behind a closed gate is left to the recovery, its file
 # kept. A drain file lost (or this run's first activation after a restart of the agent): on a shared
 # host, the first activation of a run also sends DELETE /drain to each running shared `run` worker
-# with no drain file (drain_sweep), and stops one that answers {"undone":false} as above. A worker
+# with no drain file (drain_sweep), and stops one that answers {"undone":false} as above (one the
+# answer lists in `preempt` is left to preemption until it no longer does). A worker
 # listed in both `preempt` and `drain` is drained, not preempted (the preempt ask ages out; said once
 # while it holds), nor reinstalled for changed defaults (reinstall_stale), nor started.
 DRAINED=0 DRAIN_SWEPT='' WHY=''
@@ -2099,22 +2100,27 @@ drain_undo() {
   done
 }
 
-# drain_sweep: once per run, on a shared host, DELETE /drain to each running shared `run` worker with
-# no drain file (see above). Reads $WORK/run.tsv.
+# drain_sweep WANTED_JSON: once per run, on a shared host, DELETE /drain to each running shared `run`
+# worker with no drain file (see above). Reads $WORK/run.tsv. A worker the answer lists in `preempt`
+# is left to preemption: a drain-if-idle mark from an earlier ask whose stop failed also answers
+# {"undone":false}, and is no drain to undo (it undoes itself). It is swept at a later activation of
+# the run, once no `preempt` lists it.
 drain_sweep() {
-  local w b out rc
+  local w b out rc skipped=''
   [[ -z "$DRAIN_SWEPT" && -n "${SBX_SHARED:-}" ]] || return 0
-  DRAIN_SWEPT=1
+  jq -r 'if (.preempt | type) == "array" then .preempt[] | .worker | strings else empty end' <<<"$1" 2>/dev/null >"$WORK/preempt.asked" || : >"$WORK/preempt.asked"
   while IFS=$'\t' read -r w b; do
     [[ "$w" =~ $WORKER_RE && ! -e "$SBX_SRV/drain/$w" ]] || continue
     if grep -qxF -- "$w" "$WORK/drain.workers" "$WORK/drain.undone"; then continue; fi
     shared_worker "$w" && ! gate_closed "$w" && systemctl is-active --quiet "sbx-worker@$w.service" || continue
+    if grep -qxF -- "$w" "$WORK/preempt.asked"; then skipped=1; continue; fi
     rc=0
     out="$(drain_ctl "$w" DELETE)" || rc=$?
     ((rc == 0)) && jq -e '.undone == false' >/dev/null 2>&1 <<<"$out" || continue
     DL_B=("$b")
     drain_stop "$w" 'drain undone: a drain with no drain file' || true
   done <"$WORK/run.tsv"
+  [[ -n "$skipped" ]] || DRAIN_SWEPT=1
 }
 
 # record_of_worker WORKER: this host's own template record naming the worker; nothing when none does.
@@ -2325,7 +2331,7 @@ activation() {
   # them is no longer starting).
   drain_builds "$wanted"
   drain_undo
-  drain_sweep
+  drain_sweep "$wanted"
   preemption "$wanted"
   # The start book after the stops: a worker stopped just now is no longer starting.
   start_book "$now" "$has"
