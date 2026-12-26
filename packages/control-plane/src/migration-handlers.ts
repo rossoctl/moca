@@ -399,7 +399,7 @@ async function undoMigration(
     worker,
     (cur) => {
       if (cur?.state !== 'done') refuse('not_done', `${worker}'s migration is ${cur?.state}`);
-      const { reason: _r, drainedAt: _d, ...rest } = cur;
+      const { reason: _r, drainedAt: _d, movedBack: _b, undoEnded: _e, ...rest } = cur;
       return {
         ...rest,
         state: 'undoing',
@@ -436,7 +436,9 @@ export function migrateEntries(deps: CpDeps, host: string): Record<string, unkno
   return (deps.migrations?.all() ?? [])
     .filter((m) => m.host === host && (isOpen(m) || awaitingAck(m)))
     .map((m) => {
-      const undo = m.state === 'undoing' || m.state === 'undone';
+      const undo = m.state === 'undoing' || m.state === 'undone' || m.undoEnded === true;
+      // An undo that ended early (re-review M-B): roll it forward, with these keys, then ack.
+      const keyed = m.state === 'undoing' || (m.state === 'done' && m.undoEnded === true);
       return {
         worker: m.worker,
         toWorker: m.to.worker,
@@ -447,7 +449,8 @@ export function migrateEntries(deps: CpDeps, host: string): Record<string, unkno
         attempt: m.attempt,
         state: m.state,
         undo,
-        ...(m.state === 'undoing' ? { keys: m.keys ?? [] } : {}),
+        ...(m.state === 'done' && m.undoEnded === true ? { outcome: 'undo_ended' } : {}),
+        ...(keyed ? { keys: m.keys ?? [] } : {}),
       };
     });
 }
@@ -532,7 +535,7 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
 function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Migration> {
   return once(s, worker, async () => {
     const m = s.get(worker)!;
-    if (m.state !== 'undoing') return m;
+    if (m.state !== 'undoing' || m.movedBack !== true) return m;
     const sandboxes = deps.sandboxes;
     if (!sandboxes) throw new CpError('internal_error', 'the sandbox store is not configured');
     const keys = new Set(m.keys ?? []);
@@ -561,7 +564,10 @@ function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Mi
         repinned++;
     const { migration } = await s.change(
       worker,
-      (cur) => (cur?.state === 'undoing' ? { ...cur, state: 'undone' } : cur!),
+      (cur) => {
+        const { movedBack: _b, ...rest } = cur!;
+        return cur?.state === 'undoing' ? { ...rest, state: 'undone' } : cur!;
+      },
       'control-plane',
     );
     console.error(
@@ -587,9 +593,11 @@ export async function resumeMigrations(deps: CpDeps): Promise<void> {
   const s = deps.migrations;
   if (!s) return;
   for (const m of s.all()) {
-    if (m.state !== 'moved') continue;
+    const back = m.state === 'undoing' && m.movedBack === true;
+    if (m.state !== 'moved' && !back) continue;
     try {
-      await finishMigration(deps, s, m.worker);
+      if (back) await finishUndo(deps, s, m.worker);
+      else await finishMigration(deps, s, m.worker);
     } catch (e) {
       console.error(
         `migration: ${m.worker}'s rewrite not resumed: ${e instanceof Error ? e.message : String(e)}`,
@@ -684,7 +692,7 @@ export async function migrationReport(
     if (typeof b.reason !== 'string' || b.reason === '')
       throw new CpError('invalid_request', 'a migrate_failed report carries a reason');
     const reason = cut(b.reason);
-    if (m.state === 'moved')
+    if (m.state === 'moved' || m.movedBack === true)
       refuse('moved', `${worker}'s files are reported moved and its records are being rewritten`);
     if (m.state === 'draining' || m.state === 'undoing') {
       await endAttempt(deps, s, m, `host:${host}`, reason);
@@ -701,6 +709,8 @@ export async function migrationReport(
     await finishMigration(deps, s, worker);
     return { status: 200, body: { recorded: event } };
   }
+  if (undo && m.state === 'undoing' && m.movedBack === true)
+    return finishUndoReport(deps, s, worker, event);
   if (m.state !== want) refuse('not_open', `${worker}'s migration is ${m.state}, not ${want}`);
   const keys = undo ? (m.keys ?? []) : parseKeys(b.keys);
   if (!heard(deps, host))
@@ -723,16 +733,33 @@ export async function migrationReport(
       `build ${m.to.buildId}'s ownership record names ${o ? `${o.host} at epoch ${o.epoch}` : 'no host'}, not ${host} at epoch ${m.to.ownerEpoch}: move the files back`,
     );
   if (undo) {
-    await finishUndo(deps, s, worker);
-    return { status: 200, body: { recorded: event } };
+    // As `moved` for a migration (re-review M-A): the rewrite back begins only once this lands,
+    // and from then nothing cancels or fails the undo.
+    await s.change(
+      worker,
+      (cur) => {
+        if (cur?.state !== 'undoing' || cur.attempt !== m.attempt)
+          refuse('not_open', `${worker}'s undo is ${cur?.state}: move the keys forward again`);
+        return { ...cur, movedBack: true };
+      },
+      `host:${host}`,
+    );
+    return finishUndoReport(deps, s, worker, event);
   }
   const openLeases =
     Number.isSafeInteger(b.openLeases) && (b.openLeases as number) >= 0
       ? (b.openLeases as number)
       : 0;
+  // The transition under the store's lock is the decision (re-review M-A): a cancel, or another
+  // attempt, that landed while the ownership read was awaited leaves no `moved` to take, and the
+  // agent is told to move the files back.
   await s.change(
     worker,
-    (cur) => (cur!.state === 'draining' ? { ...cur!, state: 'moved', keys } : cur!),
+    (cur) => {
+      if (cur?.state !== 'draining' || cur.attempt !== m.attempt)
+        refuse('not_open', `${worker}'s migration is ${cur?.state}: move the files back`);
+      return { ...cur, state: 'moved', keys };
+    },
     `host:${host}`,
   );
   console.error(
@@ -754,16 +781,35 @@ async function endAttempt(
   m: Migration,
   subject: string,
   reason: string,
+  /** A cancel is refused if the attempt changed meanwhile; an agent's report changes nothing. */
+  changed: 'refuse' | 'quiet' = 'quiet',
 ): Promise<Migration> {
   const undoing = m.state === 'undoing';
-  const { migration } = await s.change(
+  const { record, migration } = await s.change(
     m.worker,
-    (cur) =>
-      cur!.state === m.state && cur!.attempt === m.attempt
-        ? { ...cur!, state: undoing ? 'done' : 'failed', reason }
-        : cur!,
+    (cur) => {
+      // Decided under the lock (re-review M-A): a `moved` or `movedBack` that landed after the
+      // caller's read means the records follow the files now, and the attempt is not ended.
+      if (cur!.state === 'moved' || cur!.movedBack === true)
+        refuse(
+          'moved',
+          `${m.worker}'s files are reported moved and its records are being rewritten`,
+        );
+      if (cur!.state !== m.state || cur!.attempt !== m.attempt) {
+        if (changed === 'refuse')
+          refuse('not_open', `${m.worker}'s migration is ${cur!.state}: nothing to cancel`);
+        return cur!;
+      }
+      return {
+        ...cur!,
+        state: undoing ? 'done' : 'failed',
+        reason,
+        ...(undoing ? { undoEnded: true as const } : {}),
+      };
+    },
     subject,
   );
+  if (record === null) return migration;
   deps.wantedWake?.fire();
   await auditBestEffort(deps, 'migration', m.worker, {
     subject,
@@ -796,12 +842,29 @@ async function cancelMigration(
   const worker = ctx.params.worker ?? '';
   const m = s.get(worker);
   if (!m) throw new CpError('not_found', `no migration of ${worker}`);
-  if (m.state === 'moved')
+  if (m.state === 'moved' || m.movedBack === true)
     refuse('moved', `${worker}'s files are reported moved: undo the migration once it is done`);
   if (m.state !== 'draining' && m.state !== 'undoing')
     refuse('not_open', `${worker}'s migration is ${m.state}: nothing to cancel`);
-  const migration = await endAttempt(deps, s, m, p.sub, 'cancelled');
+  const migration = await endAttempt(deps, s, m, p.sub, 'cancelled', 'refuse');
   return { status: 200, body: { migration: view(migration) } };
+}
+
+/**
+ * An undo's `migrated` once its `movedBack` landed: the rewrite back, then 200 only if it ran to
+ * `undone` (re-review M-A); a rewrite cut short answers its 503 and is finished by the next report
+ * or the next start.
+ */
+async function finishUndoReport(
+  deps: CpDeps,
+  s: MigrationStore,
+  worker: string,
+  event: string,
+): Promise<{ status: number; body: unknown }> {
+  const after = await finishUndo(deps, s, worker);
+  if (after.state !== 'undone')
+    refuse('not_open', `${worker}'s undo is ${after.state}: move the keys forward again`);
+  return { status: 200, body: { recorded: event } };
 }
 
 /**

@@ -72,6 +72,8 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   by a folded per-host template such as `default-w2`, goes to the target's replica set instead.
   While a migration of a host is open, a drain of that host is refused `409 migration_refused`
   and a move of the target `409 move_refused`, both with `reason: migration_open`.
+  An undo that ends early (cancelled, failed or refused) is listed `done` with `undo: true`,
+  `outcome: undo_ended` and its `keys`, for the agent to roll forward and acknowledge.
 
 ## 1.67.0
 

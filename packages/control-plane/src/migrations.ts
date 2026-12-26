@@ -74,6 +74,19 @@ export interface Migration {
    * sent `migrated` (review M2).
    */
   acked?: number;
+  /**
+   * Undoing: the agent reported every key moved back and the records' rewrite back has begun
+   * (re-review M-A). From then the undo is no longer cancelled or failed: the records follow the
+   * files, as `moved` is for a migration.
+   */
+  movedBack?: true;
+  /**
+   * `done` again because its undo ended early (a cancel, `migrate_failed`, `stale` or
+   * `host_silent` while undoing; re-review M-B): the wanted entry says `outcome: undo_ended`, and
+   * the agent rolls the undo forward (the keys back into the target's root, the old unit stopped)
+   * before acknowledging it.
+   */
+  undoEnded?: true;
 }
 
 /** A migration's close bound past its grace, s: the drain's 90 and a move pass (plan 5). */
@@ -118,6 +131,8 @@ const KEYS = new Set([
   'drainedAt',
   'attempt',
   'acked',
+  'movedBack',
+  'undoEnded',
 ]);
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -153,7 +168,9 @@ export function isMigration(v: unknown): v is Migration {
     (v.reason === undefined || typeof v.reason === 'string') &&
     (v.drainedAt === undefined || isInt(v.drainedAt, 0, Number.MAX_SAFE_INTEGER)) &&
     isInt(v.attempt, 1, Number.MAX_SAFE_INTEGER) &&
-    (v.acked === undefined || isInt(v.acked, 1, Number.MAX_SAFE_INTEGER))
+    (v.acked === undefined || isInt(v.acked, 1, Number.MAX_SAFE_INTEGER)) &&
+    (v.movedBack === undefined || v.movedBack === true) &&
+    (v.undoEnded === undefined || v.undoEnded === true)
   );
 }
 

@@ -1173,3 +1173,171 @@ describe('more of the undo and the target (review S6)', () => {
     expect(d.migrations!.get(OLD)?.to.buildId).toBe(H0);
   });
 });
+
+describe('the transition under the lock decides (re-review M-A, M-B)', () => {
+  /** Holds the next ownership read until `release()`; `reached` resolves when it is asked. */
+  function holdOwnerRead(d: TestDeps) {
+    const owners = d.buildOwners!;
+    const real = owners.get.bind(owners);
+    let release!: () => void;
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((r) => (reachedResolve = r));
+    const gate = new Promise<void>((r) => (release = r));
+    let held = false;
+    owners.get = async (id: string) => {
+      if (!held) {
+        held = true;
+        reachedResolve();
+        await gate;
+      }
+      return real(id);
+    };
+    return { reached, release };
+  }
+
+  it('a cancel landing while a `migrated` awaits the ownership read: 409 not_open (roll back), nothing rewritten', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    const h = holdOwnerRead(d);
+    const p = report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    await h.reached;
+    await cancel(d);
+    h.release();
+    expect(await refusal(p)).toBe('not_open');
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'failed', reason: 'cancelled' });
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+  });
+
+  it("an undo's cancel landing while its `migrated` awaits the read: 409 not_open, records untouched", async () => {
+    const { d, w0 } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    await undo(d);
+    const h = holdOwnerRead(d);
+    const p = report(d, { event: 'migrated', worker: OLD, undo: true });
+    await h.reached;
+    await cancel(d);
+    h.release();
+    expect(await refusal(p)).toBe('not_open');
+    expect((await rec(d, s.live))!.worker).toBe(w0);
+  });
+
+  it('once the rewrite back began, a cancel is refused `moved` and the undo finishes', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    await undo(d);
+    const store = d.sandboxes!;
+    const realList = store.listAll.bind(store);
+    let release!: () => void;
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((r) => (reachedResolve = r));
+    const gate = new Promise<void>((r) => (release = r));
+    store.listAll = async (nowS: number) => {
+      reachedResolve();
+      await gate;
+      return realList(nowS);
+    };
+    const p = report(d, { event: 'migrated', worker: OLD, undo: true });
+    await reached;
+    expect(await refusal(cancel(d))).toBe('moved');
+    expect(
+      await refusal(report(d, { event: 'migrate_failed', worker: OLD, undo: true, reason: 'x' })),
+    ).toBe('moved');
+    release();
+    expect(((await p).body as Body).recorded).toBe('migrated');
+    expect(d.migrations!.get(OLD)?.state).toBe('undone');
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+  });
+
+  it('an undo ended early (cancel, stale) is listed `done` with `undo: true`, `outcome: undo_ended` and its keys, until acknowledged', async () => {
+    for (const how of ['cancel', 'stale'] as const) {
+      const { d, owners } = await world();
+      const s = await oldSandboxes(d);
+      await start(d, { worker: OLD });
+      await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+      await report(d, { event: 'migrate_ack', worker: OLD });
+      await undo(d);
+      if (how === 'cancel') await cancel(d);
+      else {
+        expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+        expect(await refusal(report(d, { event: 'migrated', worker: OLD, undo: true }))).toBe(
+          'stale',
+        );
+      }
+      expect(d.migrations!.get(OLD)).toMatchObject({ state: 'done', undoEnded: true });
+      expect((await wanted(d, 'host-a')).migrate).toEqual([
+        expect.objectContaining({
+          state: 'done',
+          undo: true,
+          outcome: 'undo_ended',
+          keys: [s.live],
+          attempt: 2,
+        }),
+      ]);
+      await report(d, { event: 'migrate_ack', worker: OLD, undo: true });
+      expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+      // A new undo starts clean.
+      if (how === 'cancel') {
+        await undo(d);
+        expect(d.migrations!.get(OLD)?.undoEnded).toBeUndefined();
+      }
+    }
+  });
+
+  it("a cancel checked before the undo's `movedBack` but written after it: 409 moved, no cancel recorded", async () => {
+    const { d, provenance } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    await undo(d);
+    // Hold the store's write of `movedBack` (its provenance record comes first, under the lock).
+    const realAppend = provenance.append.bind(provenance);
+    let release!: () => void;
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((r) => (reachedResolve = r));
+    const gate = new Promise<void>((r) => (release = r));
+    provenance.append = async (input) => {
+      if ((input.body as Body).movedBack === true) {
+        reachedResolve();
+        await gate;
+      }
+      return realAppend(input);
+    };
+    const p = report(d, { event: 'migrated', worker: OLD, undo: true });
+    await reached;
+    const c = cancel(d);
+    release();
+    expect(await refusal(c)).toBe('moved');
+    expect(((await p).body as Body).recorded).toBe('migrated');
+    expect(d.migrations!.get(OLD)?.state).toBe('undone');
+    expect(d.logLines.filter((l) => l.decision === 'migration_cancelled')).toHaveLength(0);
+  });
+
+  it("a cancel overtaken by the agent's `migrate_failed` under the lock: 409 not_open, the failure kept", async () => {
+    const { d, provenance } = await world();
+    await start(d, { worker: OLD });
+    const realAppend = provenance.append.bind(provenance);
+    let release!: () => void;
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((r) => (reachedResolve = r));
+    const gate = new Promise<void>((r) => (release = r));
+    provenance.append = async (input) => {
+      if ((input.body as Body).state === 'failed') {
+        reachedResolve();
+        await gate;
+      }
+      return realAppend(input);
+    };
+    const p = report(d, { event: 'migrate_failed', worker: OLD, reason: 'vmm_differs' });
+    await reached;
+    const c = cancel(d);
+    release();
+    await p;
+    expect(await refusal(c)).toBe('not_open');
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'failed', reason: 'vmm_differs' });
+  });
+});

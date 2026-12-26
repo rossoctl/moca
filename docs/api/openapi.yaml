@@ -2136,6 +2136,18 @@ components:
           type: integer
           minimum: 1
           description: the attempt whose `done` or `undone` the agent acknowledged (`migrate_ack`)
+        movedBack:
+          type: boolean
+          enum: [true]
+          description: |
+            undoing: the agent reported every key moved back and the rewrite back has begun; from
+            then the undo is neither cancelled nor failed
+        undoEnded:
+          type: boolean
+          enum: [true]
+          description: |
+            `done` again because its undo ended early (a cancel, `migrate_failed`, `stale` or
+            `host_silent` while undoing); its entry says `outcome: undo_ended`
     ReplicaSet:
       type: object
       additionalProperties: false
@@ -6883,7 +6895,17 @@ paths:
                         keys:
                           type: array
                           items: { type: string }
-                          description: with `undo`, the workspace keys to move back, and no others
+                          description: |
+                            while `undoing`, the workspace keys to move back, and no others; with
+                            `outcome: undo_ended`, the keys to put back into the target's root
+                        outcome:
+                          type: string
+                          enum: [undo_ended]
+                          description: |
+                            on a `done` entry with `undo: true`: the undo ended before its keys were
+                            all moved back (cancelled, failed or refused). Roll it forward: put
+                            `keys` back into the target's root and keep the old unit stopped, then
+                            send `migrate_ack`
                     description: |
                       1.68.0 (host failover plan 5 D8, D10): the declared worker this host
                       migrates, at most one open: while `draining` (drain, stop and disable it,
@@ -6992,7 +7014,9 @@ paths:
         null`. `migrate_ack`: the agent has a `done` or `undone` entry's outcome, and the entry
         leaves the answer. The answers to `migrated`: 200, `503` (send it again) and `409 moved`
         mean keep the files; only `409` with `stale`, `host_silent` or `not_open` means move them
-        back.
+        back (an undo's: move the keys forward again). The state change under the store's lock
+        decides: a `migrated` that a cancel overtook is answered `not_open`, and an undo's is
+        answered 200 only once its rewrite back ran.
         `migrate_drained` (with `undo` for an undo): the worker drained and stopped, kept once as
         `drainedAt`. `migrated` with `keys` (every workspace key moved; `openLeases`, how many
         moved lease states were open): taken while the migration is `draining`, the host has sent
