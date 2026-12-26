@@ -1498,10 +1498,10 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
       ],
     ];
     for (const [over, reason] of rows) expect(holdOf(over)).toBe(reason);
-    // worker_shared is judged after every build's own decision (below).
-    expect([...new Set(rows.map(([, r]) => r)), 'worker_shared'].sort()).toEqual(
-      [...DRAIN_HOLDS].sort(),
-    );
+    // worker_shared and no_common_target are judged after every build's own decision (below).
+    expect(
+      [...new Set(rows.map(([, r]) => r)), 'worker_shared', 'no_common_target'].sort(),
+    ).toEqual([...DRAIN_HOLDS].sort());
   });
 
   it('holds a build whose worker is not the one its handle names: no epoch fences it (static_worker)', () => {
@@ -1578,6 +1578,78 @@ describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
     ]);
     expect(run({ docs: docs({ status: 'retired' }) }, { host: 'host-a', epoch: 1 })).toEqual([
       [BUILD, 'worker_shared'],
+    ]);
+  });
+
+  it('releases the builds one worker carries to one target they all have, or holds them all (no_common_target)', () => {
+    // Final review C1: the report releases a worker's builds as one unit, so to one host.
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    const twin = (copies: TemplateBuild['copies']) => ({
+      ...fenced().builds[0]!,
+      handle: `b-${'1'.repeat(12)}${'2'.repeat(14)}`,
+      buildId: OTHER,
+      copies,
+    });
+    const both = { [BUILD]: 't1', [OTHER]: 't1' };
+    const mark = { liveV: LIVE_V, liveVAt: NOW_MS - 60_000 };
+    const run = (
+      copiesA: TemplateBuild['copies'],
+      copiesB: TemplateBuild['copies'],
+      live: Record<string, HostLive>,
+    ) => {
+      const i = dIn({
+        docs: [{ ...fenced(), builds: [fenced({ copies: copiesA }).builds[0]!, twin(copiesB)] }],
+        records: { 'host-a': shared(NOW_S - 1), 'host-b': shared(NOW_S), 'host-c': shared(NOW_S) },
+        live: { 'host-a': view({ holds: both }), ...live },
+      });
+      i.owners = new Map([
+        [BUILD, { host: 'host-a', epoch: 3, ...mark }],
+        [OTHER, { host: 'host-a', epoch: 1, ...mark }],
+      ]);
+      return drainDecisions(i).map((d) => [d.buildId, d.kind === 'hold' ? d.reason : d.to]);
+    };
+    const at = { at: NOW_S };
+    // host-b is BUILD's best target (no worker running) but has no copy of OTHER: both go to host-c.
+    expect(
+      run(
+        { 'host-b': at, 'host-c': at },
+        { 'host-c': at },
+        {
+          'host-b': view({ holds: both }),
+          'host-c': view({ holds: both, running: 3 }),
+        },
+      ),
+    ).toEqual([
+      [BUILD, 'host-c'],
+      [OTHER, 'host-c'],
+    ]);
+    // Both hosts hold both: the best of them, for both.
+    expect(
+      run(
+        { 'host-b': at, 'host-c': at },
+        { 'host-b': at, 'host-c': at },
+        {
+          'host-b': view({ holds: both, running: 2 }),
+          'host-c': view({ holds: both, running: 1 }),
+        },
+      ),
+    ).toEqual([
+      [BUILD, 'host-c'],
+      [OTHER, 'host-c'],
+    ]);
+    // Each has a target, none in common: both held.
+    expect(
+      run(
+        { 'host-b': at },
+        { 'host-c': at },
+        {
+          'host-b': view({ holds: both }),
+          'host-c': view({ holds: both }),
+        },
+      ),
+    ).toEqual([
+      [BUILD, 'no_common_target'],
+      [OTHER, 'no_common_target'],
     ]);
   });
 

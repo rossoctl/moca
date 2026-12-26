@@ -2666,6 +2666,7 @@ describe('host_unavailable in words (host failover §6.4, §6.5)', () => {
       'no_failover_target',
       'target_shared_root_not_ok',
       'worker_shared',
+      'no_common_target',
     ])
       expect(DRAIN_HOLD[k], k).toMatch(/^[a-z].{10,}/);
     expect(DRAIN_HOLD.no_failover_target).toBe(STUCK.no_failover_target);

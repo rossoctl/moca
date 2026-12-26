@@ -547,6 +547,70 @@ function ownersContract(name: string, make: MakeOwners): void {
       expect(relayCurrent((await owners.get('sha256:a'))!)).toBe(true);
       await done();
     });
+
+    // Plan 4c final review C1: the builds one worker carries are released as one unit.
+    const A = { buildId: 'sha256:a', fromHost: 'hA', epoch: 3 };
+    const B = { buildId: 'sha256:b', fromHost: 'hA', epoch: 0 };
+
+    it('releaseMany moves every build to toHost at its own epoch + 1, with no other field', async () => {
+      const { owners, seed, done } = await make();
+      await seed('sha256:a', OWNED);
+      await seed('sha256:b', { host: 'hA', epoch: 0, liveV: 2 });
+      expect(await owners.releaseMany([A, B], 'hB', T, LIVE_MS)).toEqual({ result: 'moved' });
+      expect(await owners.get('sha256:a')).toEqual({ host: 'hB', epoch: 4 });
+      expect(await owners.get('sha256:b')).toEqual({ host: 'hB', epoch: 1 });
+      await done();
+    });
+
+    it('releaseMany moves none when one build is live, stale or missing, and names that build', async () => {
+      const B_OWNED: BuildOwner = { host: 'hA', epoch: 0, liveV: 2 };
+      for (const [b, want] of [
+        [{ ...B_OWNED, liveAt: T - 1, liveEpoch: 0, liveVAt: T - 1 }, 'live'],
+        [{ ...B_OWNED, host: 'hC', epoch: 1 }, 'stale'],
+        [{ ...B_OWNED, epoch: 2 }, 'stale'],
+        [undefined, 'missing'],
+      ] as const) {
+        const { owners, seed, done } = await make();
+        await seed('sha256:a', OWNED);
+        if (b) await seed('sha256:b', b);
+        // The refused build last, so a store that wrote before checking every build would show it.
+        expect(await owners.releaseMany([A, B], 'hB', T, LIVE_MS)).toEqual({
+          result: want,
+          buildId: 'sha256:b',
+        });
+        expect(await owners.get('sha256:a')).toEqual(OWNED);
+        expect(await owners.get('sha256:b')).toEqual(b);
+        await done();
+      }
+    });
+
+    it('releaseMany answers the first refused build in the order given', async () => {
+      const { owners, seed, done } = await make();
+      await seed('sha256:a', { ...OWNED, epoch: 9 });
+      expect(await owners.releaseMany([B, A], 'hB', T, LIVE_MS)).toEqual({
+        result: 'missing',
+        buildId: 'sha256:b',
+      });
+      expect(await owners.releaseMany([A, B], 'hB', T, LIVE_MS)).toEqual({
+        result: 'stale',
+        buildId: 'sha256:a',
+      });
+      await done();
+    });
+
+    it('releaseMany refuses an empty list, a build listed twice, a time not finite and toHost an owner, writing nothing', async () => {
+      const { owners, seed, done } = await make();
+      await seed('sha256:a', OWNED);
+      await seed('sha256:b', { host: 'hA', epoch: 0 });
+      await expect(owners.releaseMany([], 'hB', T, LIVE_MS)).rejects.toThrow(RangeError);
+      await expect(owners.releaseMany([A, A], 'hB', T, LIVE_MS)).rejects.toThrow(RangeError);
+      await expect(owners.releaseMany([A, B], 'hB', NaN, LIVE_MS)).rejects.toThrow(RangeError);
+      await expect(owners.releaseMany([A, B], 'hB', T, Infinity)).rejects.toThrow(RangeError);
+      await expect(owners.releaseMany([A, B], 'hA', T, LIVE_MS)).rejects.toThrow(RangeError);
+      expect(await owners.get('sha256:a')).toEqual(OWNED);
+      expect(await owners.get('sha256:b')).toEqual({ host: 'hA', epoch: 0 });
+      await done();
+    });
   });
 }
 
@@ -626,6 +690,7 @@ describe('RedisBuildOwners', () => {
     await client.hSet(key, 'sha256:bad', JSON.stringify({ host: 'h1', epoch: -1 }));
     await client.hSet(key, 'sha256:junk', 'not json');
     await client.hSet(key, 'sha256:late', JSON.stringify({ host: 'h1', epoch: 0, liveAt: 'x' }));
+    await client.hSet(key, 'sha256:ok', JSON.stringify({ host: 'h1', epoch: 0 }));
     await client.hSet(
       key,
       'sha256:lep',
@@ -661,6 +726,18 @@ describe('RedisBuildOwners', () => {
     await expect(owners.release('sha256:late', 'h1', 0, 'h2', 1, 90_000)).rejects.toBeInstanceOf(
       MalformedOwnerRecord,
     );
+    await expect(
+      owners.releaseMany(
+        [
+          { buildId: 'sha256:ok', fromHost: 'h1', epoch: 0 },
+          { buildId: 'sha256:junk', fromHost: 'h1', epoch: 0 },
+        ],
+        'h2',
+        1,
+        90_000,
+      ),
+    ).rejects.toThrow('build owner record for sha256:junk is malformed');
+    expect(await owners.get('sha256:ok')).toEqual({ host: 'h1', epoch: 0 });
     await expect(owners.markOrphan('sha256:junk', 0, 1, 90_000)).rejects.toThrow(
       'build owner record for sha256:junk is malformed',
     );

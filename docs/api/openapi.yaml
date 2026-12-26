@@ -1836,6 +1836,7 @@ components:
               no_failover_target,
               target_shared_root_not_ok,
               worker_shared,
+              no_common_target,
               null,
             ]
           description: |
@@ -6334,10 +6335,14 @@ paths:
             `release_refused` (1.67.0): a `released` that moved nothing, with its `reason`: a hold
             (`failover_off`, `worker_tokens_off`, `static_worker`, `relay_unchecked`, `drain_failed` (the message
             carries the agent's reason), `not_shared`, `agent_too_old`, `shared_root_not_ok`,
-            `no_failover_target`, `target_shared_root_not_ok`, `worker_shared`, as the `drain` list
-            judges), `not_draining`, `host_silent` (no inventory within 60 s), `live` (a relay
-            holds a live marker for the build), `stale` (the record names another host or epoch:
-            the release happened, or the crash path moved it) or `missing` (no record)
+            `no_failover_target`, `target_shared_root_not_ok`, `worker_shared`,
+            `no_common_target`, as the `drain` list judges; `worker_shared` too when another build
+            of the worker's record refused the release with it), `not_draining`, `host_silent` (no
+            inventory within 60 s), `live` (a relay holds a live marker for the build or for
+            another build of its worker), `stale` (the record names another host or epoch: the
+            release happened, with another build of its worker included, or the crash path moved
+            it) or `missing` (no record). A worker's builds are released together, to one target,
+            or none is.
           content:
             application/json:
               schema:
@@ -6360,6 +6365,7 @@ paths:
                             no_failover_target,
                             target_shared_root_not_ok,
                             worker_shared,
+                            no_common_target,
                             not_draining,
                             host_silent,
                             live,

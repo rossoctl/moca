@@ -48,6 +48,15 @@ export type LiveResult = 'ok' | 'stale' | 'missing';
 export type MoveResult = 'moved' | 'live' | 'stale' | 'missing' | 'reset';
 export type ReleaseResult = 'moved' | 'live' | 'stale' | 'missing';
 export type OrphanResult = 'marked' | 'already' | 'live' | 'stale' | 'missing';
+/** One build of a releaseMany: its record must name `fromHost` at `epoch`. */
+export interface ReleaseItem {
+  buildId: string;
+  fromHost: string;
+  epoch: number;
+}
+/** releaseMany's answer: every build moved, or the first that refused it and its answer. */
+export type ReleaseManyResult =
+  { result: 'moved' } | { result: Exclude<ReleaseResult, 'moved'>; buildId: string };
 
 /** Every record that parses, and the ids of those that do not: one bad field costs only itself. */
 export interface AllOwners {
@@ -128,6 +137,20 @@ export interface BuildOwners {
     nowMs: number,
     liveMs: number,
   ): Promise<ReleaseResult>;
+  /**
+   * release for several builds as one unit (§6.5: the builds one worker carries, which a drain stops
+   * together): every item is checked as release checks it, in the order given, and either all move
+   * to {host: toHost, epoch: epoch + 1} or none does. The first item refused decides the answer,
+   * with its build id; a malformed record throws MalformedOwnerRecord for its build, and toHost an
+   * item's owner throws RangeError (stale before the throw, per item, as release). An empty list or
+   * a build listed twice throws RangeError. Nothing is written on any answer but 'moved'.
+   */
+  releaseMany(
+    items: readonly ReleaseItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseManyResult>;
 }
 
 /** One hash; field = build id, value = JSON BuildOwner. */
@@ -140,6 +163,13 @@ export const OWNER_KEY = 'sbx:build-owner';
 function finiteTimes(op: string, times: Record<string, number>): void {
   for (const [k, v] of Object.entries(times))
     if (!Number.isFinite(v)) throw new RangeError(`${op}: ${k} must be a finite number, got ${v}`);
+}
+
+/** releaseMany's list refused unless it names at least one build, each once. */
+function distinctItems(items: readonly ReleaseItem[]): void {
+  if (items.length === 0) throw new RangeError('releaseMany: no build to release');
+  const ids = new Set(items.map((x) => x.buildId));
+  if (ids.size !== items.length) throw new RangeError('releaseMany: a build is listed twice');
 }
 
 function sameHost(buildId: string, host: string): RangeError {
@@ -252,13 +282,27 @@ export class MemoryBuildOwners implements BuildOwners {
     liveMs: number,
   ): Promise<ReleaseResult> {
     finiteTimes('release', { nowMs, liveMs });
-    const r = this.recs.get(buildId);
-    if (!r) return 'missing';
-    if (r.host !== fromHost || r.epoch !== epoch) return 'stale';
-    if (r.host === toHost) throw sameHost(buildId, toHost);
-    if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return 'live';
-    this.recs.set(buildId, { host: toHost, epoch: epoch + 1 });
-    return 'moved';
+    return (await this.releaseMany([{ buildId, fromHost, epoch }], toHost, nowMs, liveMs)).result;
+  }
+
+  async releaseMany(
+    items: readonly ReleaseItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseManyResult> {
+    finiteTimes('releaseMany', { nowMs, liveMs });
+    distinctItems(items);
+    for (const { buildId, fromHost, epoch } of items) {
+      const r = this.recs.get(buildId);
+      if (!r) return { result: 'missing', buildId };
+      if (r.host !== fromHost || r.epoch !== epoch) return { result: 'stale', buildId };
+      if (r.host === toHost) throw sameHost(buildId, toHost);
+      if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return { result: 'live', buildId };
+    }
+    for (const { buildId, epoch } of items)
+      this.recs.set(buildId, { host: toHost, epoch: epoch + 1 });
+    return { result: 'moved' };
   }
 }
 
@@ -381,20 +425,28 @@ redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[3], epoch = from
 return 'moved'
 `;
 
-// KEYS: hash. ARGV: build id, fromHost, epoch, toHost, nowMs, liveMs. The ownership release (§6.5):
-// MOVE's write and live guard, keyed on the owner and its epoch instead of an orphan mark. The new
-// record is MOVE's: no marker, no version mark, no orphanAt.
+// KEYS: hash. ARGV: toHost, nowMs, liveMs, then (build id, fromHost, epoch) per build. The ownership
+// release (§6.5): MOVE's write and live guard, keyed on the owner and its epoch instead of an orphan
+// mark, for every build or none: all are checked before any is written, and the first refused
+// answers {verdict, build id}. The new records are MOVE's: no marker, no version mark, no orphanAt.
 const RELEASE = `${DECODE}
-local v = redis.call('HGET', KEYS[1], ARGV[1])
-if not v then return 'missing' end
-local o = dec(v)
-if not o then return 'malformed' end
-local e = tonumber(ARGV[3])
-if o.host ~= ARGV[2] or o.epoch ~= e then return 'stale' end
-if o.host == ARGV[4] then return 'same_host' end
-if o.liveAt ~= nil and tonumber(ARGV[5]) - o.liveAt < tonumber(ARGV[6]) then return 'live' end
-redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[4], epoch = e + 1 }))
-return 'moved'
+local now, liveMs = tonumber(ARGV[2]), tonumber(ARGV[3])
+local n = (#ARGV - 3) / 3
+for k = 0, n - 1 do
+  local id, from, e = ARGV[4 + 3 * k], ARGV[5 + 3 * k], tonumber(ARGV[6 + 3 * k])
+  local v = redis.call('HGET', KEYS[1], id)
+  if not v then return { 'missing', id } end
+  local o = dec(v)
+  if not o then return { 'malformed', id } end
+  if o.host ~= from or o.epoch ~= e then return { 'stale', id } end
+  if o.host == ARGV[1] then return { 'same_host', id } end
+  if o.liveAt ~= nil and now - o.liveAt < liveMs then return { 'live', id } end
+end
+for k = 0, n - 1 do
+  redis.call('HSET', KEYS[1], ARGV[4 + 3 * k],
+    cjson.encode({ host = ARGV[1], epoch = tonumber(ARGV[6 + 3 * k]) + 1 }))
+end
+return { 'moved' }
 `;
 
 /** The production BuildOwners: one hash, one Lua script per operation, so each check-and-write is atomic. */
@@ -500,15 +552,24 @@ export class RedisBuildOwners implements BuildOwners {
     liveMs: number,
   ): Promise<ReleaseResult> {
     finiteTimes('release', { nowMs, liveMs });
-    const out = await this.verdict(buildId, RELEASE, [
-      fromHost,
-      String(epoch),
-      toHost,
-      String(nowMs),
-      String(liveMs),
-    ]);
-    if (out === 'same_host') throw sameHost(buildId, toHost);
-    return out as ReleaseResult;
+    return (await this.releaseMany([{ buildId, fromHost, epoch }], toHost, nowMs, liveMs)).result;
+  }
+
+  async releaseMany(
+    items: readonly ReleaseItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseManyResult> {
+    finiteTimes('releaseMany', { nowMs, liveMs });
+    distinctItems(items);
+    const args = [toHost, String(nowMs), String(liveMs)];
+    for (const x of items) args.push(x.buildId, x.fromHost, String(x.epoch));
+    const [out, buildId] = (await this.run(RELEASE, args)) as [string, string?];
+    if (out === 'moved') return { result: 'moved' };
+    if (out === 'malformed') throw malformed(buildId!);
+    if (out === 'same_host') throw sameHost(buildId!, toHost);
+    return { result: out as Exclude<ReleaseResult, 'moved'>, buildId: buildId! };
   }
 }
 

@@ -45,12 +45,15 @@ bound in `T_fence`. Additive:
   an operator-installed worker on a static relay token never is), no `drain_failed` for it
   since the drain was set, the host shared with `limits.drain`, its shared root `ok`, a fresh,
   shared, not draining target with a verified copy and an `ok` root, and every other build of its
-  worker released with it). A listed build is in no other list; every other build is held running
-  where it is. It joins the answer's `version`.
+  worker released with it, to a target all of them have: `no_common_target` otherwise). A listed
+  build is in no other list; every other build is held running where it is. It joins the answer's
+  `version`.
 - `POST /v1/hosts/{host}/workers/report` takes `released` (`ownerEpoch`, `idle?`): the agent
   drained, stopped and checked the worker; the control plane checks every condition again and
-  moves the ownership record to the target at `ownerEpoch + 1` in one epoch-checked step,
-  answering `{moved, ownerEpoch}` and auditing `build_moved` with `cause: drain`. Otherwise
+  moves the ownership record to the target at `ownerEpoch + 1` in one epoch-checked step, with
+  the records of every other build of its worker (each at its own epoch + 1, to the same target:
+  all move or none does), answering `{moved, ownerEpoch}` and auditing `build_moved` with
+  `cause: drain` for each. The agent's report for such a sibling then answers `stale`. Otherwise
   `409 release_refused` (a new error code) with a `reason`: a hold reason, `not_draining`,
   `host_silent`, `live`, `stale` or `missing`. And `drain_failed` (`reason` required): no record;
   the build is held (back in `run`, its release refused `drain_failed`) until an admin sets the

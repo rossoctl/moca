@@ -1052,10 +1052,10 @@ async function releaseOwnership(
   if (nowMs - lastS * 1000 > HOST_SILENT_S * 1000)
     return refuse('host_silent', `host ${host} has sent no inventory for ${HOST_SILENT_S} s`);
   // Every record: a sibling carrying the same worker is judged by its own, as the wanted answer
-  // judges it (worker_shared). This build's may differ from `rec` if it moved between the reads;
-  // the release script's epoch check decides then.
+  // judges it (worker_shared), and released with this build. This build's may differ from `rec` if
+  // it moved between the reads; the release script's epoch check decides then.
   const all = (await owners.all()).owners;
-  const d = drainDecisions({
+  const ds = drainDecisions({
     host,
     drain: st.drain,
     owners: all,
@@ -1069,7 +1069,8 @@ async function releaseOwnership(
     workerTokens: deps.config.workerTokens === true,
     drainCapable: st.limits.drain === true,
     drainFailed: st.drainFailed ?? {},
-  }).find((x) => x.buildId === buildId);
+  });
+  const d = ds.find((x) => x.buildId === buildId);
   // Not reached: the build is registered, its record names this host and the host holds it (an
   // inventory holds manifest hashes only, so it is host-managed), which is all drainDecisions lists
   // a build for. Refused rather than assumed.
@@ -1080,42 +1081,82 @@ async function releaseOwnership(
     if (deps.failover?.state(buildId)?.kind === 'drain') deps.failover.delete(buildId);
     return refuse(d.reason, `held (${d.reason}${d.detail ? `: ${d.detail}` : ''})`);
   }
+  // The worker's whole unit (final review C1): every build it carries is released with this one, to
+  // the one target drainDecisions chose for all of them, or none is. The agent stopped the worker
+  // once for all of them; its reports for the others then find their records moved (`stale`) and
+  // forget them. drainDecisions releases a worker only when every build carrying it is released.
+  const unit = ds.filter(
+    (x): x is Extract<DrainDecision, { kind: 'release' }> =>
+      x.kind === 'release' && x.worker === d.worker,
+  );
   const liveMs = (deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S) * 1000;
-  const r = await owners.release(buildId, host, ownerEpoch, d.to, nowMs, liveMs);
-  if (r !== 'moved') return refuse(r, `the ownership release answered ${r}`);
-  // Moved: no longer draining. It answers as any build of its new owner's at once (the target
-  // starting it), not at the sweep's next tick.
-  deps.failover?.delete(buildId);
-  // It no longer runs here, as after `detached`, in both views placement reads.
-  st.running = st.running.filter((x) => x !== buildId);
+  const r = await owners.releaseMany(
+    unit.map((x) => ({
+      buildId: x.buildId,
+      fromHost: host,
+      epoch: x.buildId === buildId ? ownerEpoch : x.epoch,
+    })),
+    d.to,
+    nowMs,
+    liveMs,
+  );
+  if (r.result !== 'moved') {
+    if (r.buildId === buildId)
+      return refuse(r.result, `the ownership release answered ${r.result}`);
+    // A sibling's record refused it: this build is not released either. Not its own `stale` or
+    // `missing`, which would have the agent forget a build that still names this host.
+    return refuse(
+      r.result === 'live' ? 'live' : 'worker_shared',
+      `build ${r.buildId}, which shares its worker ${d.worker}, answered ${r.result}`,
+    );
+  }
   const w = target.worker;
   if (w) {
     if (st.memory?.running?.includes(w))
       st.memory = { ...st.memory, running: st.memory.running.filter((x) => x !== w) };
     deps.hosts!.forget(w);
   }
-  if (st.refused) delete st.refused[buildId];
-  const epoch = ownerEpoch + 1;
-  console.error(
-    `drain: build ${buildId} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}`,
-  );
-  // The control plane's decision, as the sweep's crash move is; `cause` tells the two apart.
-  await auditBestEffort(deps, 'failover', buildId, {
-    subject: 'control-plane',
-    decision: 'build_moved',
-    buildId,
-    host: d.to,
-    fromHost: host,
-    ownerEpoch: epoch,
-    cause: 'drain',
-  });
-  await catalogOf(deps).prov.append({
-    stream: `template/${doc.id}`,
-    kind: 'deactivate',
-    subject: `host:${host}`,
-    body: { buildId, event: 'released', to: d.to, ownerEpoch: epoch, ...(idle ? { idle } : {}) },
-  });
-  return { status: 200, body: { moved: d.to, ownerEpoch: epoch } };
+  for (const x of unit) {
+    const id = x.buildId;
+    const epoch = (id === buildId ? ownerEpoch : x.epoch) + 1;
+    // Moved: no longer draining. It answers as any build of its new owner's at once (the target
+    // starting it), not at the sweep's next tick.
+    deps.failover?.delete(id);
+    // It no longer runs here, as after `detached`, in both views placement reads.
+    st.running = st.running.filter((y) => y !== id);
+    if (st.refused) delete st.refused[id];
+    console.error(
+      `drain: build ${id} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}${id === buildId ? '' : ` (with ${buildId}: one worker)`}`,
+    );
+    // The control plane's decision, as the sweep's crash move is; `cause` tells the two apart.
+    await auditBestEffort(deps, 'failover', id, {
+      subject: 'control-plane',
+      decision: 'build_moved',
+      buildId: id,
+      host: d.to,
+      fromHost: host,
+      ownerEpoch: epoch,
+      cause: 'drain',
+    });
+    const xd =
+      id === buildId
+        ? doc
+        : (docs.find((y) => y.builds.some((b) => b.buildId === id && b.status === 'registered')) ??
+          doc);
+    await catalogOf(deps).prov.append({
+      stream: `template/${xd.id}`,
+      kind: 'deactivate',
+      subject: `host:${host}`,
+      body: {
+        buildId: id,
+        event: 'released',
+        to: d.to,
+        ownerEpoch: epoch,
+        ...(idle ? { idle } : {}),
+      },
+    });
+  }
+  return { status: 200, body: { moved: d.to, ownerEpoch: ownerEpoch + 1 } };
 }
 
 export const HOST_HANDLERS: Record<string, Handler> = {

@@ -2511,7 +2511,123 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(await refusal(released(d))).toBe('worker_shared');
       expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
     });
+  });
 
+  describe('one worker, two builds: released as one unit, to one target (final review C1)', () => {
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    /**
+     * A second registered build of the template whose handle keeps the same 12 characters (the same
+     * worker), owned by host-1 at epoch 0 and checked by a relay; `copies` its assigned copies
+     * (host-2's, as HASH's, unless given); host-1 and host-2 hold both unless `holds2` is given.
+     */
+    async function twins(o: { copies?: Record<string, { at: number }>; holds2?: string[] } = {}) {
+      const r = await draining();
+      const { d, owners } = r;
+      const handle = (await d.templates!.get(ID))!.builds[0]!.handle!;
+      const twin = `${handle.slice(0, 14)}${'f'.repeat(14)}`;
+      expect(workerIdOf(ID, twin)).toBe(WORKER);
+      await d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        builds: [
+          ...cur!.builds,
+          {
+            ...cur!.builds[0]!,
+            buildId: OTHER,
+            handle: twin,
+            copies: o.copies ?? { 'host-2': { at: NOW_S } },
+          },
+        ],
+      }));
+      await sharedInventory(d, 'host-1', [HASH, OTHER]);
+      await sharedInventory(d, 'host-2', o.holds2 ?? [HASH, OTHER]);
+      await owners.ensure(OTHER, 'host-1');
+      await checked(owners, OTHER, 0);
+      return r;
+    }
+    const releasedOther = (d: TestDeps, ownerEpoch = 0) =>
+      report(d, { buildId: OTHER, event: 'released', ownerEpoch });
+
+    it('the first report moves both to one host; the second finds its record moved (stale), neither is re-listed in run', async () => {
+      const { d, owners } = await twins();
+      const w = await wanted(d, 'host-1');
+      expect(ids(w.drain).sort()).toEqual([HASH, OTHER].sort());
+      expect((w.drain as Body[]).every((e) => e.worker === WORKER)).toBe(true);
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+      expect(await owners.get(OTHER)).toEqual({ host: 'host-2', epoch: 1 });
+      expect(moves(d).map((l) => [l.buildId, l.host, l.ownerEpoch, l.cause])).toEqual([
+        [HASH, 'host-2', 3, 'drain'],
+        [OTHER, 'host-2', 1, 'drain'],
+      ]);
+      // The agent's report for the sibling, in the same loop: stale, so it forgets it; not
+      // worker_shared, which would keep it and put W back in `run` on host-1.
+      expect(await refusal(releasedOther(d))).toBe('stale');
+      const after = await wanted(d, 'host-1');
+      expect(after).not.toHaveProperty('drain');
+      expect(ids(after.run)).not.toContain(HASH);
+      expect(ids(after.run)).not.toContain(OTHER);
+      expect(ids((await wanted(d, 'host-2')).run).sort()).toEqual([HASH, OTHER].sort());
+    });
+
+    it('a control-plane restart between the two reports: the second still answers stale', async () => {
+      const { d, owners } = await twins();
+      await wanted(d, 'host-1');
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+      // A new process: the host registry and the failover memory start empty; the drain is read
+      // back from the hosts store; the hosts report again.
+      d.hosts = new HostRegistry(undefined, undefined, [['host-1', DRAIN]]);
+      d.failover = new FailoverMemory();
+      await sharedInventory(d, 'host-1', [HASH, OTHER]);
+      await sharedInventory(d, 'host-2', [HASH, OTHER]);
+      expect(await refusal(releasedOther(d))).toBe('stale');
+      expect(await owners.get(OTHER)).toEqual({ host: 'host-2', epoch: 1 });
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run)).not.toContain(OTHER);
+      expect(ids(w.run)).not.toContain(HASH);
+    });
+
+    it('moves neither when the sibling is live, or its record is not the one decided on', async () => {
+      // Live: a relay holds a fresh marker on the sibling.
+      {
+        const { d, owners } = await twins();
+        await wanted(d, 'host-1');
+        expect(await owners.live(OTHER, 'host-1', 0, NOW_MS)).toBe('ok');
+        expect(await refusal(released(d))).toBe('live');
+        expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
+        expect(await owners.get(OTHER)).toMatchObject({ host: 'host-1', epoch: 0 });
+        expect(moves(d)).toEqual([]);
+      }
+      // Stale: the sibling's record changed after the report read it. HASH is refused, not
+      // forgotten: worker_shared, never the sibling's own `stale`.
+      {
+        const { d, owners } = await twins();
+        await wanted(d, 'host-1');
+        const read = await owners.all();
+        const rec = { ...(await owners.get(OTHER))!, epoch: 7 };
+        (owners as unknown as { recs: Map<string, unknown> }).recs.set(OTHER, rec);
+        vi.spyOn(owners, 'all').mockResolvedValueOnce(read);
+        expect(await refusal(released(d))).toBe('worker_shared');
+        expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
+        expect(await owners.get(OTHER)).toMatchObject({ host: 'host-1', epoch: 7 });
+        expect(moves(d)).toEqual([]);
+      }
+    });
+
+    it('holds both when each has a target but none is a target of both (no_common_target)', async () => {
+      const { d, owners } = await twins({ copies: { 'host-3': { at: NOW_S } }, holds2: [HASH] });
+      await sharedInventory(d, 'host-3', [OTHER]);
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run).sort()).toEqual([HASH, OTHER].sort());
+      expect(await refusal(released(d))).toBe('no_common_target');
+      expect(await refusal(releasedOther(d))).toBe('no_common_target');
+      expect(await owners.get(HASH)).toMatchObject({ host: 'host-1', epoch: 2 });
+      expect(await owners.get(OTHER)).toMatchObject({ host: 'host-1', epoch: 0 });
+    });
+  });
+
+  describe('the wanted answer (more)', () => {
     it('a non-draining host has no `drain` key, and its answer keeps its version', async () => {
       const { d } = await draining({ drain: false });
       const w = await wanted(d, 'host-1');

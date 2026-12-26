@@ -65,6 +65,7 @@ export const DRAIN_HOLD: Record<string, string> = {
   no_failover_target: STUCK.no_failover_target!,
   target_shared_root_not_ok: STUCK.target_shared_root_not_ok!,
   worker_shared: 'another build shares its worker and cannot move with it',
+  no_common_target: 'the builds sharing its worker have no move target in common',
 };
 
 /** `2027-01-15T08:10:00Z`: an epoch-seconds time, to the second. */

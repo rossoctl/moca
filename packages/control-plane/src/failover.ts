@@ -246,6 +246,18 @@ export function unknownHosts(owners: Map<string, BuildOwner>, hosts: HostRecords
  * some host qualifies but for its shared root, `no_failover_target` when none does.
  */
 export function targetOf(
+  ...a: Parameters<typeof targetsOf>
+): { to: string } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
+  const t = targetsOf(...a);
+  return 'stuck' in t ? t : { to: t.to[0]! };
+}
+
+/**
+ * Every move target targetOf could pick, best first (targetOf's is the first): the rules and the
+ * order are targetOf's, and the order is the same for every build (fewest workers running, then the
+ * host id), so the targets of several builds keep it when intersected (drainDecisions).
+ */
+export function targetsOf(
   buildId: string,
   owner: string,
   docs: readonly TemplateDoc[],
@@ -254,7 +266,7 @@ export function targetOf(
   nowMs: number,
   silentS: number,
   draining: ReadonlySet<string>,
-): { to: string } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
+): { to: string[] } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
   const builds = docs.flatMap((d) =>
     d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
   );
@@ -283,7 +295,7 @@ export function targetOf(
   const ok = held.filter((h) => rootOf(records.get(h.id)!, live.get(h.id)) === 'ok');
   if (ok.length === 0) return { stuck: 'target_shared_root_not_ok' };
   ok.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { to: ok[0]!.id };
+  return { to: ok.map((h) => h.id) };
 }
 
 /**
@@ -397,7 +409,9 @@ export function orphanDecisions(i: {
  * not shared, or its agent unable to drain (no `limits.drain`); the host's own shared root not ok
  * by its newer report; no move target, or targets whose shared root is not ok (targetOf). Last,
  * after every build's own decision, `worker_shared`: another build carries the same worker and is
- * not released with it, so draining the worker would stop that build too. A drain never stops a
+ * not released with it, so draining the worker would stop that build too; then `no_common_target`:
+ * the builds one worker carries each have a target, but no host is a target of all of them, and
+ * they move together or not at all (one worker id never runs on two hosts). A drain never stops a
  * build it cannot move.
  */
 export const DRAIN_HOLDS = [
@@ -412,6 +426,7 @@ export const DRAIN_HOLDS = [
   'no_failover_target',
   'target_shared_root_not_ok',
   'worker_shared',
+  'no_common_target',
 ] as const;
 export type DrainHold = (typeof DRAIN_HOLDS)[number];
 
@@ -433,7 +448,8 @@ export type ReleaseRefusal = (typeof RELEASE_REFUSALS)[number];
 export type DrainDecision =
   /**
    * Released: the agent drains `worker` and reports `released` at `epoch`, the record's owner epoch
-   * as read; `to` is the target as decided now (the handler decides again on the report);
+   * as read; `to` is the target as decided now (the handler decides again on the report), the same
+   * for every build of `worker`;
    * `graceS` and `since` (epoch s) are the drain's.
    */
   | {
@@ -477,6 +493,7 @@ export function drainDecisions(i: {
   const out: DrainDecision[] = [];
   const mine = i.live.get(i.host);
   const seen = new Set<string>();
+  const targets = new Map<string, string[]>();
   for (const d of i.docs)
     for (const b of d.builds) {
       const buildId = b.buildId;
@@ -497,7 +514,7 @@ export function drainDecisions(i: {
       else if (!i.drainCapable) hold('agent_too_old');
       else if (rootOf(i.hosts.records.get(i.host), mine) !== 'ok') hold('shared_root_not_ok');
       else {
-        const t = targetOf(
+        const t = targetsOf(
           buildId,
           i.host,
           i.docs,
@@ -508,16 +525,18 @@ export function drainDecisions(i: {
           i.draining,
         );
         if ('stuck' in t) hold(t.stuck);
-        else
+        else {
+          targets.set(buildId, t.to);
           out.push({
             kind: 'release',
             buildId,
             worker: b.worker,
             epoch: o.epoch,
-            to: t.to,
+            to: t.to[0]!,
             graceS: i.drain.graceSeconds,
             since: i.drain.since,
           });
+        }
       }
     }
   // One worker can carry two builds (two of one template whose handles agree in the characters
@@ -528,11 +547,28 @@ export function drainDecisions(i: {
   const tainted = new Set<string>();
   for (const d of i.docs)
     for (const b of d.builds) if (!released.has(b.buildId)) tainted.add(b.worker);
-  return out.map((x) =>
+  const kept = out.map((x): DrainDecision =>
     x.kind === 'release' && tainted.has(x.worker)
       ? { kind: 'hold', buildId: x.buildId, reason: 'worker_shared' }
       : x,
   );
+  // A worker's builds are released as one unit (the report releases them together, releaseMany), so
+  // to one host: the best of the targets they all have, in targetsOf's order; none in common, all
+  // held.
+  const common = new Map<string, string[]>();
+  for (const x of kept)
+    if (x.kind === 'release') {
+      const t = targets.get(x.buildId)!;
+      const c = common.get(x.worker);
+      common.set(x.worker, c ? c.filter((h) => t.includes(h)) : t);
+    }
+  return kept.map((x): DrainDecision => {
+    if (x.kind !== 'release') return x;
+    const to = common.get(x.worker)![0];
+    return to === undefined
+      ? { kind: 'hold', buildId: x.buildId, reason: 'no_common_target' }
+      : { ...x, to };
+  });
 }
 
 /**
