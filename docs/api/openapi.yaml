@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.67.0
+  version: 1.68.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1117,6 +1117,15 @@ components:
           description: |
             the `b-<26 hex>` handle the create answered, by which the build is followed until it is
             built (then its buildId is its manifest hash); equal to buildId for an imported build
+        replica:
+          type: integer
+          minimum: 0
+          maximum: 7
+          description: |
+            1.68.0 (host failover plan 5): its index in a replica set, one of the N builds of the
+            same inputs an admin made together with `replicas` (TemplateCreate). Each replica has its
+            own handle and worker, and the index is part of its inputs, so the N are N builds.
+            Absent for any other build
         reason:
           type: [object, 'null']
           description: |
@@ -1220,6 +1229,28 @@ components:
           type: string
           enum: [private, deployment]
           description: a new template's visibility; default `deployment`
+        replicas:
+          type: object
+          required: [n]
+          description: |
+            1.68.0 (host failover plan 5): make the build as a replica set of `n` builds of these
+            inputs, replica 0 to n-1, each with its own handle, worker and build host. An admin
+            only (`403 forbidden` for anyone else, before the rest of the body is judged), on a
+            built-in (no owner) or system-wide template (`400 invalid_request` otherwise, a new id
+            included). Each index is reused as a build without one is: a replica registered and
+            held, or on its way there, is answered for its index, and only the missing indexes are
+            queued, so a larger `n` adds replicas. A create without `replicas` never reuses a
+            replica, nor a replica create a build without an index
+          properties:
+            n: { type: integer, minimum: 1, maximum: 8 }
+            hosts:
+              type: array
+              items: { type: string }
+              description: |
+                the template host to build each replica on, by index: `n` distinct configured
+                template hosts. Absent: the fresh template hosts whose agents install workers
+                themselves and that mount the shared filesystem, fewest builds of the template
+                first, then by id, repeated in that order when fewer than `n`
     TemplateQueued:
       type: object
       required: [templateId, buildId, build, status]
@@ -1242,6 +1273,22 @@ components:
             (image, spec, profile, gate record's sha256) that is registered or on its way there
             (§3.2): that build is answered, and no second one is queued. A registered build counts
             only while a fresh host holds its snapshot (with host agents). Absent for a new build
+        replicas:
+          type: array
+          description: |
+            1.68.0, for a create with `replicas`: every replica, by index, reused or queued; the
+            top-level `buildId`, `build`, `status` and `reused` are replica 0's. The answer is 200
+            when every replica is a registered build reused, else 202
+          items:
+            type: object
+            required: [replica, handle, buildId, build, status]
+            properties:
+              replica: { type: integer, minimum: 0 }
+              handle: { type: string, description: the replica's `b-<26 hex>` handle }
+              buildId: { type: [string, 'null'] }
+              build: { type: string }
+              status: { type: string, enum: [queued, building, probing, built, registered] }
+              reused: { type: boolean }
     LimitUse:
       type: object
       required: [limit, used]
@@ -3795,7 +3842,8 @@ paths:
           description: |
             `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
             allowance of 0, so making templates isn't enabled for them (never for a new build of
-            a system-wide template, 1.46.0)
+            a system-wide template, 1.46.0); or `forbidden` (1.68.0): `replicas` from a caller who
+            is not an admin
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3991,7 +4039,8 @@ paths:
           description: |
             `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
             allowance of 0, so making templates isn't enabled for them (never for a new build of
-            a system-wide template, 1.46.0)
+            a system-wide template, 1.46.0); or `forbidden` (1.68.0): `replicas` from a caller who
+            is not an admin
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.68.0
+
+The default template as replica builds (host failover plan 5, design §5). Additive:
+
+- `replicas: {n, hosts?}` on `POST /v1/templates/{id}/builds` and `POST /v1/templates` (an
+  existing id): an admin makes a built-in or system-wide template's build as a replica set of `n`
+  (1 to 8) builds of the same inputs, each with its own handle and worker, and with `hosts` the
+  template host to build each on. Anyone else is refused `403 forbidden`, a personal template (a
+  new id included) `400 invalid_request`. Each index is reused on its own, so a larger `n` queues
+  only the missing replicas; the answer lists them all in `replicas`.
+- `replica` on `TemplateBuild`: a build's index in its replica set.
+
 ## 1.67.0
 
 Host failover's operations half (host failover plan 4c, design §6.2, §6.4, §6.5, §7): the

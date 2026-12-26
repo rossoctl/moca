@@ -71,6 +71,17 @@ export interface TemplateBuild {
   /** Epoch milliseconds it was queued: the claim order (createdAt is whole seconds). */
   queuedAtMs?: number;
   /**
+   * Its index in a replica set (host failover plan 5, D2): one of N builds of the same inputs an
+   * admin made together for a built-in or system-wide template, part of its reuse key. Absent for
+   * any other build.
+   */
+  replica?: number;
+  /**
+   * The host a replica is to be built on (plan 5, D2, D3), chosen at its create. Internal: never
+   * on the wire.
+   */
+  claimHost?: string;
+  /**
    * The host that claimed it, and when (epoch seconds). `held`: for a rebuild (rebuildOf), that
    * host's last inventory already held the snapshot of the build it rebuilds when it claimed it
    * (the "already built" short cut), so its report is not a rebuild and supersedes nothing.

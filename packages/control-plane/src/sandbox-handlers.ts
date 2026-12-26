@@ -60,6 +60,7 @@ import {
   liveSnapshots,
   ownRegistryHashes,
   pinsOf,
+  workerIdOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import {
@@ -1059,6 +1060,8 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     provenance: b.provenance ?? null,
     // The handle a create answered (§4); equal to buildId until the build is built.
     handle: b.handle ?? b.buildId,
+    // Its index in a replica set (plan 5, D2); absent for any other build.
+    ...(b.replica !== undefined ? { replica: b.replica } : {}),
     // On failed or rejected: why, and the step or the rule (§4).
     reason: b.reason ?? null,
     // Self-attestation: whether its gate record is trusted deployment-wide now, or only by its submitter.
@@ -1302,6 +1305,11 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
   const p = requireEnrolled(ctx, deps);
   const { cat } = writable(deps);
   const b = asRecord(ctx.body);
+  // A replica set (host failover plan 5, D2) is an admin's: anyone else is refused before the body
+  // is judged further.
+  if (b.replicas !== undefined && !isAdmin(p))
+    throw new CpError('forbidden', 'replicas are made by an admin');
+  const replicas = b.replicas === undefined ? undefined : replicasAsk(deps, b.replicas);
   const id = existing ? (ctx.params.id ?? '') : typeof b.id === 'string' ? b.id.toLowerCase() : '';
   const spec = asRecord(b.spec);
   let gateRecordBytes: Buffer | undefined;
@@ -1323,7 +1331,7 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
   const admit = async () => {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha, replicas);
       } catch (err) {
         if (err !== GATE_MOVED) throw err;
         if (attempt >= 3)
@@ -1347,6 +1355,7 @@ async function admitBuild(
   spec: Record<string, unknown>,
   gateRecordBytes: Buffer | undefined,
   gateSha: string | undefined,
+  replicas: ReplicasAsk | undefined,
 ) {
   const { cat, policy, prov } = writable(deps);
   const { policy: pol, record: policyRecord } = await policy.current();
@@ -1400,6 +1409,9 @@ async function admitBuild(
       'no_build_host',
       'this deployment has no host that builds templates, so a new template could never be built; ask your operator to add a template host',
     );
+  // Replicas are the deployment's own builds: of a built-in or system-wide template, never a
+  // personal one (a new id would be one). Judged again inside the write.
+  if (replicas && !replicable(stored)) throw notReplicable();
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
@@ -1509,10 +1521,14 @@ async function admitBuild(
       'a self-attested template is private until an admin trusts its gate record (trustedGateRecords)',
     );
   const now = seconds(deps);
-  const handle = buildHandle(deps.newId());
   const built = normalizeSpec(asked);
   const want = reuseKey(image, built, result.profile, result.gateRecordSha256);
-  let reused: TemplateBuild | undefined;
+  // One slot per index asked; a create without replicas is one slot with no index.
+  const indexes: (number | undefined)[] = replicas
+    ? Array.from({ length: replicas.n }, (_, k) => k)
+    : [undefined];
+  // What the create answers, per slot in index order: the build reused, or the one queued.
+  let answered: { k: number | undefined; build: TemplateBuild; reused: boolean }[] = [];
   // The quota is the template's owner's: an admin adding a build to another's template uses the
   // owner's buildsQueued, not its own. The owner's lock is held around the check and the write
   // (quotaLock); a new id another subject takes meanwhile is refused inside, before any quota is
@@ -1557,22 +1573,34 @@ async function admitBuild(
               'self_attested',
               `template '${id}' changed owner during the create; send it again`,
             );
+          if (replicas && !replicable(cur)) throw notReplicable();
+          answered = [];
           // §3.2: the same inputs are the same build. One registered, or still on its way there,
           // is answered instead of a second build (two creates would otherwise queue two builds
           // that register under one manifest hash). A registered one counts only while a host
-          // holds its snapshot (stillHeld).
+          // holds its snapshot (stillHeld). A replica's index is part of its inputs (plan 5, D2):
+          // each index is reused or queued on its own, and never as a build without one.
           const pins = await pinsOf(deps, cur ? [cur] : []);
-          reused = cur?.builds.find(
-            (x) => REUSABLE.has(x.status) && buildReuseKey(x) === want && stillHeld(deps, x, pins),
-          );
-          if (reused) return cur!;
-          // The registered build of the same inputs that was skipped because no fresh host holds
-          // its snapshot: this build rebuilds it, and only such a rebuild may supersede it at
-          // registration (host-handlers.ts, rule T.unique).
-          const rebuilds = cur?.builds.find(
-            (x) =>
-              x.status === 'registered' && buildReuseKey(x) === want && !stillHeld(deps, x, pins),
-          );
+          const missing: { k: number | undefined; rebuilds: TemplateBuild | undefined }[] = [];
+          for (const k of indexes) {
+            const key = replicaKey(want, k);
+            const hit = cur?.builds.find(
+              (x) => REUSABLE.has(x.status) && buildReuseKey(x) === key && stillHeld(deps, x, pins),
+            );
+            if (hit) {
+              answered.push({ k, build: hit, reused: true });
+              continue;
+            }
+            // The registered build of the same inputs that was skipped because no fresh host holds
+            // its snapshot: this build rebuilds it, and only such a rebuild may supersede it at
+            // registration (host-handlers.ts, rule T.unique).
+            const rebuilds = cur?.builds.find(
+              (x) =>
+                x.status === 'registered' && buildReuseKey(x) === key && !stillHeld(deps, x, pins),
+            );
+            missing.push({ k, rebuilds });
+          }
+          if (missing.length === 0) return cur!;
           const u = await usage(cat, charged);
           // A template takes a slot when it holds none yet: a new id, or one whose builds all
           // failed, were cancelled or were retired (usage does not count it). Checking only new
@@ -1597,7 +1625,7 @@ async function admitBuild(
               { quota: 'owned' },
             );
           }
-          if (u.buildsQueued >= quota.buildsQueued) {
+          if (u.buildsQueued + missing.length > quota.buildsQueued) {
             throw new CpError(
               'quota_exceeded',
               `at most ${quota.buildsQueued} builds queued per subject`,
@@ -1605,68 +1633,94 @@ async function admitBuild(
               { quota: 'buildsQueued' },
             );
           }
+          // A new replica's handle names a worker no build of the template has, and a new build's
+          // none a replica has (plan 5, D2), so no replica shares a worker and each is its own
+          // crash and drain unit. Drawn before anything is written: running out of draws writes
+          // nothing.
+          const taken = templateWorkers(id, cur, replicas === undefined);
+          const handles = missing.map(() => workerOwnHandle(deps, id, taken));
+          const claimHosts = replicas
+            ? replicaHosts(
+                deps,
+                cur,
+                replicas,
+                missing.map((m) => m.k!),
+                pins,
+              )
+            : undefined;
           if (gateRecordBytes) await prov.putBlob(gateRecordBytes);
-          const created = await prov.append({
-            stream,
-            kind: 'create',
-            subject: p.sub,
-            body: {
-              image,
-              // A round trip through JSON: what the client sent, as the wire carries it (no
-              // undefined), with the guest size under the key the build reads (normalizeSpec).
-              spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
-              profile: result.profile,
-              handle,
-              ...(result.gateRecordSha256 ? { gate_record_sha256: result.gateRecordSha256 } : {}),
-            },
-          });
-          if (result.gateRecordSha256) {
-            await prov.append({
+          const queued: TemplateBuild[] = [];
+          for (const [i, { k, rebuilds }] of missing.entries()) {
+            const handle = handles[i]!;
+            const created = await prov.append({
               stream,
-              kind: 'gate',
+              kind: 'create',
               subject: p.sub,
               body: {
-                record_sha256: result.gateRecordSha256,
-                // `trusted`: in trustedGateRecords. `self` (self-attestation): trusted only for the
-                // template owner's templates, on a selfAttest profile, which `scope` names (the
-                // submitter, or the owner an admin added the build for). `client`: any other (a profile
-                // that does not require X1). The policy record in force names what the trust was at
-                // create, after any later change.
-                source:
-                  result.gateTrust === 'trusted'
-                    ? 'trusted'
-                    : selfAttestedCreate
-                      ? 'self'
-                      : 'client',
-                ...(selfAttestedCreate ? { scope: attester } : {}),
-                policy: policyRecord,
+                image,
+                // A round trip through JSON: what the client sent, as the wire carries it (no
+                // undefined), with the guest size under the key the build reads (normalizeSpec).
+                spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
+                profile: result.profile,
+                handle,
+                ...(k !== undefined ? { replica: k } : {}),
+                ...(result.gateRecordSha256 ? { gate_record_sha256: result.gateRecordSha256 } : {}),
               },
             });
+            if (result.gateRecordSha256) {
+              await prov.append({
+                stream,
+                kind: 'gate',
+                subject: p.sub,
+                body: {
+                  record_sha256: result.gateRecordSha256,
+                  // `trusted`: in trustedGateRecords. `self` (self-attestation): trusted only for the
+                  // template owner's templates, on a selfAttest profile, which `scope` names (the
+                  // submitter, or the owner an admin added the build for). `client`: any other (a profile
+                  // that does not require X1). The policy record in force names what the trust was at
+                  // create, after any later change.
+                  source:
+                    result.gateTrust === 'trusted'
+                      ? 'trusted'
+                      : selfAttestedCreate
+                        ? 'self'
+                        : 'client',
+                  ...(selfAttestedCreate ? { scope: attester } : {}),
+                  policy: policyRecord,
+                },
+              });
+            }
+            await prov.append({ stream, kind: 'check', subject: 'policy', body: checkBody });
+            const claimHost = k !== undefined ? claimHosts?.get(k) : undefined;
+            const build: TemplateBuild = {
+              buildId: handle,
+              handle,
+              status: 'queued',
+              profile: result.profile,
+              worker: '',
+              spec: buildSpec(built),
+              createdAt: now,
+              queuedAtMs: deps.now(),
+              provenance: created.digest,
+              request: {
+                image,
+                spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
+                ...(result.gateRecordSha256 ? { gateRecordSha256: result.gateRecordSha256 } : {}),
+              },
+              ...(selfAttestedCreate ? { selfAttested: true } : {}),
+              // On a selfAttest profile, the record's trust is the policy's at each read, not at create.
+              ...(result.gateRecordSha256 && pol.profiles[result.profile]?.selfAttest === true
+                ? { selfAttestProfile: true }
+                : {}),
+              ...(result.gateFloor ? { gateFloor: result.gateFloor } : {}),
+              ...(rebuilds ? { rebuildOf: rebuilds.handle ?? rebuilds.buildId } : {}),
+              ...(k !== undefined ? { replica: k } : {}),
+              ...(claimHost !== undefined ? { claimHost } : {}),
+            };
+            queued.push(build);
+            answered.push({ k, build, reused: false });
           }
-          await prov.append({ stream, kind: 'check', subject: 'policy', body: checkBody });
-          const build: TemplateBuild = {
-            buildId: handle,
-            handle,
-            status: 'queued',
-            profile: result.profile,
-            worker: '',
-            spec: buildSpec(built),
-            createdAt: now,
-            queuedAtMs: deps.now(),
-            provenance: created.digest,
-            request: {
-              image,
-              spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
-              ...(result.gateRecordSha256 ? { gateRecordSha256: result.gateRecordSha256 } : {}),
-            },
-            ...(selfAttestedCreate ? { selfAttested: true } : {}),
-            // On a selfAttest profile, the record's trust is the policy's at each read, not at create.
-            ...(result.gateRecordSha256 && pol.profiles[result.profile]?.selfAttest === true
-              ? { selfAttestProfile: true }
-              : {}),
-            ...(result.gateFloor ? { gateFloor: result.gateFloor } : {}),
-            ...(rebuilds ? { rebuildOf: rebuilds.handle ?? rebuilds.buildId } : {}),
-          };
+          answered.sort((x, y) => (x.k ?? 0) - (y.k ?? 0));
           const base: TemplateDoc = cur ?? {
             schema: TEMPLATE_DOC_SCHEMA,
             id,
@@ -1679,7 +1733,7 @@ async function admitBuild(
             builds: [],
             createdAt: now,
           };
-          return { ...base, builds: [build, ...base.builds] };
+          return { ...base, builds: [...queued, ...base.builds] };
         }),
       );
     } catch (err) {
@@ -1692,36 +1746,160 @@ async function admitBuild(
       await gate(gateOwner, stored);
     }
   }
-  if (reused) {
-    await auditBestEffort(deps, 'template_build_reused', id, {
+  for (const a of answered)
+    await auditBestEffort(deps, a.reused ? 'template_build_reused' : 'template_build_queued', id, {
       subject: p.sub,
-      decision: 'template_build_reused',
+      decision: a.reused ? 'template_build_reused' : 'template_build_queued',
     });
-    const done = reused.status === 'registered';
+  const entries = answered.map(({ k, build: x, reused }) => {
+    const done = x.status === 'registered';
     return {
-      status: done ? 200 : 202,
-      body: {
-        templateId: doc.id,
-        buildId: done ? reused.buildId : null,
-        build: `/v1/templates/${doc.id}/builds/${done ? reused.buildId : (reused.handle ?? reused.buildId)}`,
-        status: reused.status,
-        reused: true,
-      },
+      ...(k !== undefined ? { replica: k, handle: x.handle ?? x.buildId } : {}),
+      buildId: done ? x.buildId : null,
+      build: `/v1/templates/${doc.id}/builds/${done ? x.buildId : (x.handle ?? x.buildId)}`,
+      status: x.status,
+      ...(reused ? { reused: true } : {}),
     };
-  }
-  await auditBestEffort(deps, 'template_build_queued', id, {
-    subject: p.sub,
-    decision: 'template_build_queued',
   });
-  return {
-    status: 202,
-    body: {
-      templateId: doc.id,
-      buildId: null,
-      build: `/v1/templates/${doc.id}/builds/${handle}`,
-      status: 'queued',
-    },
-  };
+  const status = answered.every((a) => a.reused && a.build.status === 'registered') ? 200 : 202;
+  if (!replicas) return { status, body: { templateId: doc.id, ...entries[0]! } };
+  // A replica set's answer: every replica, in index order; the top-level fields are replica 0's.
+  const { replica: _r, handle: _h, ...first } = entries[0]!;
+  return { status, body: { templateId: doc.id, ...first, replicas: entries } };
+}
+
+/** A replica set's size bound (plan 5, D2). */
+export const REPLICAS_MAX = 8;
+/** Draws of a build handle before a create gives up on one naming a worker of its own (plan 5, D2). */
+export const REPLICA_HANDLE_TRIES = 8;
+
+/** A create's `replicas` (plan 5, D2): N builds of the inputs, optionally one host to build each on. */
+export interface ReplicasAsk {
+  n: number;
+  hosts?: string[];
+}
+
+/** `replicas` as the body sent it: `n` 1 to REPLICAS_MAX; `hosts` n distinct configured template hosts. */
+function replicasAsk(deps: CpDeps, v: unknown): ReplicasAsk {
+  if (typeof v !== 'object' || v === null || Array.isArray(v))
+    throw new CpError('invalid_request', 'replicas must be an object {n, hosts?}');
+  const r = v as Record<string, unknown>;
+  const n = r.n;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > REPLICAS_MAX)
+    throw new CpError(
+      'invalid_request',
+      `replicas.n must be a whole number from 1 to ${REPLICAS_MAX}`,
+    );
+  if (r.hosts === undefined) return { n };
+  const configured = new Set((deps.config.templateHosts ?? []).map((h) => h.id));
+  const hosts = r.hosts;
+  if (
+    !Array.isArray(hosts) ||
+    hosts.length !== n ||
+    hosts.some((h) => typeof h !== 'string' || !configured.has(h)) ||
+    new Set(hosts).size !== n
+  )
+    throw new CpError(
+      'invalid_request',
+      `replicas.hosts must name ${n} distinct template hosts of this deployment, one per replica`,
+    );
+  return { n, hosts: hosts as string[] };
+}
+
+/** A template replicas may be made for: built-in (no owner) or system-wide (plan 5, D2). */
+const replicable = (d: TemplateDoc | null | undefined): boolean =>
+  !!d && (d.owner === null || d.systemWide === true);
+
+const notReplicable = () =>
+  new CpError('invalid_request', 'replicas are for a built-in or system-wide template');
+
+/**
+ * The workers a template's builds have or will have, any status: each build's, and its handle's.
+ * `replicasOnly`: of its replicas alone (a build without an index may share a worker with another
+ * such build, as before plan 5; host failover's `worker_shared` holds them).
+ */
+function templateWorkers(
+  id: string,
+  d: TemplateDoc | null | undefined,
+  replicasOnly: boolean,
+): Set<string> {
+  const out = new Set<string>();
+  for (const x of d?.builds ?? []) {
+    if (replicasOnly && x.replica === undefined) continue;
+    if (x.worker) out.add(x.worker);
+    if (x.handle) out.add(workerIdOf(id, x.handle));
+  }
+  return out;
+}
+
+/**
+ * A new build handle whose worker is in no build of the template (`taken`, which it joins): drawn
+ * again up to REPLICA_HANDLE_TRIES times (plan 5, D2), then a 500, before anything is written.
+ */
+function workerOwnHandle(deps: CpDeps, id: string, taken: Set<string>): string {
+  for (let i = 0; i < REPLICA_HANDLE_TRIES; i++) {
+    const handle = buildHandle(deps.newId());
+    const worker = workerIdOf(id, handle);
+    if (taken.has(worker)) continue;
+    taken.add(worker);
+    return handle;
+  }
+  throw new CpError(
+    'internal_error',
+    `no build handle naming a worker of its own in ${REPLICA_HANDLE_TRIES} draws; retry the create`,
+  );
+}
+
+/**
+ * The host each missing replica index is to be built on (plan 5, D2): the asked `hosts[k]`; else
+ * the fresh configured template hosts that install workers themselves (`agentInstall`) and mount
+ * the shared filesystem, fewest builds of the template first (a registered build where it is
+ * pinned, one on its way where it is to be built), then by id, repeated in that order when fewer
+ * than the indexes. None qualifying: no build host, and the claim's own rule decides (Task 2).
+ */
+function replicaHosts(
+  deps: CpDeps,
+  cur: TemplateDoc | null | undefined,
+  ask: ReplicasAsk,
+  ks: number[],
+  pins: ReadonlyMap<string, string>,
+): Map<number, string> {
+  const out = new Map<number, string>();
+  if (ask.hosts) {
+    for (const k of ks) out.set(k, ask.hosts[k]!);
+    return out;
+  }
+  const owns = new Map<string, number>();
+  for (const x of cur?.builds ?? []) {
+    const host =
+      x.status === 'registered'
+        ? pins.get(x.buildId)
+        : REUSABLE.has(x.status)
+          ? (x.claim?.host ?? x.claimHost)
+          : undefined;
+    if (host !== undefined) owns.set(host, (owns.get(host) ?? 0) + 1);
+  }
+  const configured = new Set((deps.config.templateHosts ?? []).map((h) => h.id));
+  const order = freshHosts(deps)
+    .filter(([h, st]) => configured.has(h) && st.limits.agentInstall && st.limits.shared === true)
+    .map(([h]) => h)
+    .sort((a, b) => (owns.get(a) ?? 0) - (owns.get(b) ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
+  if (order.length === 0) return out;
+  ks.forEach((k, i) => out.set(k, order[i % order.length]!));
+  return out;
+}
+
+/**
+ * The registered builds of `b`'s replica set in `doc`, by replica index (plan 5, D2): the builds
+ * with a replica index whose inputs, the index aside, are `b`'s. [b] for a build with no index.
+ */
+export function replicaSet(doc: TemplateDoc, b: TemplateBuild): TemplateBuild[] {
+  if (b.replica === undefined) return [b];
+  const inputs = inputsKey(b);
+  if (inputs === undefined) return [b];
+  return doc.builds
+    .filter((x) => x.status === 'registered' && x.replica !== undefined && inputsKey(x) === inputs)
+    .sort((x, y) => x.replica! - y.replica!);
 }
 
 /** The statuses a build is reused from: registered, or on its way there (§3.2). */
@@ -1773,10 +1951,20 @@ function stillHeld(deps: CpDeps, x: TemplateBuild, pins: ReadonlyMap<string, str
   return heldFresh(deps, x.buildId, pins.get(x.buildId));
 }
 
-/** A stored build's reuse key; none for an imported build (it has no request). */
-function buildReuseKey(x: TemplateBuild): string | undefined {
+/** A replica's reuse key: its index after the inputs' (plan 5, D2); the inputs' alone without one. */
+const replicaKey = (inputs: string, k: number | undefined): string =>
+  k === undefined ? inputs : `${inputs}#r${k}`;
+
+/** A stored build's inputs, its index aside; none for an imported build (it has no request). */
+function inputsKey(x: TemplateBuild): string | undefined {
   if (!x.request) return undefined;
   return reuseKey(x.request.image, x.request.spec, x.profile, x.request.gateRecordSha256);
+}
+
+/** A stored build's reuse key; none for an imported build (it has no request). */
+function buildReuseKey(x: TemplateBuild): string | undefined {
+  const inputs = inputsKey(x);
+  return inputs === undefined ? undefined : replicaKey(inputs, x.replica);
 }
 
 /** What a build keeps of its spec: the fields a client reads back (§4). */
