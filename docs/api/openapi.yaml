@@ -5162,6 +5162,15 @@ paths:
         SH_FAILOVER_MARGIN_SECONDS (336 s at the defaults), and a report without `freezeS` lacks a
         field: upgrade the hosts' bundle before the control plane, or failover stays off.
 
+        `fence.stopWatchS` (1.67.0) is the host's stopped-worker watch bound, how long after a
+        shared worker stops (`SIGSTOP`, `ptrace`, a frozen cgroup) the watch has killed it and
+        started the cut of the shared root; the agent sends it only while the watch runs with a
+        fresh heartbeat. From 1.67.0 the wait is max(max `sessionAutocloseS` + max `freezeS`, max
+        `detectS` + max `fsyncS` + max `selfFenceS` + max(max `flushS`, max `stopWatchS`)) +
+        SH_FAILOVER_MARGIN_SECONDS, still 336 s at the defaults (a 12 s watch is under the 60 s
+        flush), and a shared host's report without `stopWatchS` lacks a field: no build anywhere
+        fails over until every shared host reports it.
+
         `sharedRoot` (1.66.0) is optional, sent with `fence` by a host from this release on: the
         state of its shared mount, `{state, since, reason}`. A host that reports `stale` or
         `unreachable` is lost: its builds are marked orphaned while it still reports, and move
@@ -5259,6 +5268,14 @@ paths:
                         1.66.0: the freeze bound, how long after a thaw the worker's freeze watch
                         cuts the shared root (6); added to sessionAutocloseS. Missing, no build
                         anywhere fails over
+                    stopWatchS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        1.67.0: T_watch, the host's stopped-worker watch bound,
+                        SBX_SHARED_STOPPED_S + 2 (12); the workers' side takes the larger of it and
+                        flushS. Sent only while sbx-shared-watch.service runs with a fresh
+                        heartbeat; missing, no build anywhere fails over
                 copying:
                   type: array
                   items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }

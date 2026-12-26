@@ -384,6 +384,15 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(body.properties.fence.properties.freezeS.type).toBe('number');
   });
 
+  it("documents the inventory's fence.stopWatchS and the workers' side max(flushS, stopWatchS) (1.67.0)", () => {
+    const op = doc().paths['/v1/hosts/{host}/inventory'].post;
+    const w =
+      op.requestBody.content['application/json'].schema.properties.fence.properties.stopWatchS;
+    expect(w).toMatchObject({ type: 'number', minimum: 0 });
+    expect(w.description).toMatch(/^1\.67\.0/);
+    expect(op.description).toContain('max(max `flushS`, max `stopWatchS`)');
+  });
+
   it("documents the drain's wanted list, report events and EXACTLY the release refusals (1.67.0)", () => {
     const d = doc();
     const inv =

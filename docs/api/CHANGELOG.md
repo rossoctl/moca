@@ -66,6 +66,17 @@ design §6.5). Additive:
   orphaned and drained (its host gone silent, or lost by its report) is orphaned: `until` is the
   crash takeover's, and `draining` is absent. The code stays `host_unavailable`, so a client that
   waits on it waits on a drain too.
+- The inventory's `fence.stopWatchS`, `T_watch`: how long after a shared worker stops (`SIGSTOP`,
+  `ptrace`, a frozen cgroup) the host's stopped-worker watch (`sbx-shared-watch.service`) has
+  killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 2 (12 s at the
+  default). The agent sends it only while the watch runs with a fresh heartbeat. `T_fence`'s
+  workers' side takes it beside `flushS`: max(max `sessionAutocloseS` + max `freezeS`, max
+  `detectS` + max `fsyncS` + max `selfFenceS` + max(max `flushS`, max `stopWatchS`)) +
+  `SH_FAILOVER_MARGIN_SECONDS`, which changes no number (336 s at the defaults, 220 s at the target
+  `sessionAutocloseS` 60, 195 s with the relay's liveness frame). A shared host whose report lacks
+  it lacks a term: every build that would fail over is `stuck: incomplete` until every shared host
+  reports it, so upgrade the hosts' bundle (every shared worker restarted, and the watch unit
+  installed) before the control plane.
 - New lease end reason `host_drained`, on the sandbox wire (`LeaseEvent.reason`, a string, no proto
   or OpenAPI change): the worker's maintenance drain ended the lease after the guest's sync and the
   host's fsync of the workspace both returned, so every file is kept. `mocactl sbx` and its MCP

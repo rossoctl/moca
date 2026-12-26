@@ -26,7 +26,7 @@ afterAll(async () => void client.destroy());
 
 /**
  * The defaults: Ceph's autoclose 300 and timeout 60, the worker's detect 40, fsync 30, self 60,
- * flush 60 and freeze 6.
+ * flush 60 and freeze 6, and the host's stopped-worker watch 12 (plan 4c D11).
  */
 const DEFAULTS: Required<FenceReport> = {
   sessionTimeoutS: 60,
@@ -37,6 +37,7 @@ const DEFAULTS: Required<FenceReport> = {
   detectS: 40,
   flushS: 60,
   freezeS: 6,
+  stopWatchS: 12,
 };
 /** A shared host per fence block given, an unshared one (no block) per undefined. */
 const recs = (...fences: (FenceReport | undefined)[]): HostRecords => ({
@@ -95,6 +96,43 @@ describe('fenceOf (host failover §6.4)', () => {
     const { freezeS: _f, ...old } = DEFAULTS;
     expect(fenceOf(recs(DEFAULTS, old), 30)).toEqual({ ok: false, reason: 'incomplete' });
     expect(fenceOf(recs(old), 30)).toEqual({ ok: false, reason: 'incomplete' });
+  });
+
+  it("takes max(flushS, stopWatchS) on the workers' side, never their sum (plan 4c D11)", () => {
+    // A watch within T_flush changes nothing: 336, 220 at the target T_ceph 60, 195 with the frame.
+    const target = { ...DEFAULTS, sessionAutocloseS: 60 };
+    expect(fenceOf(recs(DEFAULTS, { ...DEFAULTS, stopWatchS: 60 }), 30)).toEqual({
+      ok: true,
+      fenceS: 336,
+    });
+    expect(fenceOf(recs(target), 30)).toEqual({ ok: true, fenceS: 220 });
+    expect(fenceOf(recs({ ...target, detectS: 15 }), 30)).toEqual({ ok: true, fenceS: 195 });
+    // A watch past T_flush: 40 + 30 + 60 + 70 = 200, under the default Ceph side's 306...
+    expect(fenceOf(recs({ ...DEFAULTS, stopWatchS: 70 }), 30)).toEqual({ ok: true, fenceS: 336 });
+    // ...and over the target's 66: max(66, 200) + 30 = 230 (a sum would give 260 + 30).
+    expect(fenceOf(recs({ ...target, stopWatchS: 70 }), 30)).toEqual({ ok: true, fenceS: 230 });
+  });
+
+  it('takes the largest stopWatchS over the hosts, and the largest flushS beside it', () => {
+    const target = { ...DEFAULTS, sessionAutocloseS: 60 };
+    expect(
+      fenceOf(recs(target, { ...target, stopWatchS: 70 }, { ...target, stopWatchS: 30 }), 30),
+    ).toEqual({ ok: true, fenceS: 230 });
+    // Per term: one host's flush 80 beats another's watch 70: 40 + 30 + 60 + 80 = 210.
+    expect(
+      fenceOf(recs({ ...target, stopWatchS: 70 }, { ...target, flushS: 80, stopWatchS: 2 }), 30),
+    ).toEqual({ ok: true, fenceS: 240 });
+  });
+
+  it('incomplete when any counted host lacks stopWatchS (no watch, or its heartbeat stale): no failover anywhere', () => {
+    const { stopWatchS: _w, ...noWatch } = DEFAULTS;
+    expect(fenceOf(recs(DEFAULTS, noWatch), 30)).toEqual({ ok: false, reason: 'incomplete' });
+    expect(fenceOf(recs(noWatch), 30)).toEqual({ ok: false, reason: 'incomplete' });
+    // A watch bound past every other term still cannot stand in for a missing one.
+    expect(fenceOf(recs({ ...DEFAULTS, stopWatchS: 500 }, noWatch), 30)).toEqual({
+      ok: false,
+      reason: 'incomplete',
+    });
   });
 
   it('the worker side wins when it is larger, fsync counted in it', () => {
@@ -340,6 +378,23 @@ describe('RedisHostFenceStore', () => {
       fence: { flushS: 60 },
     });
     await client.hDel('sbx:host-fence', field);
+  });
+
+  it('reads a record stored before stopWatchS existed (a plan-4b agent), and it fails closed', async () => {
+    const { key, store, done } = isolated();
+    const { stopWatchS: _w, ...old } = DEFAULTS;
+    const sharedRoot = { state: 'ok', since: 1 };
+    await client.hSet(key, 'old', JSON.stringify({ at: 1, shared: true, fence: old, sharedRoot }));
+    await client.hSet(
+      key,
+      'new',
+      JSON.stringify({ at: 1, shared: true, fence: DEFAULTS, sharedRoot }),
+    );
+    const read = await store.all();
+    expect(read.records.get('old')).toEqual({ at: 1, shared: true, fence: old, sharedRoot });
+    expect(read.malformed).toEqual([]);
+    expect(fenceOf(read, 30)).toEqual({ ok: false, reason: 'incomplete' });
+    await done();
   });
 
   it('reads a record stored before sharedRoot and freezeS existed, and it fails closed', async () => {
