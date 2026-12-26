@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CpError } from '@moca/control-plane';
 import { claimTurn, deadLetterTurn, type TurnClaimDeps } from '../src/turn-claim.js';
+import { ClaimWaitError } from '@moca/harness/leaf-job-runner';
 
 const SID = 'c0ffee00-0000-4000-8000-000000000001';
 const TURN = 't-11111111-2222-4333-8444-555555555555';
@@ -357,5 +358,51 @@ describe('deadLetterTurn', () => {
       ttlSeconds: 60,
     });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+// The control plane's wait (host failover plan 5, Task 8 re-review): a 503 host_unavailable (its
+// worker migrating, or its build drained) is a ClaimWaitError the job runner hands back unpenalised,
+// with the Retry-After it named; any other 503 stays a charged credential_unavailable.
+describe('claimTurn on a 503 host_unavailable', () => {
+  function reply503(body: unknown, retryAfter?: string) {
+    return vi.fn(async () => ({
+      status: 503,
+      headers: {
+        get: (n: string) => (n.toLowerCase() === 'retry-after' ? (retryAfter ?? null) : null),
+      },
+      text: async () => JSON.stringify(body),
+    })) as never;
+  }
+
+  it('throws ClaimWaitError with the Retry-After, and marks nothing running', async () => {
+    const fetchImpl = reply503(
+      { error: 'host_unavailable', migrating: true, until: 1_757_000_240 },
+      '5',
+    );
+    const e = await claimTurn(TURN, 3, deps({ fetchImpl })).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ClaimWaitError);
+    expect((e as ClaimWaitError).retryAfterS).toBe(5);
+    expect(markRunning).not.toHaveBeenCalled();
+  });
+
+  it('a draining build waits too; without a Retry-After the wait names none', async () => {
+    const e = await claimTurn(
+      TURN,
+      1,
+      deps({ fetchImpl: reply503({ error: 'host_unavailable', draining: true }) }),
+    ).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ClaimWaitError);
+    expect((e as ClaimWaitError).retryAfterS).toBeUndefined();
+  });
+
+  it('another 503 is still credential_unavailable (charged)', async () => {
+    const e = await claimTurn(
+      TURN,
+      1,
+      deps({ fetchImpl: reply503({ error: 'redis_unavailable' }) }),
+    ).catch((x: unknown) => x);
+    expect(e).not.toBeInstanceOf(ClaimWaitError);
+    expect(e).toMatchObject({ code: 'credential_unavailable' });
   });
 });

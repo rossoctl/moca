@@ -77,6 +77,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   The sessions repinned at `done` include those the build index never listed (made before it, or
   before a template store, with no build but the old template). A create on a done migration's
   old build whose target is no longer registered is `409 template_unavailable`.
+  The data plane passes an interactive turn's `503 host_unavailable` through with its wait
+  fields and Retry-After, and hands a queued turn's refused claim back without charging an
+  attempt (for up to two hours).
 
 ## 1.67.0
 

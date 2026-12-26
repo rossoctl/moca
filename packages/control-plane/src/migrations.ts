@@ -424,8 +424,11 @@ export function migratingError(m: Migration, head: string, nowS: number): CpErro
 
 /**
  * A session's exchange refused while its build or key is migrating (review M1), or null: a
- * retryable `503 host_unavailable` with `migrating`, which the data plane waits out as any 503
- * of the exchange (the turn stays pending). From memory, before any read the exchange makes.
+ * `503 host_unavailable` with `migrating`, `until` and Retry-After, from memory, before any read the
+ * exchange makes. The data plane (packages/server) passes it through an interactive turn as its own
+ * 503 with those fields and that Retry-After (turn-auth.ts), for the client to wait and send again;
+ * a queued turn's claim refused so is handed back unrun with its attempt refunded (turn-claim.ts
+ * ClaimWaitError, the job runner's hand-back), for up to two hours before it is charged again.
  */
 export function sessionMigrationRefusal(
   store: MigrationStore | undefined,

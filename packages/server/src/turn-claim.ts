@@ -1,9 +1,9 @@
 import { CpError, isTerminalState, type TurnState, type TurnStore } from '@moca/control-plane';
-import type { ClaimedTurn } from '@moca/harness/leaf-job-runner';
+import { ClaimWaitError, type ClaimedTurn } from '@moca/harness/leaf-job-runner';
 import type { LeafEnvelope } from '@moca/harness/run-leaf';
 import { toResultRecord, writeResult, type RedisLike } from '@moca/harness/leaf-result-store';
 import { buildConfig } from './server.js';
-import { templateAuth, validateExchangeBody, type TurnAuth } from './turn-auth.js';
+import { templateAuth, validateExchangeBody, waitOf, type TurnAuth } from './turn-auth.js';
 
 export interface TurnClaimDeps {
   controlPlaneUrl: string;
@@ -61,7 +61,9 @@ function positive(v: unknown, what: string): number | undefined {
  * `null` acks the entry, a throw leaves it pending for another worker.
  *
  * Known limit (M1): because a throw leaves the entry pending, a control-plane outage lasting longer
- * than `maxAttempts` reclaim cycles (3 x 90 s) dead-letters queued turns as `lost`. Both numbers are
+ * than `maxAttempts` reclaim cycles (3 x 90 s) dead-letters queued turns as `lost`. A `503
+ * host_unavailable` (a migrating worker, a drained build) is a wait, not an outage: it throws
+ * ClaimWaitError, which hands the entry back unpenalised up to CLAIM_WAIT_CEILING_MS. Both numbers are
  * §6.2 fixed constants and §9.2 allows one operator knob, which SH_ASYNC_DRAIN spends. A `lost` turn
  * is visible on the record and counted; resubmission is the owner's.
  */
@@ -71,7 +73,11 @@ export async function claimTurn(
   deps: TurnClaimDeps,
 ): Promise<ClaimedTurn | null> {
   const fetchImpl = deps.fetchImpl ?? fetch;
-  let res: { status: number; text(): Promise<string> };
+  let res: {
+    status: number;
+    headers?: { get(name: string): string | null };
+    text(): Promise<string>;
+  };
   try {
     res = (await fetchImpl(`${deps.controlPlaneUrl}/internal/turn-credentials`, {
       method: 'POST',
@@ -80,7 +86,7 @@ export async function claimTurn(
         Authorization: `Bearer ${deps.exchangeToken}`,
       },
       body: JSON.stringify({ turnId }),
-    })) as unknown as { status: number; text(): Promise<string> };
+    })) as unknown as typeof res;
   } catch {
     // Same rule as the session exchange: an unreachable control plane fails the claim and never
     // falls back to the environment (MU1 §9.2).
@@ -101,6 +107,14 @@ export async function claimTurn(
     // The turn itself is unrunnable: ack it. Anything else -- a 500 or a 503 -- is this CALL
     // failing, so the entry stays pending.
     if (NOT_CLAIMABLE.has(code)) return null;
+    // A wait, not a failure (host failover plan 5, Task 8 re-review): the session's worker is being
+    // migrated, or its build drained. The job runner hands the entry back with its attempt refunded
+    // (ClaimWaitError), so a migration does not dead-letter a queued turn.
+    if (code === 'host_unavailable')
+      throw new ClaimWaitError(
+        typeof body.message === 'string' ? body.message : 'the control plane asks to wait',
+        waitOf(body, res.headers).retryAfterS,
+      );
     throw new CpError('credential_unavailable', `control plane returned ${res.status}`);
   }
 

@@ -299,6 +299,32 @@ function entryAgeMs(entryId: string): number {
   return Number.isFinite(enqueuedMs) ? Math.max(0, Date.now() - enqueuedMs) : 0;
 }
 
+/**
+ * A claim the control plane refused with a wait, not a failure: `503 host_unavailable` while the
+ * session's worker is migrated to a store build or its build drained off a host (host failover plan
+ * 5, Task 8 re-review). `claimTurn` throws it; the runner hands the entry back with its attempt
+ * refunded, as a fairness hand-back is, so a migration does not spend a queued turn's three
+ * deliveries. `retryAfterS` is the control plane's Retry-After, for the log: the hand-back's own
+ * `minIdleMs` is the longer wait.
+ */
+export class ClaimWaitError extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterS?: number,
+  ) {
+    super(message);
+    this.name = 'ClaimWaitError';
+  }
+}
+
+/**
+ * How long an entry may be handed back for a ClaimWaitError before its claims are charged again:
+ * two hours, past a migration's worst case (its grace of up to an hour, the 180 s close bound and
+ * the agent's move budget of up to 1800 s by default) with room to spare. Past it the wait is
+ * treated as any failed claim, so an entry whose wait never ends is still dead-lettered.
+ */
+export const CLAIM_WAIT_CEILING_MS = 7_200_000;
+
 /** The no-cap answer, so a caller without `admitOwner` takes exactly the admitted path. */
 const noRelease = () => {};
 
@@ -328,7 +354,29 @@ async function runClaimedEntry(deps: LeafJobDeps, claimed: ClaimedEntry): Promis
   const setTimer = deps.setTimer ?? ((fn, ms) => setInterval(fn, ms));
   const clearTimer = deps.clearTimer ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>));
 
-  const turn = await deps.claimTurn(claimed.turnId, claimed.deliveryCount);
+  let turn: ClaimedTurn | null;
+  try {
+    turn = await deps.claimTurn(claimed.turnId, claimed.deliveryCount);
+  } catch (err) {
+    // A wait, within its ceiling: handed back unrun and at no cost to its attempt budget, as a
+    // fairness hand-back is. Anything else, or past the ceiling, is charged: rethrown, the entry left
+    // pending for the reclaim.
+    if (!(err instanceof ClaimWaitError) || entryAgeMs(claimed.entryId) >= CLAIM_WAIT_CEILING_MS)
+      throw err;
+    try {
+      await deps.queue.defer(claimed.entryId, deps.consumerId, claimed.deliveryCount - 1);
+    } catch (deferErr) {
+      log(
+        `[async] hand-back failed for entry ${claimed.entryId} (turn ${claimed.turnId}): ${
+          deferErr instanceof Error ? deferErr.message : String(deferErr)
+        }; it returns on the reclaim path with this delivery charged`,
+      );
+    }
+    log(
+      `[async] turn ${claimed.turnId} waits: ${err.message}${err.retryAfterS !== undefined ? ` (retry after ${err.retryAfterS} s)` : ''}`,
+    );
+    return { kind: 'deferred', turnId: claimed.turnId, reclaimed: claimed.reclaimed };
+  }
   if (!turn) {
     await deps.queue.ack(claimed.entryId);
     return { kind: 'refused', turnId: claimed.turnId, reclaimed: claimed.reclaimed };
