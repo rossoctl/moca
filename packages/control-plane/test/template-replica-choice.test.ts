@@ -442,6 +442,43 @@ describe('a create chooses a member of the set (plan 5, D6)', () => {
     expect(e!.message).toContain(`build ${H1}'s host is unavailable; another host is due`);
   });
 
+  it('every member refused: a silent host ranks with stuck, after a drain (controller ruling)', async () => {
+    const { d } = await world();
+    // Replica 0 (named) only on a host silent past HOST_SILENT_S, still listed; replica 1 drains.
+    d.now = () => NOW_MS + (HOST_SILENT_S + 1) * 1000;
+    await inventory(d, 'host-b', [H0, H1]);
+    d.failover!.set(H1, drain(NOW_MS + 600_000, 'host-b'));
+    for (const raw of [rawFor(0), rawFor(1)]) {
+      const e = await refusal(create(d, raw));
+      expect(e).toMatchObject({ code: 'host_unavailable', retryAfterS: DRAIN_RETRY_S });
+      expect(e!.message).toContain(`build ${H1}'s host is being drained`);
+    }
+  });
+
+  it("every member refused: a draining host's held member ranks before a drain, and serves (controller ruling)", async () => {
+    const { d } = await world();
+    d.hosts!.setDrain('host-a', { graceSeconds: 60, by: admin.sub, since: NOW_MS / 1000 });
+    d.failover!.set(H1, drain(NOW_MS + 600_000, 'host-b'));
+    for (const off of [0, 1]) expect((await builtOn(d, rawFor(1, off))).buildId).toBe(H0);
+  });
+
+  it('a mint on a kept member still starting takes no first-use lease; it answers the wait (controller ruling)', async () => {
+    const { d } = await world();
+    const s = await builtOn(d, rawFor(0));
+    expect(s.buildId).toBe(H0);
+    attached = [];
+    for (let i = 0; i < 3; i++) {
+      const e = await refusal(
+        HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id: s.id }, body: {} }), d),
+      );
+      expect(e!.code).toBe('template_not_active');
+    }
+    expect((await d.templates!.get('default'))!.builds.flatMap((b) => b.leases ?? [])).toEqual([]);
+    expect(
+      (await d.provenance!.chain('template/default')).filter((x) => x.kind === 'activate'),
+    ).toEqual([]);
+  });
+
   it("a member whose record is orphaned while its host still reports, the sweep's state not yet set, is never picked (review S1)", async () => {
     const { d } = await world();
     // Within a restart's first ticks: presence lists the worker, the host reports, no sweep state.

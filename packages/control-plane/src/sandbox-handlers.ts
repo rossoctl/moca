@@ -1238,14 +1238,14 @@ export async function chooseForUse(deps: CpDeps, t: ForUse, key: string): Promis
  * serve (plan 5, D6): 0 when not; else a rank, the more waitable the lower, which picks the member
  * that answers when every member is refused (review S2: a client waits out a drain's move, and may
  * give up on a 409):
- * 1. its pin (its owner, else its builder) is not heard within HOST_SILENT_S (lost, though its
- *    worker may still be listed: the crash path follows; after a restart, a host not reported yet),
- *    or is draining (a drain's move follows), and nothing else refuses it: a create there is
- *    answered as a single build's, and may well be served;
+ * 1. its pin (its owner, else its builder) is draining, and nothing else refuses it: a held build
+ *    there keeps running and serving, so a create there is answered as a single build's;
  * 2. the failover sweep's `drain` state (orphanRefusal's 503 draining), with failover on;
  * 3. its `wait` state, or, with none yet, its ownership record's `orphanAt` (a restart's first
  *    ticks, before the sweep has set a state: review S1), with failover on;
- * 4. its `stuck` state, with failover on;
+ * 4. its `stuck` state, with failover on; or its pin not heard within HOST_SILENT_S (lost, though
+ *    its worker may still be listed; after a restart, a host not reported yet), and nothing else
+ *    refuses it: that host may be dead, so it never answers before a drain's move;
  * 5. it reads `unavailable`: its worker won't start (goneOf's template_unavailable), its pin does
  *    not hold it, or no room is left for it (template_not_active with no start coming).
  * Task 8 adds an open migration's target that is not done.
@@ -1266,7 +1266,8 @@ function replicaRefusal(
   const pin = facts.pins?.get(b.buildId);
   if (pin !== undefined) {
     const host = facts.hosts.find((h) => h.id === pin);
-    if (!host || facts.nowS - (host.at ?? 0) > HOST_SILENT_S || host.draining === true) return 1;
+    if (!host || facts.nowS - (host.at ?? 0) > HOST_SILENT_S) return 4;
+    if (host.draining === true) return 1;
   }
   return 0;
 }
@@ -3222,6 +3223,7 @@ function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs
  * the wait (no renewal, no record). A build no fresh host holds (`not_held`, right after a build,
  * until the next inventory lists the snapshot) is a wait too, with no lease taken: none could be
  * placed yet. Presence unreadable: unattachedBuild returns null, and the mint goes on as today.
+ * A kept-active build (plan 5, D5) is a wait with no lease taken: it is wanted with none.
  */
 async function waitForWorker(
   deps: CpDeps,
@@ -3230,13 +3232,10 @@ async function waitForWorker(
   nowS: number,
 ): Promise<void> {
   let facts = await readinessFacts(deps);
-  let now = readinessOf(
-    t.build,
-    facts.nowS,
-    facts.placement,
-    facts.attached,
-    keptActive(t.doc).has(t.build.buildId),
-  );
+  // A kept-active build (plan 5, D5) is wanted with no lease: the mint only waits on its start, as
+  // requireActive's create does, and takes none.
+  const kept = keptActive(t.doc).has(t.build.buildId);
+  let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached, kept);
   // A worker asked to make room still reads active (it is attached and in `run`) until it
   // detaches: a wait, for the start that follows (unattachedBuild).
   if (t.asked && now === 'active') now = 'activating';
@@ -3249,7 +3248,7 @@ async function waitForWorker(
     facts.placement !== null &&
     heldBy(facts.hosts, t.build.buildId, facts.pins?.get(t.build.buildId)).length === 0;
   let started = false;
-  if (!leased && !notHeld) {
+  if (!leased && !notHeld && !kept) {
     await takeLease(deps, p, t.doc, t.build, undefined, 'first_use');
     // Placed, or kept waiting for room: its start line is read after the lease (§6.5).
     now = 'activating';
