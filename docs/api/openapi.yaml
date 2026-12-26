@@ -1867,7 +1867,14 @@ components:
           type: [integer, 'null']
           description: "the takeover time, or the drained move's due time"
         waitRemainingS: { type: [integer, 'null'] }
-        to: { type: [string, 'null'], description: the move target as decided now }
+        to:
+          type: [string, 'null']
+          description: |
+            the move target as decided now. For a drained build, provisional: the `released`
+            report is decided again from the ownership records then, and the targets are ranked by
+            the build's replica siblings each owns (plan 5 D4), so with more replicas of one set
+            than free targets which replica goes where can follow the order the reports come in
+            (how many go to each target does not)
         stuck:
           type: [string, 'null']
           enum:

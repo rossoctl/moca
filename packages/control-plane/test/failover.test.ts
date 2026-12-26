@@ -2174,9 +2174,10 @@ describe('anti-affinity: a replica moves to a host that owns none of its sibling
       ).toEqual({ [RID(0)]: 'host-b', [RID(1)]: 'host-d', [RID(2)]: 'host-e' });
     });
 
-    it("a waiting replica's target counts too, so the view's targets and the sweep's moves agree", () => {
-      // RID(1) moves off host-a to host-b this pass; RID(0) is on host-a too and waits (just marked),
-      // so its target is the view's: host-c, though host-b runs less.
+    it('the units moving this tick choose first, then the waiting ones, whose targets count too', () => {
+      // Review S1: RID(1) moves off host-a this tick; RID(0), on host-a too, waits (just marked). A
+      // wait must not keep the better host from a move: RID(1) takes host-b, and RID(0)'s target (the
+      // view's, and where it goes once the wait is over) is host-c, though RID(0) comes first by id.
       const owners = ownedBy(['host-a', 'host-a']);
       owners.set(RID(1), { ...owners.get(RID(1))!, ...orphaned });
       const i = input({
@@ -2186,11 +2187,42 @@ describe('anti-affinity: a replica moves to a host that owns none of its sibling
       });
       i.owners = owners;
       const plan = orphanPlan(i);
-      // RID(0)'s unit comes first by worker id: it takes host-b, and RID(1) goes to host-c.
-      expect(plan.targets.get(RID(0))).toBe('host-b');
+      expect(plan.targets.get(RID(0))).toBe('host-c');
+      expect(plan.targets.get(RID(1))).toBe('host-b');
+      expect(plan.decisions.filter((d) => d.kind === 'move')).toEqual([
+        expect.objectContaining({ buildId: RID(1), to: 'host-b' }),
+      ]);
+    });
+
+    it('a ready replica is never sent to its sibling by a waiting one (review S1, two lost hosts)', () => {
+      // RID(0) on host-a just marked (waits); RID(1) on host-e orphaned T_fence ago (ready); RID(2)
+      // owned by host-b. host-b and host-c tie on running: RID(1) moves to host-c, which owns no
+      // sibling, and the waiting RID(0) is shown going to host-b (one sibling on each, then by id).
+      const owners = new Map<string, BuildOwner>([
+        [RID(0), { host: 'host-a', epoch: 1, liveV: LIVE_V }],
+        [RID(1), { host: 'host-e', epoch: 1, liveV: LIVE_V, ...orphaned }],
+        [RID(2), { host: 'host-b', epoch: 1, liveV: LIVE_V }],
+      ]);
+      const i = input({
+        docs: [setDoc(3)],
+        records: {
+          'host-a': shared(NOW_S - 61),
+          'host-e': shared(NOW_S - 61),
+          'host-b': shared(NOW_S),
+          'host-c': shared(NOW_S),
+        },
+        live: lives({ 'host-b': 0, 'host-c': 0 }),
+      });
+      i.owners = owners;
+      const plan = orphanPlan(i);
       expect(plan.decisions.filter((d) => d.kind === 'move')).toEqual([
         expect.objectContaining({ buildId: RID(1), to: 'host-c' }),
       ]);
+      expect(plan.decisions).toContainEqual(
+        expect.objectContaining({ kind: 'wait', buildId: RID(0) }),
+      );
+      expect(plan.targets.get(RID(1))).toBe('host-c');
+      expect(plan.targets.get(RID(0))).toBe('host-b');
     });
 
     it('the only target owns a sibling: the move still goes through (a preference, never a hold)', () => {
@@ -2298,6 +2330,31 @@ describe('anti-affinity: a replica moves to a host that owns none of its sibling
       }
     });
 
+    it('three replicas over two targets: each order of reports gives the same split, two and one (review S2)', () => {
+      // A release's `to` is provisional: each `released` decides again from the records as they are
+      // then, so with more replicas than free targets which replica lands where can follow the
+      // reports' order. The split cannot: two on one target, one on the other.
+      const orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+      ];
+      for (const order of orders) {
+        const owners = ownedBy(['host-a', 'host-a', 'host-a'], mark);
+        const i = dIn(owners, { 'host-b': 0, 'host-c': 3 });
+        for (const k of order) {
+          const to = tos(drainDecisions(i))[RID(k)]!;
+          expect(['host-b', 'host-c']).toContain(to);
+          owners.set(RID(k), { host: to, epoch: 2 });
+        }
+        const on = (h: string) => [0, 1, 2].filter((k) => owners.get(RID(k))!.host === h).length;
+        expect([on('host-b'), on('host-c')].sort()).toEqual([1, 2]);
+      }
+    });
+
     it('two hosts: the replica goes to the one that owns its sibling, released, not held', () => {
       const owners = ownedBy(['host-a', 'host-b'], mark);
       expect(drainDecisions(dIn(owners, { 'host-b': 0 }, [setDoc(2)]))).toEqual([
@@ -2373,6 +2430,25 @@ describe('anti-affinity: a replica moves to a host that owns none of its sibling
         ['host-b', 2],
         ['host-d', 1],
       ]),
+    );
+    // Two templates with the same inputs: two sets, so another template's replicas are no siblings.
+    const OID = (k: number) => `sha256:${'e'.repeat(63)}${k}`;
+    const other: TemplateDoc = {
+      ...setDoc(0),
+      id: 'other',
+      builds: [0, 1].map((k) => ({
+        ...replica(k),
+        buildId: OID(k),
+        worker: workerIdOf('other', RHANDLE(k)),
+      })),
+    };
+    const both = new Map([
+      ...ownedBy(['host-a', 'host-b']),
+      [OID(0), { host: 'host-c', epoch: 1 }],
+      [OID(1), { host: 'host-c', epoch: 1 }],
+    ]);
+    expect(siblingsOwned([RID(0)], both, [setDoc(2), other], new Map())).toEqual(
+      new Map([['host-b', 1]]),
     );
     // Two members carrying one worker (fixture only: D2 gives each its own) are one sibling unit.
     const twinned = setDoc(4);

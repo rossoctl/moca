@@ -534,16 +534,34 @@ export function orphanPlan(i: {
       const u = unitOf(buildId);
       members.set(u, [...(members.get(u) ?? []), buildId]);
     }
-  // Each unit's target, the best of the targets its builds all have: units in id order, each ranked
-  // by its replica siblings (plan 5 D4, siblingsOwned), counting the targets of the units before it
-  // in this pass, so replicas lost together go to different hosts when they can. A waiting unit's
-  // target counts too: it is the view's, and where its move goes once the wait is over.
+  const byUnit = new Map<string, typeof pending>();
+  for (const p of pending) {
+    const u = unitOf(p.buildId);
+    byUnit.set(u, [...(byUnit.get(u) ?? []), p]);
+  }
+  // A unit is ready when every build it carries is pending and each one's wait is over (none just
+  // marked): with a target, it moves this tick.
+  const readyOf = (u: string) => {
+    const ps = byUnit.get(u);
+    return (
+      ps !== undefined &&
+      members.get(u)!.length === ps.length &&
+      ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until)
+    );
+  };
+  // Each unit's target, the best of the targets its builds all have, ranked by its replica siblings
+  // (plan 5 D4, siblingsOwned), counting the targets of the units chosen before it in this pass, so
+  // replicas lost together go to different hosts when they can. The units that move this tick
+  // choose first, in id order, then the waiting ones (review S1: a wait must not keep the better
+  // host from a move, which is for good); a waiting unit's target counts too: it is the view's, and
+  // where its move goes once the wait is over, unless a later pass decides otherwise.
   // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
   const foundBy = new Map<string, string[]>();
   for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
+  const sorted = [...foundBy.keys()].sort();
   const decided = new Map<string, string>();
   const chosen = new Map<string, string | null>();
-  for (const u of [...foundBy.keys()].sort()) {
+  for (const u of [...sorted.filter(readyOf), ...sorted.filter((u) => !readyOf(u))]) {
     const ids = foundBy.get(u)!;
     const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
     let common = blocked ? [] : found.get(ids[0]!)!;
@@ -552,18 +570,12 @@ export function orphanPlan(i: {
     chosen.set(u, to);
     if (to !== null) for (const id of members.get(u)!) decided.set(id, to);
   }
-  const byUnit = new Map<string, typeof pending>();
-  for (const p of pending) {
-    const u = unitOf(p.buildId);
-    byUnit.set(u, [...(byUnit.get(u) ?? []), p]);
-  }
   for (const [u, ps] of byUnit) {
     const all = members.get(u)!;
     const held = all.map((id) => stuckOf.get(id)).find((r) => r !== undefined);
     // Not held: every member's targets were found (one with none is stuck), so the unit's is chosen.
     const to = chosen.get(u) ?? null;
-    const ready =
-      all.length === ps.length && ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until);
+    const ready = readyOf(u);
     const until = Math.max(...ps.map((p) => p.until));
     for (const p of ps)
       out[p.at] =
@@ -638,7 +650,8 @@ export type ReleaseRefusal = (typeof RELEASE_REFUSALS)[number];
 export type DrainDecision =
   /**
    * Released: the agent drains `worker` and reports `released` at `epoch`, the record's owner epoch
-   * as read; `to` is the target as decided now (the handler decides again on the report), the same
+   * as read; `to` is the target as decided now, provisional (the handler decides again on the
+   * report, from the records then, so a replica set's spread can put it elsewhere), the same
    * for every build of `worker`;
    * `graceS` and `since` (epoch s) are the drain's.
    */
@@ -746,8 +759,10 @@ export function drainDecisions(i: {
   // to one host: the best of the targets they all have, in targetsOf's order; none in common, all
   // held. Workers in id order, each ranked by its replica siblings (plan 5 D4, siblingsOwned),
   // counting the releases decided before it, so a host's replicas go to different hosts when they
-  // can. Each `released` report decides again from the records as they are then: a sibling released
-  // already counts where its record now names, which is where this pass sent it.
+  // can. A release's `to` is provisional: each `released` report decides again from the records as
+  // they are then, a sibling released already counted where its record now names. With no more of
+  // a set's replicas than free targets that is where this pass sent it; with more, which replica
+  // lands where can follow the reports' order (review S2), but the split over the targets cannot.
   const common = new Map<string, string[]>();
   const unitOf = new Map<string, string[]>();
   for (const x of kept)
