@@ -24,12 +24,16 @@ that shipped it ("The data plane's twin … goes to"):
 
 The default template as replica builds (host failover plan 5, design §5). Additive:
 
-- `replicas: {n, hosts?}` on `POST /v1/templates/{id}/builds` and `POST /v1/templates` (an
-  existing id): an admin makes a built-in or system-wide template's build as a replica set of `n`
-  (1 to 8) builds of the same inputs, each with its own handle and worker, and with `hosts` the
-  template host to build each on. Anyone else is refused `403 forbidden`, a personal template (a
-  new id included) `400 invalid_request`. Each index is reused on its own, so a larger `n` queues
-  only the missing replicas; the answer lists them all in `replicas`.
+- `replicas: {n, hosts?}` on `POST /v1/templates/{id}/builds`: an admin makes a built-in or
+  system-wide template's build as a replica set of `n` (1 to 8) builds of the same inputs, each
+  with its own handle and worker, and with `hosts` the template host to build each on.
+  `POST /v1/templates` takes it only for an id the caller owns or is creating (a system-wide
+  template of the admin's); a built-in template such as `default` uses `/{id}/builds`. Anyone but
+  an admin is refused `403 forbidden`; a personal template (a new id included), or a deployment
+  without worker tokens (`SH_WORKER_TOKENS`, whose replicas of one image would share one worker),
+  `400 invalid_request`. Each index is reused on its own, so a larger `n` queues only the missing
+  replicas; the answer lists them all in `replicas`. A create that finds no build handle naming a
+  worker of its own in 8 draws is `500 internal_error` and writes nothing (retry it).
 - `replica` on `TemplateBuild`: a build's index in its replica set.
 
 ## 1.67.0

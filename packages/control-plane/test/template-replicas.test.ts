@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
-import { unitsOf } from '../src/failover.js';
+import { HOST_SILENT_S, unitsOf } from '../src/failover.js';
 import { HostRegistry, workerIdOf } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import { REPLICAS_MAX, replicaSet } from '../src/sandbox-handlers.js';
 import { FileTemplateCatalog, type TemplateBuild } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
-import { DEFAULT_POLICY } from '../src/template-policy.js';
+import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
 import { admin, alice, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
@@ -20,7 +20,7 @@ const SAMPLE = JSON.parse(readFileSync(join(EX, 'default.json'), 'utf8')) as Rec
   unknown
 >;
 const { id: _id, image: IMAGE, schema: _s, ...SPEC } = SAMPLE;
-const HOSTS = ['host-a', 'host-b', 'host-c'];
+const HOSTS = ['host-a', 'host-b', 'host-c', 'host-d'];
 const NOW_S = NOW_MS / 1000;
 const DECLARED = [
   {
@@ -41,11 +41,17 @@ const LIMITS = {
   shared: true,
 };
 
+// With worker tokens on, a subject needs a memory allowance to make templates of its own.
+const POLICY: Policy = { ...DEFAULT_POLICY, quota: { ...DEFAULT_POLICY.quota, memoryMib: 4096 } };
+
 let seq = 0;
 /** Distinct in the first 12 hex, so each handle names its own worker (workerIdOf). */
 const nextId = () => `${(++seq).toString(16).padStart(12, '0')}${'0'.repeat(20)}`;
 
-function world(ids: () => string = nextId): { d: TestDeps; hosts: HostRegistry } {
+function world(
+  ids: () => string = nextId,
+  { workerTokens = true, policy = POLICY }: { workerTokens?: boolean; policy?: Policy } = {},
+): { d: TestDeps; hosts: HostRegistry } {
   const dir = mkdtempSync(join(tmpdir(), 'cp-replicas-'));
   const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
   const hosts = new HostRegistry();
@@ -58,9 +64,10 @@ function world(ids: () => string = nextId): { d: TestDeps; hosts: HostRegistry }
     config: {
       routeProfile: 'sandbox',
       templateHosts: HOSTS.map((id) => ({ id, token: 'e'.repeat(64) })),
+      workerTokens,
     },
   });
-  void d.policy!.set(DEFAULT_POLICY, admin.sub);
+  void d.policy!.set(policy, admin.sub);
   return { d, hosts };
 }
 
@@ -296,7 +303,15 @@ describe('replica builds (host failover plan 5, D2)', () => {
 
   it('with no hosts: the fresh agent-install shared hosts owning fewest of its builds, then by id', async () => {
     const { d, hosts } = world();
-    // host-a owns one build of the template; host-b is not shared.
+    // host-a owns one build of the template; host-b is not shared; host-d installs no workers
+    // itself; host-0 is no template host of the deployment.
+    hosts.set('host-0', { at: NOW_S, holds: {}, running: [], limits: LIMITS });
+    hosts.set('host-d', {
+      at: NOW_S,
+      holds: {},
+      running: [],
+      limits: { ...LIMITS, agentInstall: false },
+    });
     hosts.set('host-a', { at: NOW_S, holds: {}, running: [], limits: LIMITS });
     hosts.set('host-b', {
       at: NOW_S,
@@ -316,7 +331,13 @@ describe('replica builds (host failover plan 5, D2)', () => {
     const w = world();
     for (const h of ['host-c', 'host-b', 'host-a'])
       w.hosts.set(h, { at: NOW_S, holds: {}, running: [], limits: LIMITS });
-    w.hosts.set('host-a', { at: NOW_S - 10_000, holds: {}, running: [], limits: LIMITS });
+    // Fresh for HOST_STALE_S, but silent past HOST_SILENT_S: the claim would not give it its replica.
+    w.hosts.set('host-a', {
+      at: NOW_S - HOST_SILENT_S - 1,
+      holds: {},
+      running: [],
+      limits: LIMITS,
+    });
     await build(w.d, { replicas: { n: 2 } });
     expect((await replicas(w.d)).map((b) => b.claimHost)).toEqual(['host-b', 'host-c']);
   });
@@ -350,5 +371,148 @@ describe('replica builds (host failover plan 5, D2)', () => {
     expect(replicaSet(t, by(other.handle!)).map((x) => x.handle)).toEqual([other.handle]);
     const plain = t.builds.find((x) => x.request && x.replica === undefined)! as TemplateBuild;
     expect(replicaSet(t, plain)).toEqual([plain]);
+  });
+
+  it("makes replicas of a system-wide template that has an owner, charged to that owner's queue", async () => {
+    const { d } = world();
+    await HANDLERS.createTemplate!(
+      ctx({
+        principal: alice,
+        body: { id: 'shared', image: IMAGE, spec: { ...SPEC, id: 'shared' } },
+      }),
+      d,
+    );
+    await d.templates!.update!('shared', async (cur) => ({ ...cur!, systemWide: true }));
+    const r = await build(
+      d,
+      { replicas: { n: 2, hosts: ['host-a', 'host-b'] }, spec: { ...SPEC, id: 'shared' } },
+      admin,
+      'shared',
+    );
+    expect(r.status).toBe(202);
+    const t = await doc(d, 'shared');
+    expect(t.owner).toBe(alice.sub);
+    expect(t.builds.filter((b) => b.replica !== undefined).map((b) => b.replica)).toEqual([0, 1]);
+  });
+
+  it('refuses replicas without worker tokens: the replicas of one image would share one worker', async () => {
+    const { d } = world(nextId, { workerTokens: false });
+    const err = await build(d, { replicas: { n: 2 } }).catch(
+      (e) => e as { code: string; message: string },
+    );
+    expect(err).toMatchObject({ code: 'invalid_request' });
+    expect((err as { message: string }).message).toMatch(/worker tokens/);
+    expect(await replicas(d)).toHaveLength(0);
+    // A plain create is as before.
+    expect((await build(d)).status).toBe(202);
+  });
+
+  it('rebuilds a replica no host holds any more as its own index (rebuildOf names that replica)', async () => {
+    const { d, hosts } = world();
+    await build(d, { replicas: { n: 2, hosts: ['host-a', 'host-b'] } });
+    const [r0, r1] = await replicas(d);
+    await register(d, hosts, r0.handle!, 'host-a');
+    await register(d, hosts, r1.handle!, 'host-b');
+    // Neither snapshot is held now, and hosts still report: both indexes are rebuilt.
+    for (const h of ['host-a', 'host-b'])
+      hosts.set(h, { at: NOW_S, holds: {}, running: [], limits: LIMITS });
+    const r = await build(d, { replicas: { n: 2, hosts: ['host-a', 'host-b'] } });
+    expect((r.body as Body).replicas.map((x: Body) => [x.replica, x.status])).toEqual([
+      [0, 'queued'],
+      [1, 'queued'],
+    ]);
+    const queued = (await replicas(d)).filter((b) => b.status === 'queued');
+    expect(queued.map((b) => [b.replica, b.rebuildOf])).toEqual([
+      [0, r0.handle],
+      [1, r1.handle],
+    ]);
+  });
+
+  it('counts every replica queued against the buildsQueued quota, and writes nothing over it', async () => {
+    const policy: Policy = { ...POLICY, quota: { ...POLICY.quota, buildsQueued: 3 } };
+    const { d } = world(nextId, { policy });
+    const err = await build(d, { replicas: { n: 4 } }).catch(
+      (e) => e as { code: string; extra?: { quota?: string } },
+    );
+    expect(err).toMatchObject({ code: 'quota_exceeded', extra: { quota: 'buildsQueued' } });
+    expect(await replicas(d)).toHaveLength(0);
+    expect((await build(d, { replicas: { n: 3 } })).status).toBe(202);
+    expect(await replicas(d)).toHaveLength(3);
+  });
+
+  it("never takes a worker a build records, even one its handle doesn't name", async () => {
+    const draws = [`${'d'.repeat(12)}${'0'.repeat(20)}`, nextId()];
+    const { d } = world(() => draws.shift() ?? nextId());
+    // A registered build whose stored worker is the one the first draw would name; no handle.
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: [
+        {
+          ...cur!.builds[0]!,
+          buildId: `sha256:${'d'.repeat(64)}`,
+          worker: workerIdOf('default', `b-${'d'.repeat(26)}`),
+        } as TemplateBuild,
+        ...cur!.builds,
+      ],
+    }));
+    await build(d, { replicas: { n: 1 } });
+    const [r0] = await replicas(d);
+    expect(workerIdOf('default', r0.handle!)).not.toBe(
+      workerIdOf('default', `b-${'d'.repeat(26)}`),
+    );
+    expect(draws).toHaveLength(0);
+  });
+
+  it('judges the template again in the write: one handed to a subject meanwhile is refused', async () => {
+    const { d } = world();
+    const inner = d.templates!;
+    let handed = false;
+    // The template is handed to alice between the create's read and its write.
+    d.templates = new Proxy(inner, {
+      get(t, k) {
+        if (k === 'update')
+          return async (...args: Parameters<NonNullable<typeof inner.update>>) => {
+            if (!handed && args[0] === 'default') {
+              handed = true;
+              await t.update!('default', async (cur) => ({ ...cur!, owner: alice.sub }));
+            }
+            return t.update!(...args);
+          };
+        const v = (t as unknown as Record<string | symbol, unknown>)[k];
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    const err = await build(d, { replicas: { n: 1 } }).catch(
+      (e) => e as { code: string; message: string },
+    );
+    expect(err).toMatchObject({
+      code: 'invalid_request',
+      message: 'replicas are for a built-in or system-wide template',
+    });
+    expect(handed).toBe(true);
+    expect(await replicas(d)).toHaveLength(0);
+  });
+
+  it('counts a build on its way where it is claimed or to be built when choosing hosts', async () => {
+    const { d, hosts } = world();
+    for (const h of ['host-a', 'host-c'])
+      hosts.set(h, { at: NOW_S, holds: {}, running: [], limits: LIMITS });
+    // A plain build host-a is building.
+    await build(d, { spec: { ...SPEC, description: 'building on a' } });
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((x) =>
+        x.request ? { ...x, status: 'building' as const, claim: { host: 'host-a', at: NOW_S } } : x,
+      ),
+    }));
+    await build(d, { replicas: { n: 1 } });
+    expect((await replicas(d)).map((b) => b.claimHost)).toEqual(['host-c']);
+    // Replica 0, still queued, is to be built on host-a (its claimHost): replica 1 goes to host-c.
+    const w = world();
+    for (const h of ['host-a', 'host-c'])
+      w.hosts.set(h, { at: NOW_S, holds: {}, running: [], limits: LIMITS });
+    await build(w.d, { replicas: { n: 1 } });
+    await build(w.d, { replicas: { n: 2 } });
+    expect((await replicas(w.d)).map((b) => b.claimHost)).toEqual(['host-a', 'host-c']);
   });
 });

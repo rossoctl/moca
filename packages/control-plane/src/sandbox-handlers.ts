@@ -66,6 +66,7 @@ import { planPreemption, type PreemptInputs } from './preemption.js';
 import {
   DEFAULT_FAILOVER_MARGIN_S,
   DRAIN_RETRY_S,
+  HOST_SILENT_S,
   isoOfMs,
   type FailoverState,
 } from './failover.js';
@@ -1310,6 +1311,13 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
   if (b.replicas !== undefined && !isAdmin(p))
     throw new CpError('forbidden', 'replicas are made by an admin');
   const replicas = b.replicas === undefined ? undefined : replicasAsk(deps, b.replicas);
+  // Without worker tokens a store build's worker is installed and named by its host from its image
+  // digest, so N replicas of one image would be one worker: refused, as the deployment is set.
+  if (replicas && deps.config.workerTokens !== true)
+    throw new CpError(
+      'invalid_request',
+      'replicas need worker tokens (SH_WORKER_TOKENS=1): without them the replicas of one image would share one worker',
+    );
   const id = existing ? (ctx.params.id ?? '') : typeof b.id === 'string' ? b.id.toLowerCase() : '';
   const spec = asRecord(b.spec);
   let gateRecordBytes: Buffer | undefined;
@@ -1852,7 +1860,7 @@ function workerOwnHandle(deps: CpDeps, id: string, taken: Set<string>): string {
 
 /**
  * The host each missing replica index is to be built on (plan 5, D2): the asked `hosts[k]`; else
- * the fresh configured template hosts that install workers themselves (`agentInstall`) and mount
+ * the configured template hosts heard within HOST_SILENT_S that install workers themselves (`agentInstall`) and mount
  * the shared filesystem, fewest builds of the template first (a registered build where it is
  * pinned, one on its way where it is to be built), then by id, repeated in that order when fewer
  * than the indexes. None qualifying: no build host, and the claim's own rule decides (Task 2).
@@ -1880,8 +1888,16 @@ function replicaHosts(
     if (host !== undefined) owns.set(host, (owns.get(host) ?? 0) + 1);
   }
   const configured = new Set((deps.config.templateHosts ?? []).map((h) => h.id));
-  const order = freshHosts(deps)
-    .filter(([h, st]) => configured.has(h) && st.limits.agentInstall && st.limits.shared === true)
+  // Fresh as the claim judges a replica's host (D3): heard within HOST_SILENT_S.
+  const nowS = seconds(deps);
+  const order = (deps.hosts?.all() ?? [])
+    .filter(
+      ([h, st]) =>
+        nowS - st.at <= HOST_SILENT_S &&
+        configured.has(h) &&
+        st.limits.agentInstall &&
+        st.limits.shared === true,
+    )
     .map(([h]) => h)
     .sort((a, b) => (owns.get(a) ?? 0) - (owns.get(b) ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
   if (order.length === 0) return out;

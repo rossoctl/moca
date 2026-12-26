@@ -1237,7 +1237,11 @@ components:
             inputs, replica 0 to n-1, each with its own handle, worker and build host. An admin
             only (`403 forbidden` for anyone else, before the rest of the body is judged), on a
             built-in (no owner) or system-wide template (`400 invalid_request` otherwise, a new id
-            included). Each index is reused as a build without one is: a replica registered and
+            included), and only with worker tokens on (`400 invalid_request` without
+            SH_WORKER_TOKENS: a store build's worker is then named from its image, so the replicas
+            of one image would share one worker). `POST /v1/templates` takes it only for an id the
+            caller owns or is creating (a system-wide template of the admin's); a built-in
+            template such as `default` uses POST /v1/templates/{id}/builds. Each index is reused as a build without one is: a replica registered and
             held, or on its way there, is answered for its index, and only the missing indexes are
             queued, so a larger `n` adds replicas. A create without `replicas` never reuses a
             replica, nor a replica create a build without an index
@@ -1248,7 +1252,8 @@ components:
               items: { type: string }
               description: |
                 the template host to build each replica on, by index: `n` distinct configured
-                template hosts. Absent: the fresh template hosts whose agents install workers
+                template hosts. Absent: the template hosts heard from within 60 s (the control
+                plane's HOST_SILENT_S) whose agents install workers
                 themselves and that mount the shared filesystem, fewest builds of the template
                 first, then by id, repeated in that order when fewer than `n`
     TemplateQueued:
@@ -3870,6 +3875,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            `internal_error`: (1.68.0) a create with `replicas` found no build handle naming a
+            worker of its own in 8 draws, and wrote nothing; or the template's owner or
+            system-wide state kept changing during the create. Retry it
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
             1.51.0 (#1142): `no_build_host`, the deployment has no template host
@@ -4064,6 +4077,14 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '429':
           description: '`quota_exceeded`, with `quota`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            `internal_error`: (1.68.0) a create with `replicas` found no build handle naming a
+            worker of its own in 8 draws, and wrote nothing; or the template's owner or
+            system-wide state kept changing during the create. Retry it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
