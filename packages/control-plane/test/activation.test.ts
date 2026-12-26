@@ -552,6 +552,25 @@ describe('activation (§6.2-§6.3)', () => {
     );
   });
 
+  it('names an unpinned build whose every holder is draining in its refusal: holders_draining (review 5060982369)', async () => {
+    const d = await setup();
+    await registered(d, 't1', hash('1'), 'sbx_t1');
+    await unclaim(d, 't1');
+    await inventory(d, 'host-1', { [hash('1')]: 't1' }, 4);
+    d.hosts!.setDrain('host-1', { graceSeconds: 120, by: 'github:admin', since: 0 });
+    const e = await activate(d, 't1').catch((x) => x);
+    expect(e).toMatchObject({
+      code: 'no_active_slot',
+      message:
+        'every host holding this build is draining for maintenance: it is placed again once an operator undrains one',
+      extra: { readiness: 'unavailable', reason: 'holders_draining' },
+      retryAfterS: 60,
+    });
+    // Undrained, it is placed.
+    d.hosts!.setDrain('host-1', undefined);
+    expect(((await activate(d, 't1')).body as Body).host).toBe('host-1');
+  });
+
   it('judges the active limit of 0 by the host the build is pinned to, not a copy elsewhere (host failover §6.2)', async () => {
     const d = await setup();
     await registered(d, 't1', hash('1'), 'sbx_t1');
@@ -5355,7 +5374,11 @@ describe("placement's owner pin (host failover §6.2)", () => {
     ];
     const none = place(docs(), only, 0);
     expect(none.placed.has(hash('a'))).toBe(false);
-    expect(none.unplaced.get(hash('a'))).toBe('no_slot');
+    // Its own reason (review 5060982369): no lease's end frees a slot for it, only an undrain.
+    expect(none.unplaced.get(hash('a'))).toBe('holders_draining');
+    // A full holder beside the draining one: a lease's end there can free a slot, so no_slot.
+    const full: HostView[] = [...only, { id: 'h2', holds: { [hash('a')]: 'a' }, activeLimit: 0 }];
+    expect(place(docs(), full, 0).unplaced.get(hash('a'))).toBe('no_slot');
     // Pinned to the draining host (its owner, or its builder with no record): placed there.
     const pin = new Map([[hash('a'), 'h1']]);
     expect(place(docs(), drained(hosts()), 0, new Set(), pin).placed.get(hash('a'))).toBe('h1');

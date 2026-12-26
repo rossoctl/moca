@@ -1380,7 +1380,10 @@ host whose root is `ok`, and the host bundle at this release (its agent says `li
 
 1. **No new build lands there.** A draining host is no candidate for an unpinned build, preemption
    makes no room there for one, and it is no move target, for a drain or a crash. A build pinned to
-   it (it owns the build) still starts there, and one it runs stays until it is released.
+   it (it owns the build) still starts there, and one it runs stays until it is released. An
+   unpinned build whose every holder drains reads `unavailable (holders_draining)`, and its lease is
+   refused `409 no_active_slot` ("every host holding this build is draining for maintenance"): an
+   undrain places it.
 2. **The control plane decides, per build: release or hold.** A build it can move is released:
    listed in the host's wanted answer under `drain` instead of `run`. From that answer on, its token
    mint, sandbox and session create and activation answer `503 host_unavailable` with

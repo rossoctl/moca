@@ -129,11 +129,12 @@ export interface HostStart {
 
 /**
  * Why a wanted build is not placed: no host holds it (not_held), every holder is at its
- * activeLimit (no_slot), a holder under its limit has no memory for it (memory), or every holder
- * reports its memory file wrong (memfile_mismatch). An `unavailable` build may also be placed,
+ * activeLimit (no_slot), a holder under its limit has no memory for it (memory), every holder
+ * reports its memory file wrong (memfile_mismatch), or an unpinned build's every holder is draining
+ * (holders_draining: only an undrain places it, host failover §6.5). An `unavailable` build may also be placed,
  * with a worker its host can't start (WorkerFailureReason, Placement.failed).
  */
-export type Unplaced = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch';
+export type Unplaced = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch' | 'holders_draining';
 
 /**
  * Why a placed build's worker won't start without someone acting, from its host's last refusal
@@ -611,7 +612,15 @@ export function place(
         (a, b) => a.k - b.k || used.get(a.h.id)! - used.get(b.h.id)! || (a.h.id < b.h.id ? -1 : 1),
       );
     if (free.length === 0) {
-      unplaced.set(build.buildId, underLimit.length > 0 ? 'memory' : 'no_slot');
+      // Every holder draining is no wait a lease's end clears: only an undrain does.
+      unplaced.set(
+        build.buildId,
+        underLimit.length > 0
+          ? 'memory'
+          : pin === undefined && sound.every((h) => h.draining === true)
+            ? 'holders_draining'
+            : 'no_slot',
+      );
       continue;
     }
     const to = free[0]!.h;

@@ -291,6 +291,8 @@ export type SbxReadinessReason =
   | 'no_slot'
   | 'memory'
   | 'memfile_mismatch'
+  /** Every host holding it is draining for maintenance (host failover spec §6.5; API 1.67.0). */
+  | 'holders_draining'
   | 'not_installed'
   | 'start_failed'
   | 'install_failed'

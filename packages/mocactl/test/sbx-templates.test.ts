@@ -1135,6 +1135,24 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
   });
 
+  it('--wait: a build read holders_draining is polled, never stopped, saying why (API 1.67.0)', async () => {
+    let n = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+      [BUILD_PATH]: () => ({
+        status: 200,
+        body:
+          n++ < 2
+            ? build({ readiness: 'unavailable', readinessReason: 'holders_draining' })
+            : build({ readiness: 'active' }),
+      }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.io.errs).toContain(
+      'my-python: waiting: unavailable: every host holding it is draining for maintenance; it starts once an operator undrains one',
+    );
+  });
+
   it('--wait: exits 5 when the build is not active within --timeout', async () => {
     const w = waiting({
       'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),

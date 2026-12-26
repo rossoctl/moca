@@ -193,7 +193,9 @@ components:
             sandbox_terminated: deleted | expired. no_active_slot: `memory` when no holder under its
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
             before); (1.47.0) `not_held` when the build registered since its host's last inventory
-            (a wait: the host lists it at its next one). template_unavailable: `memfile_mismatch` when every holder reports the
+            (a wait: the host lists it at its next one); (1.67.0) `holders_draining` when every
+            holder of a build with no pin is draining for maintenance (Retry-After 60; an undrain
+            places it). template_unavailable: `memfile_mismatch` when every holder reports the
             snapshot's memory file is missing or not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
@@ -885,6 +887,7 @@ components:
           no_slot,
           memory,
           memfile_mismatch,
+          holders_draining,
           not_installed,
           start_failed,
           install_failed,
@@ -899,7 +902,10 @@ components:
         `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
         memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
         brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
-        snapshot's memory file is missing or not the guest's size (a rebuild clears it, not a wait).
+        snapshot's memory file is missing or not the guest's size (a rebuild clears it, not a wait);
+        `holders_draining` (1.67.0, host failover design §6.5) a build with no pin (no ownership
+        record and no builder claim) whose every holder is draining for maintenance: no lease's end
+        frees a slot for it there, an undrain does (it read `no_slot` before 1.67.0).
 
         1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
         and the last `refused` report from the host it is placed on says its worker won't start
@@ -4656,7 +4662,9 @@ paths:
         holder under its limit has no memory headroom for the worker; Retry-After is the seconds
         until a build placed on one of this build's holders loses its last live lease, else 60;
         (1.47.0) `reason: not_held` with Retry-After 15 for a build registered since its host's last
-        inventory, which lists it at its next one, up to HOST_STALE_S after the registration),
+        inventory, which lists it at its next one, up to HOST_STALE_S after the registration;
+        (1.67.0) `reason: holders_draining` with Retry-After 60 for a build with no pin whose every
+        holder is draining for maintenance, which only an undrain places),
         `429 quota_exceeded` with `quota: active` or `quota: memory`, `410 template_retired` (the
         build is retired, §5.1). Needs SH_PROVENANCE_DIR.
 

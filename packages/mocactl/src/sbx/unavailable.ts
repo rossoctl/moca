@@ -7,6 +7,8 @@ export const UNAVAILABLE: Record<SbxReadinessReason, string> = {
   memory: 'unavailable: no host holding it has the memory for its worker now',
   memfile_mismatch:
     "unavailable: every host holding it reports its memory file missing or not the guest's size (rebuild it)",
+  holders_draining:
+    'unavailable: every host holding it is draining for maintenance; it starts once an operator undrains one',
   not_installed: 'unavailable: its worker is not installed on its host (an operator installs it)',
   start_failed:
     'unavailable: its worker failed to start on its host (an operator must look at the host)',

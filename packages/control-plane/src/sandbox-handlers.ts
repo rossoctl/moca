@@ -2223,6 +2223,17 @@ async function takeLeaseLocked(
       reason: 'memfile_mismatch',
     });
   }
+  // Every host holding an unpinned build is draining (host failover §6.5): no lease's end frees a
+  // slot for it, and no room is made on a draining host; an undrain places it.
+  if (!displaces && why === 'holders_draining') {
+    throw new CpError(
+      'no_active_slot',
+      'every host holding this build is draining for maintenance: it is placed again once an operator undrains one',
+      undefined,
+      { readiness: 'unavailable', reason: 'holders_draining' },
+      60,
+    );
+  }
   // Kept while room is made: a system-wide build that doesn't fit, which stopping idle personal
   // workers on its holders would let fit (planPreemption's `waiting`). Placed later, by itself.
   let queued = false;

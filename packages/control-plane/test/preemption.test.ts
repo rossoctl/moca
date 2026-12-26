@@ -130,12 +130,12 @@ describe('planPreemption', () => {
   });
 
   it('makes no room on a draining host for an unpinned build, as place() places none there (plan 4c D2)', () => {
-    // (a) s is held only by a draining h1 with a free slot: place() reads no_slot, and no room
+    // (a) s is held only by a draining h1 with a free slot: place() reads holders_draining, and no room
     // made there could place it, so it is not waiting (its lease would read activating all drain).
     const s = sys('s', 4096, 3);
     const roomy = { ...host('h1', [s], [], 8192), draining: true };
     const a = plan([s], [roomy]);
-    expect(a.unplaced.get(hash('s'))).toBe('no_slot');
+    expect(a.unplaced.get(hash('s'))).toBe('holders_draining');
     expect(a.waiting.has(hash('s'))).toBe(false);
     expect(a.preempt.size).toBe(0);
     // (b) a full draining h1 running a personal worker: nothing is asked of it for s.

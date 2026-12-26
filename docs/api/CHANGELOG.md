@@ -72,6 +72,11 @@ bound in `T_fence`. Additive:
   orphaned and drained (its host gone silent, or lost by its report) is orphaned: `until` is the
   crash takeover's, and `draining` is absent. The code stays `host_unavailable`, so a client that
   waits on it waits on a drain too.
+- A new ReadinessReason, `holders_draining`: a build with no pin (no ownership record and no
+  builder claim, such as one imported or declared, or any build with failover off) whose every
+  holder is draining reads it instead of `no_slot`, and its lease is refused `409 no_active_slot`
+  with `reason: holders_draining`, Retry-After 60 and a message that names the drain: no lease's
+  end frees a slot for it there, an undrain does. Such a build is never queued for preemption.
 - The inventory's `fence.stopWatchS`, `T_watch`: how long after a shared worker stops (`SIGSTOP`,
   `ptrace`, a frozen cgroup) the host's stopped-worker watch (`sbx-shared-watch.service`) has
   killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 10 (a watch pass of
