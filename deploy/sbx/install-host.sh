@@ -85,8 +85,8 @@
 # DIR is the host bundle (the agent passes /etc/sbx/host-agent): worker-defaults.env holds the
 # deployment's worker settings, exactly RELAY_ADDR, RELAY_TLS, SH_WORKSPACE_IDLE, SH_WORKSPACE_IMAGE_MB,
 # SH_LEASE_IDLE_CEILING_S, SH_LEASE_CACHE_DROP_S, SH_LEASE_CACHE_DROP_CEILING_S, SH_LEASE_FPR_ORDER
-# and, when set, SH_LEASE_HINTS, SH_LEASE_TIMING, SH_WORKER_SELF_FENCE_SECONDS and
-# SH_EXEC_FSYNC_SECONDS (any other line, a SANDBOX_TOKEN or SANDBOX_ID
+# and, when set, SH_LEASE_HINTS, SH_LEASE_TIMING, SH_WORKER_SELF_FENCE_SECONDS,
+# SH_EXEC_FSYNC_SECONDS and SH_RELAY_LIVENESS (any other line, a SANDBOX_TOKEN or SANDBOX_ID
 # included, is refused, naming the key and not its value), checked by the rules a bundle's
 # worker.env is; relay-ca.crt, if present, is the relay's CA.
 # The worker id is the template record's `worker` ($SBX_SRV/templates/IMAGE.json, which must exist),
@@ -133,6 +133,31 @@
 # hardlinks keep working. It must be an existing directory, else the install is refused before
 # anything is written. Unset, the worker env is exactly as before.
 #
+# The shared root's start gate (host failover §6.7, plan 4b D8): a worker in shared mode also gets the
+# drop-in sbx-worker@<id>.service.d/shared.conf, `ExecCondition=/usr/bin/test -e /run/sbx/shared/ok`
+# and `RestartPreventExitStatus=76` (write_gate_dropin): its unit starts only while the gate the host
+# agent's sbx-shared-root.sh opens (once the shared root probes healthy) is open, systemd's own
+# auto-restart included, and systemd never restarts a worker whose fence left the storage in doubt
+# (exit 76; its recovery reopens the gate, and the agent starts it again). A skipped start is
+# neither a failure nor a restart. --host-agent adds it to the shared workers installed before it. A
+# shared worker needs the host's recovery, which --host-agent installs in one go:
+# $SBX_LIBEXEC_DIR/sbx-shared-root.sh and its units sbx-shared-recover.path and .service. Without them
+# the install is refused before anything is written (final review I1): nothing would ever open the
+# gate, and a fence's cut of the host's mount, which the worker makes only on an armed host, would
+# have no recovery behind it. Install the host agent first, then the worker. The drop-in is the
+# manifest's `file <path>`, removed with the worker.
+#
+# Upgrades of the worker binary (SBX_WORKER_BIN, one for all the host's workers): on a host with
+# shared workers, stop every shared worker, then start them all on the new binary; never roll them
+# one at a time. A new worker's fence cuts the host's one shared mount, and an older peer beside it
+# does not read the gate after its fsyncs, so it could report done an Exec the cut dropped. A shared
+# install warns, and restarts nothing else, when another shared worker on this host still runs a
+# build other than SBX_WORKER_BIN (its /proc/<MainPID>/exe is not that file; SBX_PROC_DIR, default
+# /proc, is a test seam). With the gate closed (no
+# $SBX_SHARED_STATE/ok; SBX_SHARED_STATE, default /run/sbx/shared, is a test seam), systemd skips the
+# restart, so the install does not wait for an attach (it says so): the agent's first wanted run after
+# the gate opens starts the worker.
+#
 # --janitor takes deploy/sbx/.generated/janitor (janitor.env, janitor.token [+ api-ca.crt]) and
 # installs the host janitor (spec §8.3): $SBX_LIBEXEC_DIR/sbx-janitor.sh, $SBX_ENV_DIR/janitor.env
 # and janitor.token (0600), sbx-janitor.service and .timer (enabled). Its files are their own
@@ -158,12 +183,15 @@
 # GOFLAGS, ...) survive a re-run; host-agent.token (0600); worker-defaults.env and relay-ca.crt into
 # $SBX_ENV_DIR/host-agent (0700; each removed when the bundle has none); host-agent.sh as
 # $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
-# sbx-host-agent-wanted.service and .timer) with this host's paths; and $SBX_SRV/go and $SBX_SRV/home
-# (0700) for the unit's Go caches. It enables both timers, then runs the agent's check
+# sbx-host-agent-wanted.service and .timer) with this host's paths; the shared root's recovery
+# (host failover §6.7): shared-root.sh as $SBX_LIBEXEC_DIR/sbx-shared-root.sh and its two units,
+# sbx-shared-recover.path and .service; and $SBX_SRV/go and $SBX_SRV/home
+# (0700) for the unit's Go caches. It enables both timers and the recovery's path unit (which fires
+# only when a worker files a recovery request), then runs the agent's check
 # (host-agent.sh --check: it writes nothing but a trial scope) and exits 1 when that finds the
 # host not ready yet (the install itself is done;
 # fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
-# --uninstall-host-agent disables the timers and removes exactly them. The agent's state under $SBX_SRV
+# --uninstall-host-agent disables the timers and the path unit and removes exactly them. The agent's state under $SBX_SRV
 # (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
 #
 # Snapshot read-ahead: a worker install also sets the kernel read-ahead of the block device holding
@@ -314,6 +342,23 @@ valid_id() {
 }
 
 record() { mkdir -p "$SBX_ENV_DIR"; touch "$SBX_ENV_DIR/manifest"; grep -qxF "$1" "$SBX_ENV_DIR/manifest" || echo "$1" >>"$SBX_ENV_DIR/manifest"; }
+
+# write_gate_dropin ID: the shared root's start gate for worker ID (see the header), recorded. Its
+# ExecCondition is what gates, not a ConditionPathExists=: systemd re-runs ExecCondition= on every
+# start, its own auto-restart included, while a unit whose restart is queued counts as activating and
+# skips its Condition= lines (systemd v254+), so a worker that exits 75 or crashes behind a closed
+# gate would be back 5 s later. An ExecCondition that exits 1 skips the start: the unit is inactive,
+# neither failed nor restarted. The skip does charge StartLimitBurst (systemd tests the start limit
+# before ExecCondition runs), so a worker whose start is tried behind a closed gate 5 times in 300 s
+# lands in start-limit-hit; the agent never tries one while it reads the gate closed (gate_holds).
+# /usr/bin/test is coreutils' (the units name every binary by its absolute path).
+write_gate_dropin() {
+  local d="$SBX_UNIT_DIR/sbx-worker@$1.service.d"
+  install -d -m 0755 "$d"
+  printf '[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76\n' >"$d/shared.conf"
+  chmod 0644 "$d/shared.conf"
+  record "file $d/shared.conf"
+}
 
 # jail_dir ID -> the worker's jailer --chroot-base-dir. Keyed by a 12-hex digest of the id, not
 # the id: a Unix socket path holds at most 107 bytes, the VM's API socket is
@@ -904,10 +949,10 @@ remove_sampler() {
 # check_worker_settings ENV_FILE: the deployment's worker settings in a bundle's worker.env or the host
 # bundle's worker-defaults.env, each refused naming the setting and ENV_FILE. Sets W_ADDR, W_IDLE,
 # W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS, W_LEASE_TIMING,
-# W_SELF_FENCE and W_FSYNC.
+# W_SELF_FENCE, W_FSYNC and W_RELAY_LIVENESS.
 # SH_WORKSPACE_IMAGE_MB is not one: the snapshot decides the workspace image (snapshot_workspace, from check_worker_target).
 check_worker_settings() {
-  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints timing self_fence fsync key v
+  local env="$1" addr idle ceiling cache_drop cache_drop_ceiling fpr_order hints timing self_fence fsync liveness key v
   addr="$(env_value RELAY_ADDR "$env")"
   [[ "$addr" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || die "RELAY_ADDR in $env must be host:port"
   [[ "$(env_value RELAY_TLS "$env")" == true ]] || die "RELAY_TLS in $env must be true"
@@ -970,9 +1015,15 @@ check_worker_settings() {
     [[ -z "$v" ]] || { [[ "$v" =~ ^[1-9][0-9]{0,9}$ ]] && ((v <= MAX_ENV_SECONDS)); } ||
       die "$key in $env must be a whole number of seconds, 1-$MAX_ENV_SECONDS"
   done
+  # SH_RELAY_LIVENESS (host failover §6.4): 1 makes the worker require the relay's liveness frames, 0
+  # uses them when offered, as microvm-worker reads it. Absent leaves it unset (0); an empty line is
+  # refused.
+  liveness="$(env_value SH_RELAY_LIVENESS "$env")"
+  [[ -n "$liveness" ]] || ! grep -q '^SH_RELAY_LIVENESS=' "$env" || die "SH_RELAY_LIVENESS in $env must not be empty"
+  [[ -z "$liveness" || "$liveness" =~ ^[01]$ ]] || die "SH_RELAY_LIVENESS in $env must be 0 or 1"
   W_ADDR="$addr" W_IDLE="$idle" W_IDLE_CEILING="$ceiling" W_CACHE_DROP="$cache_drop"
   W_CACHE_DROP_CEILING="$cache_drop_ceiling" W_FPR_ORDER="$fpr_order" W_LEASE_HINTS="$hints"
-  W_LEASE_TIMING="$timing" W_SELF_FENCE="$self_fence" W_FSYNC="$fsync"
+  W_LEASE_TIMING="$timing" W_SELF_FENCE="$self_fence" W_FSYNC="$fsync" W_RELAY_LIVENESS="$liveness"
 }
 
 # check_snapshot_arg: --snapshot is given and names a directory, not a path.
@@ -1042,6 +1093,13 @@ check_shared() {
     die "cannot read the device of SBX_SHARED ($shared) or SBX_SRV ($srv)"
   [[ "$shared_dev" != "$srv_dev" ]] ||
     die "SBX_SHARED='$SBX_SHARED' ($shared) is on the same filesystem as SBX_SRV ($srv): host failover spec §3 puts them on different storage, so that an older worker binary, which knows nothing of shared mode, fails closed at its own same-device check instead of writing the shared root unguarded"
+  # The host's recovery (see the header): a shared worker is never installed without it.
+  local f missing=()
+  for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
+    [[ -f "$f" ]] || missing+=("$f")
+  done
+  ((${#missing[@]} == 0)) ||
+    die "SBX_SHARED is set, but this host has no shared-root recovery (missing: ${missing[*]}): a shared worker's start gate would never open and a fence's cut would have no recovery behind it. Install the host agent first (install-host.sh --host-agent HOST_BUNDLE_DIR installs sbx-shared-root.sh and its two units), then install this worker again"
   W_ROOT_BASE="$SBX_SHARED/workspaces"
 }
 
@@ -1069,7 +1127,7 @@ check_shared_kept() {
 # validate_worker reads and checks the bundle and the flags, setting W_ID, W_TOK, W_CA_SRC (the relay
 # CA to copy, if it exists) and, through check_worker_settings and check_worker_target, W_ADDR, W_IDLE,
 # W_IMAGE_MB, W_IDLE_CEILING, W_CACHE_DROP, W_CACHE_DROP_CEILING, W_FPR_ORDER, W_LEASE_HINTS,
-# W_LEASE_TIMING, W_SELF_FENCE, W_FSYNC, W_GUEST_MB, W_RECORD and W_TEMPLATE.
+# W_LEASE_TIMING, W_SELF_FENCE, W_FSYNC, W_RELAY_LIVENESS, W_GUEST_MB, W_RECORD and W_TEMPLATE.
 # It writes nothing and touches no unit, so a refusal comes before install_egress starts one.
 validate_worker() {
   local env="$BUNDLE/worker.env" id tok
@@ -1085,7 +1143,7 @@ validate_worker() {
 
 # The keys of the host bundle's worker-defaults.env (see the header): validate_worker's keys of a
 # worker.env, minus SANDBOX_ID and SANDBOX_TOKEN.
-AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS SH_LEASE_TIMING SH_WORKER_SELF_FENCE_SECONDS SH_EXEC_FSYNC_SECONDS'
+AGENT_DEFAULT_KEYS='RELAY_ADDR RELAY_TLS SH_WORKSPACE_IDLE SH_WORKSPACE_IMAGE_MB SH_LEASE_IDLE_CEILING_S SH_LEASE_CACHE_DROP_S SH_LEASE_CACHE_DROP_CEILING_S SH_LEASE_FPR_ORDER SH_LEASE_HINTS SH_LEASE_TIMING SH_WORKER_SELF_FENCE_SECONDS SH_EXEC_FSYNC_SECONDS SH_RELAY_LIVENESS'
 # A template worker's id, the relay's shape for a worker that attaches with a worker token:
 # sbx_<template id with - as _>_<12 hex>.
 TEMPLATE_WORKER_RE='^sbx_[a-z0-9_]+_[0-9a-f]{12}$'
@@ -1290,6 +1348,7 @@ install_worker() {
       # The fence terms the host agent reports (host-agent.sh's fence_report), only when set.
       [[ -z "$W_SELF_FENCE" ]] || printf 'SH_WORKER_SELF_FENCE_SECONDS=%s\n' "$W_SELF_FENCE"
       [[ -z "$W_FSYNC" ]] || printf 'SH_EXEC_FSYNC_SECONDS=%s\n' "$W_FSYNC"
+      [[ -z "$W_RELAY_LIVENESS" ]] || printf 'SH_RELAY_LIVENESS=%s\n' "$W_RELAY_LIVENESS"
       [[ -n "$NO_EGRESS" ]] || printf 'MOCA_EGRESS_CONTROL_SOCK=/run/moca-egress/control.sock\n'
     } >"$SBX_ENV_DIR/workers/$id.env"
   )
@@ -1307,6 +1366,17 @@ install_worker() {
     install -d -m 0755 "$dropin_dir"
     printf '[Unit]\nAfter=moca-egress.service\nWants=moca-egress.service\n' >"$dropin_dir/egress.conf"
     chmod 0644 "$dropin_dir/egress.conf"
+  fi
+  # The shared root's start gate (see the header), before the daemon-reload and the restart.
+  # check_shared refused a shared worker on a host without the recovery that opens it.
+  local gate_conf="$dropin_dir/shared.conf" gated=''
+  if [[ -n "$SBX_SHARED" ]]; then
+    write_gate_dropin "$id"
+    gated=1
+  else
+    rm -f "$gate_conf"
+    [[ ! -f "$SBX_ENV_DIR/manifest" ]] || drop_manifest_lines -x -e "file $gate_conf"
+    rmdir "$dropin_dir" 2>/dev/null || true
   fi
   record "worker sbx-worker@$id $SBX_ENV_DIR/workers/$id.env $SBX_UNIT_DIR/sbx-$id.slice"
   systemctl daemon-reload || die "systemctl daemon-reload failed before starting sbx-worker@$id"
@@ -1329,6 +1399,7 @@ install_worker() {
   # restart with "start request repeated too quickly" until reset; a re-run after the fix is how an
   # operator brings it back (as deploy/microvm/setup-microvm.sh does).
   systemctl reset-failed "sbx-worker@$id.service" || true
+  [[ -z "$SBX_SHARED" ]] || warn_mixed_builds "$id"
   systemctl restart "sbx-worker@$id.service" || die "sbx-worker@$id failed to start; the reason is in: journalctl -u sbx-worker@$id"
   # An operator's install over an id the agent installed makes it the operator's, once its restart
   # succeeded: the agent lines and the agent's token file go, so the agent never takes it over,
@@ -1338,6 +1409,8 @@ install_worker() {
   remove_legacy_jail "$id"
   if [[ -n "$NO_WAIT" ]]; then
     log "sbx-worker@$id started; not waiting for it to attach (--no-wait)"
+  elif [[ -n "$gated" && ! -e "${SBX_SHARED_STATE:-/run/sbx/shared}/ok" ]]; then
+    log "sbx-worker@$id: the shared root's gate is closed (no ${SBX_SHARED_STATE:-/run/sbx/shared}/ok), so systemd skipped its start; not waiting for it to attach: the host agent's first wanted run after the gate opens starts it ($SBX_LIBEXEC_DIR/sbx-shared-root.sh status says why the gate is closed)"
   else
     wait_attached "$id"
   fi
@@ -1346,6 +1419,25 @@ install_worker() {
     record "agent-installed $id $W_DEFAULTS_SHA"
     trap - EXIT
   fi
+}
+
+# warn_mixed_builds ID: says so when another shared worker on this host runs a build other than
+# SBX_WORKER_BIN (see the header). It restarts nothing.
+warn_mixed_builds() {
+  local id="$1" wenv wid wsh pid old=()
+  for wenv in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$wenv" ]] || continue
+    wid="${wenv##*/}"; wid="${wid%.env}"
+    [[ "$wid" != "$id" ]] || continue
+    grep -q "^worker sbx-worker@$wid " "$SBX_ENV_DIR/manifest" 2>/dev/null || continue
+    wsh="$(env_value SH_WORKSPACE_SHARED "$wenv")"
+    [[ -n "$wsh" && "$wsh" != 0 ]] || continue
+    pid="$(systemctl show -p MainPID --value "sbx-worker@$wid.service" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    [[ "${SBX_PROC_DIR:-/proc}/$pid/exe" -ef "$SBX_WORKER_BIN" ]] || old+=("sbx-worker@$wid")
+  done
+  ((${#old[@]} == 0)) ||
+    log "WARNING: ${old[*]} on this host still run(s) another build than $SBX_WORKER_BIN, which sbx-worker@$id now starts: two builds on one host's shared root are unsafe once its gate is armed (an older worker does not read the gate after its fsyncs, so a newer one's fence cut could have it report done an Exec whose data was dropped). Stop every shared worker on this host, then start them all (the runbook's upgrade order); this install restarts nothing else"
 }
 
 operator_takeover() { # operator_takeover ID: an operator's install of ID drops the agent's lines and token
@@ -1604,7 +1696,7 @@ uninstall_janitor() {
 # operator's, and is kept.
 HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL BUILD_VM_MEMORY_BOUND'
 HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
-HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer'
+HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer sbx-shared-recover.path sbx-shared-recover.service'
 
 # check_host_agent_prereqs BUNDLE SRC KERNEL AGENT_INSTALL: every prerequisite of a build host, all the
 # missing ones named in one refusal (see the header), before anything is written.
@@ -1701,6 +1793,25 @@ install_host_agent() {
   done
   install -m 0755 "$SCRIPT_DIR/host-agent.sh" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh"
   record "host-agent $SBX_LIBEXEC_DIR/sbx-host-agent.sh"
+  install -m 0755 "$SCRIPT_DIR/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+  record "host-agent $SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+  # The start gate for the shared workers installed before it (an install without the script wrote
+  # none): each worker the manifest lists whose env file's SH_WORKSPACE_SHARED is neither empty nor 0
+  # (the agent's and --check's rule, the janitor's fail-safe one). The daemon-reload below loads it;
+  # it gates from the worker's next start, which this does not force.
+  local wenv wid wsh
+  for wenv in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$wenv" ]] || continue
+    wid="${wenv##*/}"; wid="${wid%.env}"
+    valid_id "$wid" 2>/dev/null || continue
+    grep -q "^worker sbx-worker@$wid " "$SBX_ENV_DIR/manifest" 2>/dev/null || continue
+    wsh="$(env_value SH_WORKSPACE_SHARED "$wenv")"
+    [[ -n "$wsh" && "$wsh" != 0 ]] || continue
+    # Written again when there (the current text); said when new.
+    if [[ -f "$SBX_UNIT_DIR/sbx-worker@$wid.service.d/shared.conf" ]]; then write_gate_dropin "$wid"; continue; fi
+    write_gate_dropin "$wid"
+    log "start gate added to the shared worker sbx-worker@$wid: it takes effect at its next start"
+  done
   # The installed units drop the source's comments (they name the default paths) and take this
   # host's, as the janitor's do: the validated paths hold no sed metacharacter.
   for f in $HOST_AGENT_UNITS; do
@@ -1715,6 +1826,9 @@ install_host_agent() {
   # shellcheck disable=SC2086 # two unit names
   systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer
   log "sbx-host-agent.timer (every 2 min) and sbx-host-agent-wanted.timer (every 15 s) enabled; their runs: journalctl -u sbx-host-agent -u sbx-host-agent-wanted -o cat"
+  # The shared root's recovery: inert until a worker files a request (/run/sbx/shared/recover-<id>).
+  systemctl enable --now sbx-shared-recover.path
+  log "sbx-shared-recover.path enabled: a worker's recovery request runs sbx-shared-recover.service (journalctl -u sbx-shared-recover -o cat)"
   log "checking the host (host-agent.sh --check):"
   if ! SBX_ENV_DIR="$SBX_ENV_DIR" SBX_SRV="$SBX_SRV" SBX_UNIT_DIR="$SBX_UNIT_DIR" PATH="$SBX_UNIT_PATH" \
     "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" --check; then
@@ -1728,7 +1842,8 @@ install_host_agent() {
 uninstall_host_agent() {
   local kind path
   systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer || true
-  systemctl stop sbx-host-agent.service sbx-host-agent-wanted.service || true
+  systemctl disable --now sbx-shared-recover.path || true
+  systemctl stop sbx-host-agent.service sbx-host-agent-wanted.service sbx-shared-recover.service || true
   if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
     while read -r kind path; do
       [[ "$kind" == host-agent && -n "$path" ]] || continue
@@ -1774,13 +1889,15 @@ remove_worker_files() {
   # never by a path from the command line.
   # The agent's renewal keeps <id>.token.times beside the token (host-agent.sh): it goes with it.
   rm -f "$SBX_ENV_DIR/workers/$id.env" "$SBX_ENV_DIR/workers/$id-relay-ca.crt" "$SBX_ENV_DIR/workers/$id.token" \
-    "$SBX_ENV_DIR/workers/$id.token.times" "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf"
+    "$SBX_ENV_DIR/workers/$id.token.times" "$SBX_UNIT_DIR/sbx-$id.slice" "$SBX_UNIT_DIR/sbx-worker@$id.service.d/egress.conf" \
+    "$SBX_UNIT_DIR/sbx-worker@$id.service.d/shared.conf"
   rmdir "$SBX_UNIT_DIR/sbx-worker@$id.service.d" 2>/dev/null || true
-  # Fixed strings, so worker `a` never takes `ba`'s lines: `@a `, `/a-relay-ca.crt` and
-  # `agent-installed a ` are not substrings of `@ba `, `/ba-relay-ca.crt` and `agent-installed ba `;
+  # Fixed strings, so worker `a` never takes `ba`'s lines: `@a `, `/a-relay-ca.crt`,
+  # `/sbx-worker@a.service.d/` and `agent-installed a ` are not substrings of `@ba `,
+  # `/ba-relay-ca.crt`, `/sbx-worker@ba.service.d/` and `agent-installed ba `;
   # `agent-installing a` is matched as the whole line.
   if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
-    drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt" -e "agent-installed $id "
+    drop_manifest_lines -e "worker sbx-worker@$id " -e "/$id-relay-ca.crt" -e "agent-installed $id " -e "/sbx-worker@$id.service.d/shared.conf"
     drop_manifest_lines -x -e "agent-installing $id"
   fi
 }

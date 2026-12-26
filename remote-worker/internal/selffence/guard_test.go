@@ -1,6 +1,8 @@
 package selffence
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,7 +129,7 @@ func TestStorageLostLatchesHealthy(t *testing.T) {
 }
 
 func TestDefaultsApplyToZeroConfig(t *testing.T) {
-	g := New(Config{}, func(string) {})
+	g := New(Config{}, func(Trigger) {})
 	if g.cfg.SelfFenceAfter != 60*time.Second || g.cfg.ProbeEvery != 10*time.Second {
 		t.Fatalf("defaults = %v, %v; want 1m0s, 10s", g.cfg.SelfFenceAfter, g.cfg.ProbeEvery)
 	}
@@ -192,26 +194,42 @@ func (c *fakeClock) count() int {
 
 // fences records the fence calls.
 type fences struct {
-	mu      sync.Mutex
-	reasons []string
-	called  chan struct{} // closed by the first call
+	mu       sync.Mutex
+	triggers []Trigger
+	called   chan struct{} // closed by the first call
 }
 
 func newFences() *fences { return &fences{called: make(chan struct{})} }
 
-func (f *fences) fence(reason string) {
+func (f *fences) fence(tr Trigger) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reasons = append(f.reasons, reason)
-	if len(f.reasons) == 1 {
+	f.triggers = append(f.triggers, tr)
+	if len(f.triggers) == 1 {
 		close(f.called)
 	}
 }
 
+// got is the calls' details.
 func (f *fences) got() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.reasons...)
+	var r []string
+	for _, tr := range f.triggers {
+		r = append(r, tr.Detail)
+	}
+	return r
+}
+
+// kinds is the calls' kinds.
+func (f *fences) kinds() []Kind {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var r []Kind
+	for _, tr := range f.triggers {
+		r = append(r, tr.Kind)
+	}
+	return r
 }
 
 func newTestGuard(t *testing.T, probe func(string) error) (*Guard, *fakeClock, *fences) {
@@ -232,7 +250,7 @@ func newTestGuard(t *testing.T, probe func(string) error) (*Guard, *fakeClock, *
 func TestLaterTriggerDoesNotWaitForARunningFence(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	g := New(Config{AfterFunc: newFakeClock().AfterFunc}, func(string) {
+	g := New(Config{AfterFunc: newFakeClock().AfterFunc}, func(Trigger) {
 		calls.Add(1)
 		close(entered)
 		<-release
@@ -257,4 +275,49 @@ func TestLaterTriggerDoesNotWaitForARunningFence(t *testing.T) {
 	}
 	close(release)
 	testwait.Recv(t, first, "the first trigger to return")
+}
+
+// TestTriggerKinds: the fence is told what fired it, since the worker ends a relay loss and a
+// storage loss differently (exit 75 or 76): the relay-loss timer (a stream ended by the liveness
+// watch, the gRPC keepalive or the relay) is RelayLost; StorageLost (a failed or timed-out
+// end-of-Exec fsync, a failed Adopt) and a failed probe are StorageLost.
+func TestTriggerKinds(t *testing.T) {
+	g, clk, fs := newTestGuard(t, nil)
+	g.Attached()
+	g.Detached()
+	clk.timers[0].fire()
+	if k := fs.kinds(); len(k) != 1 || k[0] != RelayLost {
+		t.Fatalf("relay timer: kinds %v, want [RelayLost]", k)
+	}
+
+	g, _, fs = newTestGuard(t, nil)
+	g.StorageLost("fsync /w/workspace.img: timeout after 30s")
+	if k := fs.kinds(); len(k) != 1 || k[0] != StorageLost {
+		t.Fatalf("StorageLost: kinds %v, want [StorageLost]", k)
+	}
+	if got := fs.got(); got[0] != "fsync /w/workspace.img: timeout after 30s" {
+		t.Fatalf("StorageLost detail %q", got[0])
+	}
+
+	g, _, fs = newTestGuard(t, func(string) error { return errors.New("EIO") })
+	done := make(chan struct{})
+	go func() { defer close(done); g.RunProbes(context.Background()) }()
+	<-done
+	if k := fs.kinds(); len(k) != 1 || k[0] != StorageLost {
+		t.Fatalf("failed probe: kinds %v, want [StorageLost]", k)
+	}
+}
+
+func TestTriggerString(t *testing.T) {
+	for _, c := range []struct {
+		tr   Trigger
+		want string
+	}{
+		{Trigger{Kind: RelayLost, Detail: "relay lost for 1m0s"}, "relay lost: relay lost for 1m0s"},
+		{Trigger{Kind: StorageLost, Detail: "storage probe: EIO"}, "storage lost: storage probe: EIO"},
+	} {
+		if got := c.tr.String(); got != c.want {
+			t.Errorf("%#v.String() = %q, want %q", c.tr, got, c.want)
+		}
+	}
 }

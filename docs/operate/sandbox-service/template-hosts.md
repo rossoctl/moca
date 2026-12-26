@@ -125,12 +125,19 @@ Deployment to a node in the same zone with free slots (a `nodeSelector`), or fre
   - `SBX_AGENT_RENEW`, `SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS`, `SBX_AGENT_MAX_GUEST_MB`
     ([Template auto-install](#template-auto-install-the-agent-installs-the-workers));
   - `SBX_AGENT_WANTED_WAIT_S`, `SBX_AGENT_WANTED_LOOP_S` ([The long-poll wanted read](#the-long-poll-wanted-read));
-  - `SBX_AGENT_JOURNAL_TIMEOUT_S` ([Egress records](guest-egress.md#egress-records)).
+  - `SBX_AGENT_JOURNAL_TIMEOUT_S` ([Egress records](guest-egress.md#egress-records));
+  - with `SBX_SHARED`: `SBX_CEPH_*`, `SBX_SHARED_FSTAB` and the `SBX_SHARED_*_S` bounds
+    ([Crash takeover](#crash-takeover), [Shared-root recovery](#shared-root-recovery)).
 - **The token** alone in `/etc/sbx/host-agent.token` (0600, root).
 - **The script** at `/usr/local/libexec/sbx-host-agent.sh`, and in `/etc/systemd/system`
   `sbx-host-agent.service` with its timer (every 2 minutes) and `sbx-host-agent-wanted.service`
-  with its timer (every 15 s, the wanted state alone). Then `systemctl daemon-reload` and
-  `systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer`.
+  with its timer (every 15 s, the wanted state alone). Beside them, the shared-root recovery: the
+  script at `/usr/local/libexec/sbx-shared-root.sh` (`deploy/sbx/shared-root.sh`), and
+  `sbx-shared-recover.path` with `sbx-shared-recover.service`. Then `systemctl daemon-reload` and
+  `systemctl enable --now sbx-host-agent.timer sbx-host-agent-wanted.timer sbx-shared-recover.path`.
+  A shared worker also needs its start gate, the drop-in
+  `/etc/systemd/system/sbx-worker@<id>.service.d/shared.conf`
+  ([Shared-root recovery](#shared-root-recovery)); `install-host.sh` writes it.
 - **The unit's environment.** It sets `SBX_TEMPLATE_BUILD` and `SBX_INSTALL_HOST` to the checkout at
   `/srv/sbx/src` (the agent cannot find them from `/usr/local/libexec`), and
   `REGISTRY_AUTH_FILE=/run/containers/0/auth.json` (it hides root's home): log root's podman in
@@ -698,7 +705,9 @@ reporting and no relay holds a live worker of one of its builds, the control pla
 orphaned, waits `T_fence`, and moves the build's ownership to another host that holds a verified
 copy. That host's agent starts the worker, which attaches with the new owner epoch, and the next
 Exec runs there against the same workspace. The old host, if it comes back, can no longer attach
-its worker: its token's epoch is below the record's.
+its worker: its token's epoch is below the record's. A host whose agent keeps reporting but says
+its shared root is `stale` or `unreachable` counts as lost too: it can no longer write
+([Shared-root recovery](#shared-root-recovery)).
 
 Only a store build on a host with `SBX_SHARED` moves. A declared template's or the default
 template's worker (a static relay token) stays on its host. A worker that crashes on a healthy host
@@ -736,16 +745,19 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
 
 4. **Upgraded workers, restarted, with their terms in their env files.** The agent reports the
    worker's terms from `microvm-worker -fence-times` on the binary on disk, with the host bundle's
-   `worker-defaults.env` and each installed worker's `/etc/sbx/workers/<id>.env`. A worker reads
-   `SH_WORKER_SELF_FENCE_SECONDS` and `SH_EXEC_FSYNC_SECONDS` (unset: 60 and 30) only from its
-   `<id>.env`, so set them where that file is written from:
+   `worker-defaults.env` and each installed worker's `/etc/sbx/workers/<id>.env`: `selfFenceS`,
+   `fsyncS`, `detectS`, `flushS` and `freezeS`. An older binary prints four, and the agent then
+   logs a `fence terms: ...` error line and reports none (`incomplete`). A worker reads
+   `SH_WORKER_SELF_FENCE_SECONDS`, `SH_EXEC_FSYNC_SECONDS` (unset: 60 and 30) and
+   `SH_RELAY_LIVENESS` (unset: off, `detectS` 40) only from its `<id>.env`, so set them where that
+   file is written from:
    - **Agent-installed workers:** in `/etc/sbx/host-agent/worker-defaults.env`.
      `install-host.sh --agent` checks each (a whole number of seconds from 1, no sign or leading
      zero; anything else fails the install) and writes it into each worker's `<id>.env`. The edit
      changes the file's sha256, so with `SBX_AGENT_INSTALL=1` the agent reinstalls each
      agent-installed worker, which restarts it: a running one once it is idle
      ([A changed `worker-defaults.env`](#a-changed-worker-defaultsenv)). `setup.sh` does not write
-     the two lines, and `install-host.sh --host-agent` replaces the file with the bundle's: add
+     the three lines, and `install-host.sh --host-agent` replaces the file with the bundle's: add
      them again after copying a new host bundle.
    - **Operator-installed workers:** in the worker bundle's `worker.env` before `install-host.sh`,
      which checks them the same way and writes them into `<id>.env`. A hand edit of `<id>.env`
@@ -753,10 +765,85 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
      after one.
 
    A worker still running an older binary, or settings older than its `<id>.env`, is not what
-   the report describes: after upgrading `microvm-worker`, or editing an `<id>.env` by hand,
-   restart the workers before relying on failover.
+   the report describes: the agent runs `-fence-times` with what is on disk at each inventory, not
+   with what each worker started with. After upgrading `microvm-worker`, after editing an
+   `<id>.env` by hand, and after an `install-host.sh --host-agent` run that added a start gate to
+   running workers (it logs `start gate added to the shared worker sbx-worker@<id>`, which takes
+   effect at the worker's next start), restart the workers before relying on failover.
 
-5. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
+5. **The shared-root recovery on every shared host**, from `install-host.sh --host-agent` at this
+   release: the script, `sbx-shared-recover.path` enabled, and each shared worker's start-gate
+   drop-in. `sudo /usr/local/libexec/sbx-host-agent.sh --check` prints the shared root's state, the
+   mount config and whether every shared worker has its drop-in (a FAIL names the worker).
+   - **A mount config.** Recovery remounts the root after a fence, so it needs the credential the
+     agent does not have. Where an outside provisioner made the mount with its own script at
+     `/usr/local/libexec/sbx-mount-ceph.sh` (root-owned, writable by no one else), recovery runs it
+     as it is. Otherwise write `SBX_SHARED_FSTAB`: a root-owned, mode-0600 file in fstab format
+     with exactly one `ceph` entry, whose mount point is the mount that holds `SBX_SHARED`, from
+     the same values the mount was made with:
+
+     ```bash
+     sudo install -m 0600 -o root -g root /dev/null /etc/sbx/shared.fstab
+     printf '%s:%s %s ceph name=%s,secret=%s,ms_mode=crc,noauto 0 0\n' \
+       "$MON_ADDRS" "$SUBVOLUME_PATH" /srv/shared "$CEPHX_USER" "$(sudo cat /path/to/the/key)" |
+       sudo tee /etc/sbx/shared.fstab >/dev/null
+     echo 'SBX_SHARED_FSTAB=/etc/sbx/shared.fstab' | sudo tee -a /etc/sbx/host-agent.env
+     ```
+
+     Recovery mounts it with `mount -i -T /etc/sbx/shared.fstab -o noshare <mount point>`: `mount`
+     reads the key from the file, so it is in no argv, environment, unit file or log, and the
+     agent and the script read only the entry's source, mount point and type. `noauto` keeps the
+     boot from mounting it twice. Without either, recovery cuts, stops and waits, then reports
+     `unreachable` (`no_mount_config`), and the root stays down until you remount it by hand.
+
+   - **An outside provisioner's mount script** should mount only when nothing is mounted (a
+     `mountpoint -q` guard), or it races recovery. One that takes no arguments cannot be given
+     `noshare`, so a mount that rejoined an old client fails the probe and is `stale`, and one
+     that passes the key in `mount`'s arguments shows it in `/proc/<pid>/cmdline` while it runs.
+     Ask its owner to mount with `mount -i -T` from a 0600 fstab file, with `noshare`, as above.
+   - **`systemd-run --scope` must work on the host.** The agent runs each check in its own
+     transient scope; without one every check fails with an error line and the gate never opens,
+     so no shared worker starts (fail-closed).
+
+6. **The upgrade order: the host bundle, then the control plane, and the relay before any
+   `SH_RELAY_LIVENESS=1`.** Upgrade each shared host's bundle (worker, agent, shared-root script and
+   units, together; then restart the workers, item 4) before the control plane.
+   - **On each host, stop every shared worker, then start them all on the new binary.** Never roll
+     one shared worker at a time on a shared host. A new worker's fence cuts the host's one shared
+     mount, and an older worker beside it does not check the gate after its fsyncs: an fsync of the
+     older one that spans the cut can return success, and its Exec is reported done with its data
+     dropped. `install-host.sh` warns
+     (`WARNING: sbx-worker@<id> on this host still run(s) another build than ...`) when it starts a shared worker beside another that runs an older build; it
+     restarts nothing else, so stop and start the rest yourself:
+
+     ```bash
+     units=$(sudo grep -l '^SH_WORKSPACE_SHARED=1$' /etc/sbx/workers/*.env |
+       sed 's#.*/\(.*\)\.env$#sbx-worker@\1.service#')
+     sudo systemctl stop $units && sudo systemctl start $units
+     ```
+
+     The start runs only while the gate is open; the agent's next wanted run starts any it skipped.
+
+     `install-host.sh` refuses a shared worker (`SBX_SHARED` set) on a host without the shared-root
+     recovery (`sbx-shared-root.sh` and `sbx-shared-recover.path` and `.service`, which
+     `install-host.sh --host-agent` installs): install the host agent first. A worker on a host
+     that never ran the shared-root script (no `/run/sbx/shared/armed`) does not cut the mount at
+     its fence, as before this release.
+
+   - **Then the control plane, promptly.** A control plane upgraded first reads a report without
+     `freezeS` as missing a term, so every build that would fail over is `stuck: incomplete` until
+     every shared host reports it: no build moves, none moves early. While the control plane rolls,
+     keep one replica or the sweep off (`SH_FAILOVER` unset): an older replica still waits 330 s,
+     does not count a `stale` host as lost, and moves to a host whatever its shared root says. While
+     the control plane is still older and the hosts are new, the wait stays 330 s and ignores
+     `freezeS`: the freeze bound then holds only inside the 30 s margin, of which the freeze term
+     uses 6 s. That is safe, with less margin than designed, so upgrade the control plane soon after
+     the hosts.
+   - **The relay before any `SH_RELAY_LIVENESS=1`.** Set it on a worker only once every relay runs
+     this release: a worker that requires the frame refuses an older relay, re-dials and never
+     serves through it.
+
+7. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
    Upgrade the relay to this release first: only it drops a checked session whose live writes stop
    landing (the `attach for <id> closed: ...` line under [Reading the logs](#reading-the-logs)),
    which is what makes a lapsed marker mean the old worker stopped. The control plane
@@ -769,14 +856,14 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    turns on the sweep. `setup.sh` does not write either yet: set them on the
    Deployments by hand. `SH_FAILOVER_MARGIN_SECONDS` (default 30) and `SH_OWNER_LIVE_SECONDS`
    (default 90, at least 90) stay at their defaults unless you have a reason.
-6. **The control plane's and the relay's clocks agree, well within 30 s.** A host's last inventory
+8. **The control plane's and the relay's clocks agree, well within 30 s.** A host's last inventory
    time is the clock of the replica that received it, and another replica's sweep compares it with
    its own. A build's live marker (`liveAt`) is the relay's clock, and the sweep compares it with
    the control plane's: the relay drops a session whose live writes stop landing after 60 s, and a
    marker holds off a move for `SH_OWNER_LIVE_SECONDS` (90 s), so a relay clock more than 30 s
    behind the control plane's lets a build be marked and moved while the relay still holds its
    worker.
-7. **No would-be target is `incompatible` for the build.** A move goes only to a host that holds a
+9. **No would-be target is `incompatible` for the build.** A move goes only to a host that holds a
    verified copy, and a copy that ended `incompatible` on a host (its probe failed twice in a row,
    or its instance type or egress CA is not the host's:
    [Distribution copies](#distribution-copies-publish-and-copy)) is never retried there. That host
@@ -785,17 +872,29 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    copy assignments, so each host copies and probes it afresh. There is no route to clear one
    host's assignment.
 
-**Open risk: a host that keeps CephFS but loses both the relay and the control plane.** Its
-workers self-fence (they kill their VMs and bound the pool close and the shared root's `syncfs` by
-30 s each), but a `syncfs` that times out does not stop the kernel: it keeps writing the dirty pages
-back afterwards. That host's agent is silent, so the takeover goes ahead, and Ceph never evicts a
-client that still talks to it. Its late writeback can then land on a workspace another host now
-serves. A host that froze and thaws into the same partition before its Ceph session is
-auto-closed is a second way in: its workers notice the lost relay only after the thaw, so their
-self-fence can end after the move. Later changes (the agent's mount recovery, and a worker that
-fences at once when it finds it was frozen) address both. Until then, do not rely on
-`SH_FAILOVER` where that partition is possible: a host whose network to the control plane and the
-relay can fail while its storage network stays up.
+**A host that keeps CephFS but loses both the relay and the control plane** is the partition the
+earlier release warned about. Two ways it could write after the move are now closed:
+
+- **The kernel's writeback after a timed-out `syncfs`.** A fence whose pool close or `syncfs`
+  times out (or fails) now ends in a forced unmount of the shared root (the cut, exit 76), which
+  aborts the client's requests and discards its dirty pages. A live run saw 64 MiB of dirty pages
+  discarded and none of them land in the 180 s after the network healed.
+- **A host that froze and thaws into the partition.** A worker that finds it was frozen (its 1 s
+  ticker more than 5 s late) fences at once, with no flush, and `T_fence` counts the 6 s.
+
+What remains:
+
+- **A narrowed warning: bytes already in TCP.** Writes the kernel had handed to TCP before the cut
+  could still reach an OSD if the host's path to the OSDs stalled while its path to the MDS held,
+  for longer than `T_fence`, and then healed within TCP's retransmission horizon. That was not
+  seen, and nothing in `T_fence` covers it. If your storage network can lose the OSDs while it
+  keeps the MDS for minutes, do not rely on `SH_FAILOVER` there.
+- **Never `SIGSTOP` or `ptrace` a shared worker** (no `kill -STOP`, no `gdb -p`, no `strace -p`).
+  The freeze watch sees only its own process stopped: a stopped worker's VMs keep running and
+  writing through a live Ceph session, and if the host's agent then goes silent, the build moves
+  under them. To stop a shared worker, stop its unit. Detecting it from the agent is a later
+  change. A hypervisor pause the host's own clock does not count is not seen either; the KVM hosts
+  are bare metal.
 
 **With the relay's `SH_FAILOVER=1`, a Redis stall over 60 s ends checked attaches**, even with the
 control plane's failover off: the relay closes every checked session whose live writes stop
@@ -812,34 +911,44 @@ host its ownership record names) last reported `limits.shared`, that host's last
 first sweep that sees it writes `orphanAt` on the record, and the wait runs from there. Until 60 s
 after a control-plane process starts, no host reads as silent: after an outage every stored time is
 old because nobody was listening. A mark set before the start is kept through that grace and
-answered: its wait, or stuck with a fence refusal or `relay_too_old`. A report or a re-attach
-clears the mark.
+answered: its wait, or stuck with a fence refusal or `relay_too_old`. A host whose fresh report
+says its `sharedRoot` is `stale` or `unreachable` is lost just the same, without the 60 s of silence
+(the line says `reports its shared root stale`), and waits the same full `T_fence`: the report
+starts the wait, it does not shorten it. `recovering` and `unknown` count only through silence.
+Which report counts is the later of the stored one and the replica's in-memory one. A re-attach
+clears the mark, and so does a report that is neither silent nor `stale` or `unreachable`; a report
+that still says `stale` keeps it.
 
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
 
-    T_fence = max(T_ceph, max detectS + max fsyncS + max selfFenceS + max flushS) + margin
+    T_fence = max(T_ceph + max freezeS, max detectS + max fsyncS + max selfFenceS + max flushS) + margin
     T_ceph  = max sessionAutocloseS
 
-At the defaults that is max(300, 40 + 30 + 60 + 60) + 30 = 330 s. `fsyncS` is in the workers' side
-because a worker's self-fence timer starts only once its in-flight Execs' fsync has ended.
+At the defaults that is max(300 + 6, 40 + 30 + 60 + 60) + 30 = 336 s. With a Ceph side of 60 s (the
+target, once a frozen-client run allows `session_timeout`) it is max(66, 190) + 30 = 220 s, and 195 s
+with `SH_RELAY_LIVENESS=1` on every worker (`detectS` 15). At the default, the liveness frame
+shortens nothing: the Ceph side dominates. `fsyncS` is in the workers' side because a worker's
+self-fence timer starts only once its in-flight Execs' fsync has ended; `freezeS` is on the Ceph
+side because a worker frozen before the partition fences at most that long after its thaw.
 
 Once `orphanAt` plus `T_fence` has passed, the build moves to a host other than the owner that has
-reported in the last 60 s, reports `limits.shared` with a `fence` block, holds the build, and built
-it or was assigned its copy (never one that found it `incompatible`): fewest running workers first,
-then the host id. The move lands only if the record still has the same epoch and the same
+reported in the last 60 s, reports `limits.shared` with a `fence` block and its `sharedRoot` `ok`,
+holds the build, and built it or was assigned its copy (never one that found it `incompatible`):
+fewest running workers first, then the host id. The move lands only if the record still has the same epoch and the same
 `orphanAt`, and no fresh live marker: a worker that came back meanwhile cancels it.
 
 A build that cannot move stays orphaned, with a reason:
 
-| Reason                    | Means                                                                                                                                                                                                                                                                                                              |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `no_report`               | no host has a stored report with `limits.shared`                                                                                                                                                                                                                                                                   |
-| `incomplete`              | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed                                                                                                                                                  |
-| `blocklist_off`           | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                                                                                                                                                                   |
-| `fsync_not_below_timeout` | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                                                                                                                                                                               |
-| `relay_too_old`           | no live write from a relay at this release (one with the live-lost drop) since the record was written: an older relay attached it last, or none has since a move, a heal or the upgrade. Most likely an un-upgraded relay: upgrade it first. The build waits for its own host, whose return clears the orphan mark |
-| `no_failover_target`      | no other fresh shared host holds a verified copy                                                                                                                                                                                                                                                                   |
+| Reason                      | Means                                                                                                                                                                                                                                                                                                              |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `no_report`                 | no host has a stored report with `limits.shared`                                                                                                                                                                                                                                                                   |
+| `incomplete`                | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed                                                                                                                                                  |
+| `blocklist_off`             | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                                                                                                                                                                   |
+| `fsync_not_below_timeout`   | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                                                                                                                                                                               |
+| `relay_too_old`             | no live write from a relay at this release (one with the live-lost drop) since the record was written: an older relay attached it last, or none has since a move, a heal or the upgrade. Most likely an un-upgraded relay: upgrade it first. The build waits for its own host, whose return clears the orphan mark |
+| `target_shared_root_not_ok` | every fresh host holding a verified copy reports its shared root other than `ok` (stale, unreachable, recovering or unknown). Recover that host's shared root ([Shared-root recovery](#shared-root-recovery)); the move follows at the next sweep once one reports `ok`                                            |
+| `no_failover_target`        | no other fresh shared host holds a verified copy                                                                                                                                                                                                                                                                   |
 
 A host with no stored report at all, or a malformed one, is unknown: its builds get no decision,
 and it is never read as silent.
@@ -857,9 +966,112 @@ kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGETALL sbx:host-fence |
   paste - - | jq -rR 'split("\t") | .[0] as $h | (.[1] | fromjson) as $r
     | select($r.shared or $r.fence) | ($r.fence // {}) as $f
     | select(([$f.sessionTimeoutS, $f.sessionAutocloseS, $f.blocklistOnTimeout, $f.selfFenceS,
-        $f.fsyncS, $f.detectS, $f.flushS] | any(. == null)) or $f.blocklistOnTimeout == false
+        $f.fsyncS, $f.detectS, $f.flushS, $f.freezeS] | any(. == null)) or $f.blocklistOnTimeout == false
         or $f.fsyncS >= $f.sessionTimeoutS) | "\($h) \($r.fence // "no fence block")"'
 ```
+
+### Shared-root recovery
+
+A shared worker's fence ends in one of two exits (journal: `journalctl -u sbx-worker@<id>`):
+
+- **Exit 75: the relay was lost and the flush finished.** It killed its VMs, closed the pool and
+  ran `syncfs` of the shared root, both within 30 s and with storage healthy, and logs
+  `self-fence: flushed; exiting 75`. systemd restarts it after 5 s, as for any failure.
+- **Exit 76: storage in doubt.** A probe or an Exec's fsync failed or timed out, a flush step did,
+  or the worker found it was frozen (`self-fence: frozen: no tick for <gap>, above the 6s bound`, which skips the flush). It
+  removes `/run/sbx/shared/ok`, so no other shared worker on the host starts or reports an Exec
+  done; force-unmounts the shared root (`forced unmount of <point>: busy; the abort was sent` is
+  the usual answer, and expected: files are open, but the abort has run); files
+  `/run/sbx/shared/recover-<id>`; and exits 76 (`self-fence: exiting 76`). systemd does not restart
+  a 76.
+
+One mount serves every worker on the host, so a 76 takes the host's other shared workers down too:
+their Execs in flight fail as in a relay drop, and recovery stops them. A clean 75 never cuts.
+
+**The recovery.** The request starts `sbx-shared-recover.service`
+(`journalctl -u sbx-shared-recover -o cat`, one `{"sharedRoot":<step>,...}` line per step), which
+runs `sbx-shared-root.sh recover` in the host's mount namespace: close the gate (`recovering`),
+`umount -f` the shared mount, stop every shared worker, wait up to `SBX_SHARED_STALE_S` (60 s; at
+least 45, above the worker unit's 30 s stop timeout) for their cgroups to empty (a cut that failed is
+reported `stale`, `cut_failed`, only after this wait), `umount -l` what is left of the old mount, mount it afresh (the provisioner's
+script, else `SBX_SHARED_FSTAB` with `noshare`; a mount already back is accepted only by the
+probe), write, fsync and read back a probe file, and open the gate (`ok`). It starts no worker: the
+agent's next wanted run, at most 15 s later, starts the ones the wanted state lists. Each step is
+bounded, and a step stuck on the dead mount is abandoned, never waited on.
+
+**The gate.** Each shared worker's unit has the drop-in
+`/etc/systemd/system/sbx-worker@<id>.service.d/shared.conf`:
+
+```ini
+[Service]
+ExecCondition=/usr/bin/test -e /run/sbx/shared/ok
+RestartPreventExitStatus=76
+```
+
+No start runs while `ok` is absent, systemd's restart, the agent's start or yours: the unit stays
+inactive (`systemctl show -p ConditionResult sbx-worker@<id>` says `no`). The agent starts no
+shared worker while the state is not `ok`, and says so once per state:
+`{"agent":"held","workers":[...],"sharedRoot":{...},"gate":"<state>",...}`. Before each inventory
+the agent runs `sbx-shared-root.sh check` (in a transient `sbx-shared-check-*.scope`): it opens the
+gate on a root that is mounted and passes the probe (after a boot, or a root you fixed by hand),
+never while a recovery request waits or appears during its probe. With no shared worker left, it
+asks for a recovery (`recover-agent-check`) at once when the root is mounted and fails its probe,
+with or without a mount config (the recovery's cut comes first; with no config it then reports
+`unreachable`, `no_mount_config`), and at most once per `SBX_SHARED_RETRY_S` when the root is gone
+and there is a mount config. The
+inventory carries the state as `sharedRoot`.
+
+**The states.** The files in `/run/sbx/shared/` hold `{since, reason}`; the script reads its
+settings from the agent's env file, so run it by hand with that file loaded:
+
+```bash
+sudo sh -c 'set -a; . /etc/sbx/host-agent.env; exec /usr/local/libexec/sbx-shared-root.sh status'
+```
+
+`check` in place of `status` runs a check at once; the agent's next wanted run (at most 15 s) runs
+one anyway.
+
+| State         | Means                                                                   | What to do                                                                                                                                                                                            |
+| ------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ok`          | the gate is open: the root was mounted and probed                       | nothing                                                                                                                                                                                               |
+| `recovering`  | a recovery is running                                                   | wait: it is bounded (15 minutes at the bounds' maxima); a check counts one older than that as `stale`, `recovery_stuck`                                                                               |
+| `unreachable` | the root is not mounted, does not write, or recovery could not mount it | read the reason. `no_mount_config`: no provisioner's script and no `SBX_SHARED_FSTAB`; remount by hand, then run `check`. `mount_failed`, `mount_refused`, `bad_setting`: fix the cause, then `check` |
+| `stale`       | a process the cut did not free, or a fresh mount that fails its probe   | **reboot the host.** Nothing else clears it: it is kept until `/run` is cleared                                                                                                                       |
+| `unknown`     | no state yet (before the first check), or a status that failed          | the next wanted run's check decides                                                                                                                                                                   |
+
+`stale`'s reasons: `processes_left: <units>` (a worker or its VMs outlived the wait), `cut_failed`,
+`detach_failed`, `probe_failed` and `recovery_stuck`. The control plane counts a `stale` or
+`unreachable` host as lost: its builds move after `T_fence`, and the host is no move target until
+it reports `ok`. A live run on the deployment's kernel showed `umount -f` freeing calls stuck in D
+state, so `stale` should be rare; when it comes, the host can't write to the shared root until it
+is rebooted, and nothing is lost by rebooting it: its builds have moved or will.
+
+**When the gate stays shut:**
+
+- **A recovery request nobody consumes.** `sbx-shared-recover.path` that hit its start limit
+  leaves `recover-*` files waiting, and a check never opens the gate while one waits (fail-closed):
+  `systemctl status sbx-shared-recover.path` shows it. Clear it with
+  `sudo systemctl reset-failed sbx-shared-recover.path sbx-shared-recover.service`, then
+  `sudo systemctl start sbx-shared-recover.path`; the waiting request then fires. Until then the
+  host can read lost with no cut behind it: `check` reports `unreachable` before it files its
+  request, so the control plane may move the host's builds while no `umount -f` has run. Clear the
+  start limit before anything else when a host reads `unreachable` and no recovery is logged.
+- **A worker unit in `start-limit-hit`.** systemd counts a start skipped by the gate against
+  `StartLimitBurst` (5 in 300 s), since it tests the limit before `ExecCondition=`. A worker whose
+  restarts met a closed gate several times stays failed after the gate opens:
+  `sudo systemctl reset-failed sbx-worker@<id>`, and the next wanted run starts it.
+- **A stuck check scope.** A check whose probe is stuck on a dead mount stays in its
+  `sbx-shared-check-*.scope`, and the agent skips every check while one is active (one error line
+  names it). `umount -l` of the root alone does not free it: the probe still holds the old
+  superblock, so the scope stays and every check is skipped. Let recovery run, or reboot.
+- **No `systemd-run --scope`.** Every check fails with an error line, and the gate never opens.
+- **A host agent uninstalled.** `--uninstall-host-agent` leaves the shared workers' drop-ins in
+  place. After a reboot nothing writes `ok`, so those workers stay stopped until the host agent is
+  installed again (fail-closed). Uninstall the workers first if the host leaves the deployment.
+
+**A false freeze.** A host so starved that a worker's ticker misses more than 5 s (heavy swapping,
+a long kernel stall) fences as if frozen. That costs availability, not safety, but host-wide: the
+cut takes every shared worker on the host down, and recovery brings them back.
 
 ### What a user sees
 
@@ -905,13 +1117,25 @@ again`, and `... move to <host> answered <live|stale|missing>; retrying next tic
   `503 redis_unavailable` with `the build owner record for <id> in sbx:build-owner is malformed
 (redis is answering)`: the record is at fault, not Redis.
 
+- `failover: build <id> orphaned: owner <host> reports its shared root stale, no live worker` (or
+  `unreachable`): the mark of a host lost by its own report; the same full wait starts.
+
 The relay (`deployment/sandbox-relay`) logs `attach for <id> closed: its ownership live marker could not be refreshed for 60 s`
 when a checked session's live writes stop landing for 60 s: it closes the stream so the worker
 self-fences before its marker lapses. The host agent
 (`journalctl -u sbx-host-agent -u sbx-host-agent-wanted`; both units send inventories) logs a
 `fence terms: ...` error line, naming the env file, when it cannot read a worker's terms (no
 binary, an older one without `-fence-times`, a value the worker would refuse, an unreadable file);
-the inventory then carries no worker terms, and failover stays off with `incomplete`.
+the inventory then carries no worker terms, and failover stays off with `incomplete`. It also logs
+the shared root's `held` line, the check's JSON lines and the `sharedHeld` count in its summary
+([Shared-root recovery](#shared-root-recovery)). A shared worker logs, at start,
+`shared root <root> on <point> (<type>); forced unmount on storage doubt: yes|no` (`no` for a
+filesystem the worker does not cut, so recovery's `umount -f` is the cut), and `no shared-root
+recovery marker at /run/sbx/shared/armed yet` on a host whose recovery has not run since boot: until
+it has, the gate reads open to the worker and the probe alone judges storage. A worker that
+requires the liveness frame logs `relay sends no liveness frames (SH_RELAY_LIVENESS=1 requires
+them)` and re-dials when its relay is older; one whose relay goes quiet for 15 s ends the attach with
+`no frame from the relay within the liveness deadline`.
 
 To see the stored state:
 
@@ -932,17 +1156,19 @@ kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGET sbx:build-owner <build 
 - **One bad worker env file turns failover off for the whole deployment**: the agent then reports
   none of its host's worker terms, not the terms of the other workers, and `T_fence` is the largest
   over every host's report, so one unknown term blocks every move, not only that host's builds.
-- **The agent reads only `SH_WORKER_SELF_FENCE_SECONDS=` and `SH_EXEC_FSYNC_SECONDS=` lines that
-  start at the line's first character.** A line with leading spaces is skipped, so the run uses
-  the default: write the two without indentation.
+- **The agent reads only `SH_WORKER_SELF_FENCE_SECONDS=`, `SH_EXEC_FSYNC_SECONDS=` and
+  `SH_RELAY_LIVENESS=` lines that start at the line's first character.** A line with leading
+  spaces is skipped, so the run uses the default: write the three without indentation.
+- **The agent reports the env file on disk, not the running worker.** A hand edit of an `<id>.env`
+  changes the next report at once, before the worker uses it: restart the worker after the edit.
 - **The control plane's and the relay's clocks must agree, well within 30 s** (above).
 
 ### What comes later
 
-A later change (host failover plan 4b) adds the maintenance drain (a host releases its builds
-explicitly, so they move with no wait), a relay-to-worker liveness frame (a worker notices a lost
-relay sooner, which shortens `detectS`), and the agent's mount recovery (it remounts a stale shared
-root, reports it, and closes the open risk above).
+A later change (host failover plan 4c) adds the maintenance drain (a host releases its builds
+explicitly, so they move with no wait), an operator view of owners, copies and failures, `mocactl`
+waits on create and activate, and the agent's detection of a stopped shared worker. After it, the
+default template becomes copied builds.
 
 ## Installing a registered build's worker by hand
 
@@ -1356,7 +1582,8 @@ install-host.sh --agent DIR --token-file /etc/sbx/workers/<worker>.token --snaps
   `worker-defaults.env` holds exactly `RELAY_ADDR`, `RELAY_TLS`, `SH_WORKSPACE_IDLE`,
   `SH_WORKSPACE_IMAGE_MB`, `SH_LEASE_IDLE_CEILING_S`, `SH_LEASE_CACHE_DROP_S`,
   `SH_LEASE_CACHE_DROP_CEILING_S`, `SH_LEASE_FPR_ORDER` and, when set, `SH_LEASE_HINTS`,
-  `SH_LEASE_TIMING`, `SH_WORKER_SELF_FENCE_SECONDS` and `SH_EXEC_FSYNC_SECONDS`, checked as a worker
+  `SH_LEASE_TIMING`, `SH_WORKER_SELF_FENCE_SECONDS`, `SH_EXEC_FSYNC_SECONDS` and
+  `SH_RELAY_LIVENESS` (`0` or `1`), checked as a worker
   bundle's are. Any other key, `SANDBOX_TOKEN` and
   `SANDBOX_ID` included, is refused. It may also hold a `relay-ca.crt`. The worker id is the
   template record's `worker`, which must be a template worker's (`sbx_<template>_<12 hex>`).
@@ -1391,8 +1618,11 @@ sudo deploy/sbx/install-host.sh --uninstall-host-agent
 ```
 
 It disables both timers and removes exactly the files the installer recorded (the `host-agent` lines
-of `/etc/sbx/manifest`): the env file, token, API CA, `/etc/sbx/host-agent/`'s files, the script and
-the four units. The agent's state under `/srv/sbx` stays. Then drop the host from
+of `/etc/sbx/manifest`): the env file, token, API CA, `/etc/sbx/host-agent/`'s files, the two
+scripts and the six units (`sbx-shared-recover.path` and `.service` among them). The agent's state
+under `/srv/sbx` stays. The shared workers' start-gate drop-ins stay too: after a reboot those
+workers stay stopped until the host agent is installed again
+([Shared-root recovery](#shared-root-recovery)). Then drop the host from
 `SBX_TEMPLATE_HOSTS` and re-run `setup.sh` to revoke its token.
 
 - **An agent installed by hand, without the installer,** has no such lines: run

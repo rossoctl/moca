@@ -83,9 +83,18 @@ type Config struct {
 	// the hook is what makes Serve advertise it. It runs inline on the receive loop: no later
 	// frame is read until it returns. A non-nil error ends the connection like any other fatal
 	// receive error: Serve returns it and the caller re-dials. That is how a worker refuses a
-	// relay it cannot trust (one that does not check epochs). Nil leaves the Hello exactly as
-	// configured.
-	OnWelcome func(epochChecked bool) error
+	// relay it cannot trust (one that does not check epochs, or, for a worker that requires
+	// them, sends no liveness frames). Nil leaves the Hello exactly as configured.
+	OnWelcome func(Welcome) error
+	// Liveness advertises LivenessCapability, so the relay sends a RelayLiveness frame on the
+	// interval its welcome names. It needs OnWelcome, which advertises WelcomeCapability: the
+	// relay honours the one only beside the other. False leaves the Hello as configured.
+	Liveness bool
+	// OnFrame, when set, is called for every ServerFrame read, of any kind, before it is
+	// dispatched: a frame of any kind shows the relay is alive and still holds this stream (the
+	// liveness watch, host failover §6.4). It runs inline on the receive loop, so it must not
+	// block.
+	OnFrame func()
 	// Serving, when set, is asked before each Exec, Release and LeaseControl is dispatched;
 	// false refuses it at once with NotAttachedMsg and the runner never sees it. It is how a
 	// shared-workspace worker serves an attach only once that attach's own welcome has been
@@ -469,10 +478,16 @@ func (s *Session) Serve(ctx context.Context, st Stream) error {
 	// so there is nothing to race and no need for the outbound channel just to
 	// guarantee it is first.
 	caps := s.cfg.Capabilities
-	if s.cfg.OnWelcome != nil {
+	advertise := func(want string) {
 		// A fresh slice, so appending never writes into the caller's backing array.
-		caps = slices.DeleteFunc(slices.Clone(caps), func(c string) bool { return c == WelcomeCapability })
-		caps = append(caps, WelcomeCapability)
+		caps = slices.DeleteFunc(slices.Clone(caps), func(c string) bool { return c == want })
+		caps = append(caps, want)
+	}
+	if s.cfg.OnWelcome != nil {
+		advertise(WelcomeCapability)
+	}
+	if s.cfg.Liveness {
+		advertise(LivenessCapability)
 	}
 	if err := st.Send(&pb.WorkerFrame{Msg: &pb.WorkerFrame_Hello{Hello: &pb.Hello{
 		SandboxId:    s.cfg.SandboxID,
@@ -696,6 +711,9 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 		if err != nil {
 			return err
 		}
+		if s.cfg.OnFrame != nil {
+			s.cfg.OnFrame()
+		}
 		if refused, err := s.refuseUnwelcomed(c, sf); refused || err != nil {
 			if err != nil {
 				return err
@@ -742,7 +760,7 @@ func (s *Session) recvLoop(ctx context.Context, c *conn) error {
 			if s.cfg.OnWelcome == nil {
 				continue
 			}
-			if err := s.cfg.OnWelcome(m.Welcome.GetEpochChecked()); err != nil {
+			if err := s.cfg.OnWelcome(welcomeOf(m.Welcome)); err != nil {
 				return fmt.Errorf("welcome: %w", err)
 			}
 		}

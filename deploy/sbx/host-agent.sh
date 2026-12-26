@@ -110,6 +110,36 @@
 # this host's workspaces is bounded by, the Ceph session settings (SBX_CEPH_*) and the worker's own
 # (microvm-worker -fence-times); see fence_report().
 #
+# The shared root's gate (host failover §6.7, plan 4b D8-D11), with SBX_SHARED. sbx-shared-root.sh
+# (deploy/sbx/shared-root.sh, installed beside this script; SBX_SHARED_ROOT_SCRIPT names another)
+# recovers the shared mount after a fence and keeps its state in /run/sbx/shared (tmpfs).
+#   - Every inventory first runs its `check`, which opens the gate (/run/sbx/shared/ok) on a mounted
+#     root that probes healthy, or asks the recovery unit to remount one that does not. It runs in a
+#     transient scope of its own (systemd-run --scope, sbx-shared-check-<epoch>-<pid>-<n>.scope): a
+#     probe the script abandons in D state on a dead mount stays in that scope, never in this unit's
+#     cgroup, so it cannot hold this oneshot in `deactivating`, nor the timer's next run behind it.
+#     While such a scope is still active, no other check runs (one error line each time): one stuck
+#     probe per host at most. Its output goes to a file, never a pipe, so a stuck child does not hold
+#     the run either; its JSON lines are passed through. A failed check is an error line, and the gate
+#     is left as it was. With no systemd-run on PATH the check runs as it is, said once per boot.
+#   - The inventory then carries `sharedRoot`, the script's `status`: {state: ok|recovering|stale|
+#     unreachable, since, reason (when not empty)}. A status that fails, prints anything else (its
+#     `unknown` too: no check has written a state), or no script, is sent as {state: unknown, since:
+#     now, reason}, with an error line: never left out, so the control plane can tell it from an older
+#     agent, and an unknown shared root is never a failover target. Nothing here writes or clears a
+#     state: `stale` holds until a reboot, and is reported while it holds.
+#   - The start gate: while status (read again at each activation) says anything but ok, a shared
+#     worker (its env file's SH_WORKSPACE_SHARED neither empty nor 0; a worker not installed yet would
+#     be) is neither started, nor installed (an install writes the shared root), nor reinstalled; a
+#     running one is left to the recovery, which stops it. An unshared one is started whatever the
+#     state. A start that returns with the unit inactive (its ExecCondition found the gate closed
+#     since the status was read) is held too, not reported attached. Held workers are said in one
+#     `held` line per state (.agent-held in the script's state directory, tmpfs, keeps the state last
+#     said; ok removes it), counted in the summary ("sharedHeld") and never reported to the control
+#     plane, which reads sharedRoot. The worker's drop-in (install-host.sh: ExecCondition=/usr/bin/test
+#     -e /run/sbx/shared/ok, RestartPreventExitStatus=76) holds every other start too, systemd's own
+#     auto-restart included. With ok, the first run starts them.
+#
 # Preemption (docs/specs/2026-12-04-self-serve-templates-without-an-operator-design.md §7.3): the
 # wanted answer's `preempt` lists personal workers the control plane asks this host to stop to make
 # room for a system-wide build (`for`). The control plane asks only a host whose inventory's limits
@@ -304,6 +334,23 @@
 #                            The three are reported, with SBX_SHARED, in the inventory's `fence`; an
 #                            unset one is left out of it, and a host that has not set all three gets
 #                            no failover (host failover §6.4)
+#   SBX_SHARED_FSTAB         optional, with SBX_SHARED: the fstab file sbx-shared-root.sh remounts the
+#                            shared root from after a fence (plan 4b D10): a plain absolute path to a
+#                            file of mode 0600 owned by the running user, with exactly one entry, of
+#                            type ceph, whose mount point holds SBX_SHARED. Only its mount point and
+#                            type are read here, never its key
+#   SBX_SHARED_STALE_S       45 to 600, default 60 (above the worker unit's TimeoutStopSec=30 and a
+#                            margin: a shared worker's ordinary stop is never read as stale, a
+#                            reboot); SBX_SHARED_PROBE_S and SBX_SHARED_CUT_S 1 to 30,
+#                            default 10 and 30; SBX_SHARED_MOUNT_S 1 to 120, default 120;
+#                            SBX_SHARED_RETRY_S 0 to 3600, default 60: sbx-shared-root.sh's bounds
+#                            (empty is the default), checked here with its ranges, whole seconds
+#                            without a leading zero, but for 0 for the probe, cut and mount bounds: the
+#                            script takes 0 as its own test seam ("has fired by the first check"),
+#                            which in production would abandon every probe, cut or mount at once and
+#                            end every recovery stale. This agent's tests mock the script, so it
+#                            refuses 0 for all three, as --check (and so install-host.sh --host-agent)
+#                            does
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -374,7 +421,8 @@
 # "egressRead","egressAccepted","egressRefused","egressSkipped","egressRejected","egressNotOurs"; then,
 # when there is something to say about memory, "psi":"absent", "sliceUnread":[<worker id>...] and
 # "memfileMismatch":<n>; then "startQueued":<n> when the start limit left wanted workers for a later
-# run; then "graced":<n> when the idle grace keeps any. A refusal of its own settings is exit 2.
+# run; then "graced":<n> when the idle grace keeps any; then "sharedHeld":<n> when the shared root's
+# gate held any shared worker. A refusal of its own settings is exit 2.
 set -euo pipefail
 # The variables the caller exported, before this script sets any default: for --check, which reads
 # host-agent.env as the unit would, so the file's values beat the defaults below but not the caller's.
@@ -382,6 +430,13 @@ CALLER_ENV=" $(compgen -e | tr '\n' ' ') "
 export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# sbx-shared-root.sh beside this script, as install-host.sh --host-agent installs both; in a checkout,
+# shared-root.sh beside it.
+if [[ -z "${SBX_SHARED_ROOT_SCRIPT:-}" ]]; then
+  SBX_SHARED_ROOT_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sbx-shared-root.sh"
+  [[ -e "$SBX_SHARED_ROOT_SCRIPT" || ! -e "${SBX_SHARED_ROOT_SCRIPT%/*}/shared-root.sh" ]] ||
+    SBX_SHARED_ROOT_SCRIPT="${SBX_SHARED_ROOT_SCRIPT%/*}/shared-root.sh"
+fi
 : "${SBX_TEMPLATE_BUILD:=$REPO_ROOT/deploy/sbx/template-onboarding/template-build.sh}"
 : "${SBX_INSTALL_HOST:=$REPO_ROOT/deploy/sbx/install-host.sh}"
 HOST_ID_RE='^[a-z0-9][a-z0-9-]{0,30}$'
@@ -400,7 +455,15 @@ CLAIMED=0 BUILT=0 FAILED=0 ERRORS=0 STARTED=0 STOPPED=0 REMOVED=0 INSTALLED=0 PR
 INSTALL_BACKOFF_S=300 # a failed agent install is retried no sooner (self-serve templates §4.1)
 JWS_RE='^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$'
 : "${SBX_SYS_ROOT:=/}" # a test seam: /proc, /sys
-MEM_SUMMARY='' START_SUMMARY='' GRACE_SUMMARY='' INFLIGHT=0
+MEM_SUMMARY='' START_SUMMARY='' GRACE_SUMMARY='' SHARED_SUMMARY='' INFLIGHT=0
+# The shared root (see the header): status's state and the inventory's sharedRoot, the gate's state at
+# this activation, the workers it held, and the checks this run made (each its own scope's name).
+SHARED_STATE='' SHARED_ROOT='' SHARED_GATE='' HELD='' SHARED_CHECKS=0
+AGENT_MODE='' # main's: --once, --wanted-only or --check (check_settings stats SBX_SHARED in two of them)
+# sbx-shared-root.sh's state directory (tmpfs): this agent keeps two files there, .agent-held (the state
+# its held line last said) and .agent-no-scope (the no-systemd-run warning said, once per boot).
+# SBX_SHARED_STATE is the script's own seam; SBX_SYSTEMD_RUN a test seam (a name not on PATH: none).
+SHARED_STATE_DIR="${SBX_SHARED_STATE:-/run/sbx/shared}" SYSTEMD_RUN="${SBX_SYSTEMD_RUN:-systemd-run}"
 BUILD_ID_RE='^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$'
 EGRESS=off EG_READ=0 EG_ACCEPTED=0 EG_REFUSED=0 EG_SKIPPED=0 EG_REJECTED=0 EG_NOT_OURS=0 EG_CODE=''
 EGRESS_BATCH=1000 EGRESS_BATCHES=10 EGRESS_BUDGET_S=120
@@ -427,7 +490,7 @@ jctl() {
 jctl_stopped() { [[ "$1" =~ ^[0-9]+$ ]] && { [[ "$1" == 124 ]] || (($1 > 128 && $1 != 141)); }; }
 
 check_settings() {
-  local t
+  local t v
   for t in jq curl df mktemp base64 sha256sum systemctl flock; do command -v "$t" >/dev/null || refuse "needs $t on PATH"; done
   SBX_SRV="${SBX_SRV-/srv/sbx}" SBX_ENV_DIR="${SBX_ENV_DIR-/etc/sbx}" SBX_UNIT_DIR="${SBX_UNIT_DIR-/etc/systemd/system}"
   [[ "$SBX_SRV" =~ ^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$ ]] || refuse "SBX_SRV='$SBX_SRV' must be an absolute path other than /"
@@ -436,14 +499,52 @@ check_settings() {
   # The shared root (host failover §3, §5; unset: the feature off), install-host.sh's check_shared rule
   # but for its device check: that one keeps an old worker binary off the shared root, and the
   # workers' installs make it; the agent writes only $SBX_SHARED/dist (publish, unpublish).
+  #   - Always, by the string alone: a plain absolute path, not SBX_SRV (as written or resolved; SBX_SRV
+  #     is local), inside it or around it.
+  #   - Only in a --once run and --check, which touch the shared mount anyway (distribution): that it
+  #     is a directory, and the same rule on its resolved path (a symlink into SBX_SRV). A
+  #     --wanted-only run never stats it, so a dead mount (a stat stuck in D state) cannot hang the
+  #     run that checks it and reports its state (sharedRoot): the check's own probe is bounded.
   if [[ -n "${SBX_SHARED:-}" ]]; then
-    local shared srv
-    [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE && -d "$SBX_SHARED" ]] ||
+    local shared srv srv_real=''
+    [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE ]] ||
       refuse "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared storage), named by an absolute path with no spaces and no trailing slash"
-    shared="$(cd "$SBX_SHARED" && pwd -P)" && srv="$(cd "$SBX_SRV" && pwd -P)" ||
-      refuse "cannot resolve SBX_SHARED='$SBX_SHARED' or SBX_SRV='$SBX_SRV'"
-    [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
-      refuse "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
+    srv_real="$(cd "$SBX_SRV" 2>/dev/null && pwd -P)" || srv_real="$SBX_SRV"
+    for srv in "$SBX_SRV" "$srv_real"; do
+      [[ "$SBX_SHARED" != "$srv" && "$SBX_SHARED" != "$srv"/* && "$srv" != "$SBX_SHARED"/* ]] ||
+        refuse "SBX_SHARED='$SBX_SHARED' must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
+    done
+    if [[ "$AGENT_MODE" != --wanted-only ]]; then
+      [[ -d "$SBX_SHARED" ]] ||
+        refuse "SBX_SHARED='$SBX_SHARED' must be an existing directory (the shared storage), named by an absolute path with no spaces and no trailing slash"
+      shared="$(cd "$SBX_SHARED" && pwd -P)" && srv="$(cd "$SBX_SRV" && pwd -P)" ||
+        refuse "cannot resolve SBX_SHARED='$SBX_SHARED' or SBX_SRV='$SBX_SRV'"
+      [[ "$shared" != "$srv" && "$shared" != "$srv"/* && "$srv" != "$shared"/* ]] ||
+        refuse "SBX_SHARED='$SBX_SHARED' ($shared) must not be SBX_SRV ($srv), inside it or contain it: SBX_SRV is this host's own storage"
+    fi
+  fi
+  # sbx-shared-root.sh's settings (it reads host-agent.env too), with its ranges but 0 for its probe,
+  # cut and mount bounds (see the header). Empty is the default.
+  local b lo hi
+  for b in SBX_SHARED_STALE_S:45:600 SBX_SHARED_PROBE_S:1:30 SBX_SHARED_CUT_S:1:30 SBX_SHARED_MOUNT_S:1:120 SBX_SHARED_RETRY_S:0:3600; do
+    v="${b%%:*}" lo="${b#*:}" hi="${b##*:}"
+    lo="${lo%:*}"
+    [[ -z "${!v:-}" ]] || { [[ "${!v}" =~ ^(0|[1-9][0-9]{0,3})$ ]] && ((${!v} >= lo && ${!v} <= hi)); } ||
+      refuse "$v must be whole seconds, $lo to $hi, without a leading zero (sbx-shared-root.sh's bound)$([[ "${!v}" != 0 ]] || echo ": 0 is shared-root.sh's test seam, and would abandon every step at once")"
+  done
+  # The operator's fstab for the remount (plan 4b D10): its mode, owner, entry count, type and mount
+  # point, as sbx-shared-root.sh checks them; only the mount point and type fields are read.
+  if [[ -n "${SBX_SHARED_FSTAB:-}" ]]; then
+    local fs="$SBX_SHARED_FSTAB" n mp ft
+    [[ -n "${SBX_SHARED:-}" ]] || refuse 'SBX_SHARED_FSTAB is set without SBX_SHARED: it remounts the shared root, which SBX_SHARED names'
+    [[ "$fs" =~ $PLAIN_PATH_RE && -f "$fs" ]] || refuse "SBX_SHARED_FSTAB='$fs' must name a file by a plain absolute path"
+    [[ "$(stat -c '%a %u' "$fs" 2>/dev/null || stat -f '%Lp %u' "$fs")" == "600 $(id -u)" ]] ||
+      refuse "SBX_SHARED_FSTAB ($fs) must be mode 0600 and owned by the running user: it holds the shared root's key"
+    read -r n mp ft < <(awk '!/^[[:space:]]*(#|$)/ { n++; mp = $2; t = $3 } END { print n + 0, mp, t }' "$fs")
+    [[ "$n" == 1 ]] || refuse "SBX_SHARED_FSTAB ($fs) must hold exactly one entry (it holds $n)"
+    [[ "$ft" == ceph ]] || refuse "SBX_SHARED_FSTAB ($fs): the entry's type must be ceph (a recovery mounts it with noshare)"
+    [[ "$mp" =~ $PLAIN_PATH_RE && ("$SBX_SHARED" == "$mp" || "$SBX_SHARED" == "$mp"/*) ]] ||
+      refuse "SBX_SHARED_FSTAB ($fs): the entry's mount point ($mp) must hold SBX_SHARED ($SBX_SHARED)"
   fi
   [[ "${SBX_API_URL:-}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || refuse 'SBX_API_URL must be https://<api host>'
   [[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"
@@ -727,18 +828,19 @@ memory_report() {
 # a takeover of this host's workspaces is bounded by. sessionTimeoutS, sessionAutocloseS and
 # blocklistOnTimeout are SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S and
 # SBX_CEPH_BLOCKLIST_ON_TIMEOUT (1 true, 0 false), each left out when unset. selfFenceS, fsyncS,
-# detectS and flushS are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
+# detectS, flushS and freezeS (the freeze watch's bound, which the control plane adds to the Ceph
+# side: plan 4b D7) are the worker's, as microvm-worker -fence-times (SBX_WORKER_BIN) prints them:
 # each the largest over a run with the worker defaults ($SBX_AGENT_BUNDLE/worker-defaults.env: a
 # worker yet to be installed) and one run per installed worker, with its $SBX_ENV_DIR/workers/<id>.env
 # over the unit's Environment= lines, as sbx-worker@.service layers them (install-host.sh writes the
-# defaults into that file). Each run gets only the unit's lines and the file's two term lines
-# (fence_env), never the rest of the file. A
-# longer term is the safe reading, so a worker an operator gave a longer one raises the report, and
-# none lowers it. The agent's own environment never sets the two terms a worker reads (the agent's
-# host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
-# flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the four
-# whole numbers) leaves all four out, with an error line naming its env file: no worker terms is no
-# failover of this host.
+# defaults into that file). Each run gets only the unit's lines and the file's term lines
+# (fence_env), never the rest of the file. A longer term is the safe reading, so a worker an operator
+# gave a longer one raises the report, and none lowers it: detectS is 15 only when every run requires
+# the relay's liveness frames. The agent's own environment never sets the terms a worker reads (the
+# agent's host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
+# flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the five
+# whole numbers, such as an older worker's four without freezeS) leaves all five out, with an error
+# line naming its env file: no worker terms is no failover of this host.
 fence_report() {
   local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
   local -a envs
@@ -764,7 +866,7 @@ fence_report() {
     done
     [[ -n "$failed" ]] ||
       terms="$(jq -cs '{selfFenceS: (map(.selfFenceS) | max), fsyncS: (map(.fsyncS) | max),
-        detectS: (map(.detectS) | max), flushS: (map(.flushS) | max)}' <<<"$runs")"
+        detectS: (map(.detectS) | max), flushS: (map(.flushS) | max), freezeS: (map(.freezeS) | max)}' <<<"$runs")"
   fi
   FENCE="$(jq -cn --arg t "${SBX_CEPH_SESSION_TIMEOUT_S:-}" --arg a "${SBX_CEPH_SESSION_AUTOCLOSE_S:-}" \
     --arg b "${SBX_CEPH_BLOCKLIST_ON_TIMEOUT:-}" --argjson w "$terms" '
@@ -774,35 +876,135 @@ fence_report() {
     + $w')"
 }
 
-# fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs. Only these:
+# fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs: the two
+# durations and SH_RELAY_LIVENESS, which decides the worker's detectS (15 with 1, else 40). Only these:
 # the run's environment is env's argv, which any user can read in the process list, and a worker's
 # env file can hold its SANDBOX_TOKEN (an install without --token-file). A later line wins, as in
 # systemd's EnvironmentFile=.
 fence_env() {
   local line
   while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ ! "$line" =~ ^(SH_WORKER_SELF_FENCE_SECONDS|SH_EXEC_FSYNC_SECONDS)= ]] || envs+=("$line")
+    [[ ! "$line" =~ ^(SH_WORKER_SELF_FENCE_SECONDS|SH_EXEC_FSYNC_SECONDS|SH_RELAY_LIVENESS)= ]] || envs+=("$line")
   done <"$1"
 }
 
 # fence_run ENV_FILE VAR=VALUE...: fence_report's one run of $bin -fence-times with that environment
-# (ENV_FILE names it in an error line), its four terms appended to fence_report's runs as one line;
+# (ENV_FILE names it in an error line), its five terms appended to fence_report's runs as one line;
 # false, with an error line, when it exits other than 0 or prints anything but exactly one JSON
-# object of the four whole numbers of seconds.
+# object of the five whole numbers of seconds (an older worker's four, without freezeS, is such a
+# line: the host fails closed until its bundle is upgraded, plan 4b D14).
 fence_run() {
   local name="$1" out rc=0 t
   shift
-  out="$(env -u SH_WORKER_SELF_FENCE_SECONDS -u SH_EXEC_FSYNC_SECONDS "$@" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
+  out="$(env -u SH_WORKER_SELF_FENCE_SECONDS -u SH_EXEC_FSYNC_SECONDS -u SH_RELAY_LIVENESS "$@" "$bin" -fence-times </dev/null 2>"$WORK/fence.log")" || rc=$?
   if ((rc != 0)); then
     error "fence terms: microvm-worker -fence-times with $name exited $rc ($(tail -n 1 "$WORK/fence.log")): the inventory's fence leaves the worker's out"
     return 1
   fi
-  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | {selfFenceS, fsyncS, detectS, flushS}
+  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | {selfFenceS, fsyncS, detectS, flushS, freezeS}
       | select(all(.[]; type == "number" and . >= 1 and . == floor)) | map_values(floor)' <<<"$out" 2>/dev/null)"; then
-    error "fence terms: microvm-worker -fence-times with $name printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one JSON object of the four whole numbers of seconds: the inventory's fence leaves the worker's out"
+    error "fence terms: microvm-worker -fence-times with $name printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one JSON object of the five whole numbers of seconds: the inventory's fence leaves the worker's out"
     return 1
   fi
   runs+="$t"$'\n'
+}
+
+# shared_check: sbx-shared-root.sh check, in a scope of its own, its output a file (see the header);
+# an error line when it fails or is not there. With SBX_SHARED only.
+shared_check() {
+  local sc="$SBX_SHARED_ROOT_SCRIPT" rc=0 scope=() stuck
+  if [[ ! -x "$sc" ]]; then
+    error "shared root: no sbx-shared-root.sh at $sc (SBX_SHARED_ROOT_SCRIPT; install-host.sh --host-agent installs it): no check opens the gate, and no shared worker is started"
+    return 0
+  fi
+  if command -v "$SYSTEMD_RUN" >/dev/null; then
+    # A check scope still active holds a probe stuck in D state (the script ended at its bound): no
+    # second one beside it, so a dead mount costs one stuck probe per host, not one per inventory.
+    stuck="$(systemctl list-units --type=scope --state=active --no-legend --plain --no-pager 'sbx-shared-check-*.scope' 2>/dev/null |
+      awk '$1 ~ /^sbx-shared-check-.*[.]scope$/ { print $1; exit }')" || stuck=''
+    if [[ -n "$stuck" ]]; then
+      error "shared root: $stuck is still active (a probe stuck in D state on the shared mount?): this check is skipped; the state is read as it is"
+      return 0
+    fi
+    SHARED_CHECKS=$((SHARED_CHECKS + 1))
+    scope=("$SYSTEMD_RUN" --scope --quiet --collect "--unit=sbx-shared-check-$(date +%s)-$$-$SHARED_CHECKS" '--description=sbx shared root check (host-agent.sh)' --)
+  elif [[ ! -e "$SHARED_STATE_DIR/.agent-no-scope" ]]; then
+    say "{\"agent\":\"warning\",\"why\":\"no $SYSTEMD_RUN on PATH: the shared root check runs in this unit's own cgroup, so a probe it leaves stuck in D state can hold the unit (said once per boot)\"}"
+    mkdir -p "$SHARED_STATE_DIR" 2>/dev/null && : >"$SHARED_STATE_DIR/.agent-no-scope" 2>/dev/null || true
+  fi
+  env SBX_SHARED="$SBX_SHARED" SBX_HOST_ID="$SBX_HOST_ID" SBX_ENV_DIR="$SBX_ENV_DIR" SBX_SRV="$SBX_SRV" \
+    ${scope[@]+"${scope[@]}"} "$sc" check </dev/null >"$WORK/shared-check.out" 2>&1 || rc=$?
+  cat "$WORK/shared-check.out"
+  ((rc == 0)) ||
+    error "shared root: sbx-shared-root.sh check exited $rc ($(tail -n 1 "$WORK/shared-check.out" | cut -c 1-300)): the gate is left as it was"
+}
+
+# shared_status: SHARED_STATE and SHARED_ROOT (the inventory's sharedRoot) from sbx-shared-root.sh
+# status; both empty, with an error line, when it fails or prints anything but one object of a known
+# state with its since (shared_check says it when the script is not there). With SBX_SHARED only.
+shared_status() {
+  local sc="$SBX_SHARED_ROOT_SCRIPT" out rc=0
+  SHARED_STATE='' SHARED_ROOT=''
+  if [[ ! -x "$sc" ]]; then
+    shared_unknown "no sbx-shared-root.sh at $sc"
+    return 0
+  fi
+  out="$(env SBX_SHARED="$SBX_SHARED" "$sc" status </dev/null 2>"$WORK/shared-status.err")" || rc=$?
+  if ((rc != 0)); then
+    shared_unknown "sbx-shared-root.sh status exited $rc ($(tail -n 1 "$WORK/shared-status.err" | cut -c 1-300))"
+    error "shared root: $(jq -r .reason <<<"$SHARED_ROOT"): the inventory reports it unknown, and no shared worker is started"
+    return 0
+  fi
+  if ! SHARED_ROOT="$(jq -cse 'select(length == 1) | .[0] | select(type == "object")
+      | select(.state == "ok" or .state == "recovering" or .state == "stale" or .state == "unreachable")
+      | select((.since | type) == "number" and .since >= 0 and .since == (.since | floor))
+      | {state, since} + (if (.reason | type) == "string" and .reason != "" then {reason: .reason[0:500]} else {} end)' <<<"$out" 2>/dev/null)"; then
+    shared_unknown "sbx-shared-root.sh status printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one object of a known state (ok, recovering, stale, unreachable) and its since"
+    error "shared root: $(jq -r .reason <<<"$SHARED_ROOT"): the inventory reports it unknown, and no shared worker is started"
+    return 0
+  fi
+  SHARED_STATE="$(jq -r .state <<<"$SHARED_ROOT")"
+}
+# shared_unknown REASON: sharedRoot {state: unknown, since: now, reason}, never left out, so a control
+# plane tells a shared root this agent cannot read from an older agent's silence (an unknown shared
+# root is never a failover target). SHARED_STATE stays empty: the gate is closed.
+shared_unknown() {
+  SHARED_ROOT="$(jq -cn --arg r "$1" --argjson t "$(date +%s)" '{state: "unknown", since: $t, reason: $r[0:500]}')"
+}
+
+# shared_worker WORKER: the worker runs in shared mode (its env file's SH_WORKSPACE_SHARED neither
+# empty nor 0, the janitor's fail-safe rule); one with no env file yet would, as this host has
+# SBX_SHARED (install-host.sh writes it into every worker it installs here).
+shared_worker() {
+  local f="$SBX_ENV_DIR/workers/$1.env" v
+  [[ -f "$f" ]] || return 0
+  v="$( (grep -E '^SH_WORKSPACE_SHARED=' "$f" 2>/dev/null || true) | tail -n 1 | cut -d= -f2-)"
+  [[ -n "$v" && "$v" != 0 ]]
+}
+# gate_closed WORKER: the shared root's gate is closed to WORKER at this activation (SBX_SHARED set,
+# status not ok, a shared worker). gate_holds WORKER: the same, and WORKER is noted as held.
+gate_closed() { [[ -n "${SBX_SHARED:-}" && "$SHARED_GATE" != ok ]] && shared_worker "$1"; }
+gate_holds() {
+  gate_closed "$1" || return 1
+  [[ " $HELD " == *" $1 "* ]] || HELD="${HELD:+$HELD }$1"
+}
+# gate_said: the held line, once per state (see the header), and the summary's count.
+gate_said() {
+  local n=0 w said st="${SHARED_GATE:-unknown}" f="$SHARED_STATE_DIR/.agent-held"
+  if [[ -z "$HELD" ]]; then
+    [[ "$SHARED_GATE" != ok ]] || rm -f "$f"
+    return 0
+  fi
+  # Held under an ok status: a start its ExecCondition skipped (start_unit).
+  [[ "$st" != ok ]] || st=start_skipped
+  for w in $HELD; do n=$((n + 1)); done
+  SHARED_SUMMARY=",\"sharedHeld\":$n"
+  said="$(cat "$f" 2>/dev/null || true)"
+  [[ "$said" != "$st" ]] || return 0
+  say "$(jq -cn --arg w "$HELD" --arg st "$st" --argjson r "${SHARED_ROOT:-null}" \
+    '{agent: "held", workers: ($w | split(" ")), sharedRoot: ($r // {state: $st}), gate: $st,
+      why: "the shared root is not ok: a shared worker starts only behind its open gate (said once per state; stale ends with a reboot)"}')"
+  mkdir -p "$SHARED_STATE_DIR" 2>/dev/null && (umask 077 && printf '%s\n' "$st" >"$f") 2>/dev/null || true
 }
 
 # The snapshots this host holds, by manifest hash, as template-build.sh's records name them, each
@@ -816,10 +1018,16 @@ fence_run() {
 # lists the builds this host is copying now (copy_builds: from before the copy starts until its record
 # is written or its failure reported), so the control plane never unpublishes a dist copy under a
 # running copy; sent by either unit's inventory, empty when none. fence (fence_report) is sent only
-# with SBX_SHARED: a host without shared storage has no workspace another host could take over.
+# with SBX_SHARED: a host without shared storage has no workspace another host could take over; so is
+# sharedRoot (shared_status, after shared_check: see the header).
 inventory() {
   local f w r out="$WORK/inventory.json" mem='{}' secs reg='' ver='' FENCE=''
   if memory_report; then mem="$(jq -c '{memory: .}' "$WORK/memory.json")" || mem='{}'; fi
+  # The shared root: checked, then its state reported (see the header), before the fence terms.
+  if [[ -n "${SBX_SHARED:-}" ]]; then
+    shared_check
+    shared_status
+  fi
   [[ -z "${SBX_SHARED:-}" ]] || fence_report
   secs="$(start_seconds)"
   # The hash of this host's registry, not its name: enough for the control plane to recognise an
@@ -847,11 +1055,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s%s}' \
+    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s%s%s}%s%s%s%s}' \
       "$(copying_list)" "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
       "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
-      "${SBX_SHARED:+,\"shared\":true}" "${FENCE:+,\"fence\":$FENCE}" \
+      "${SBX_SHARED:+,\"shared\":true}" "${FENCE:+,\"fence\":$FENCE}" "${SHARED_ROOT:+,\"sharedRoot\":$SHARED_ROOT}" \
       "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
   api POST "/v1/hosts/$SBX_HOST_ID/inventory" "$out" >/dev/null
@@ -1424,15 +1632,28 @@ record_of_worker() {
 
 # start_unit WORKER BUILD NOW: a wanted, installed worker's start under the start limit (activation()'s
 # `slots`; none left: queued for a later run), reported `attached` (or refused start_failed), counted,
-# and entered in the start book. Returns at once (Type=simple): the worker attaches after this.
+# and entered in the start book. Returns at once (Type=simple): the worker attaches after this. A
+# shared worker behind a closed gate is held instead (gate_holds), and nothing else is done.
 start_unit() {
   local unit="sbx-worker@$1.service"
+  # The shared root's gate (see the header): held, no slot taken.
+  ! gate_holds "$1" || return 0
   if ((slots <= 0)); then
     queued=$((queued + 1))
     return 0
   fi
   slots=$((slots - 1))
   if systemctl start "$unit"; then
+    # A start the unit's ExecCondition skipped (the gate closed since the status was read) returns 0
+    # with the unit inactive: held, its slot given back, not reported attached. ConditionResult says
+    # no only for that skip: a worker that ran and has exited already (a crash, a fence) is inactive
+    # too, and is a start.
+    if [[ -n "${SBX_SHARED:-}" ]] && shared_worker "$1" &&
+      [[ "$(systemctl show -p ConditionResult --value "$unit" 2>/dev/null || true)" == no ]]; then
+      slots=$((slots + 1))
+      [[ " $HELD " == *" $1 "* ]] || HELD="${HELD:+$HELD }$1"
+      return 0
+    fi
     STARTED=$((STARTED + 1)); worker_report "$2" attached; say "{\"agent\":\"started\",\"worker\":\"$1\"}"
     [[ ! "$2" =~ $BUILD_ID_RE ]] || start_record "$1" "$2" "$3"
   else
@@ -1470,12 +1691,17 @@ reinstall_stale() {
     unit="sbx-worker@$w.service" was=0 wb=''
     if systemctl is-active --quiet "$unit"; then
       was=1
+      # Behind the shared root's closed gate a running shared worker is the recovery's to stop: not
+      # drained, stopped or reinstalled here.
+      ! gate_closed "$w" || continue
     else
       # Stopped: only a worker wanted now (in `run`, not graced, its memory file matching: the start
       # loop's own refusal says so otherwise) is reinstalled, as its start.
       wb="$(awk -F'\t' -v w="$w" '$1 == w { print $2; exit }' "$WORK/run.tsv")"
       [[ -n "$wb" ]] || continue
       if grep -qxF -- "$wb" "$WORK/graced.ids" || grep -qxF -- "$wb" "$WORK/memfile-mismatch"; then continue; fi
+      # Behind the shared root's closed gate: held (a reinstall starts the unit).
+      ! gate_holds "$w" || continue
     fi
     rec="$(record_of_worker "$w")" snap='' b='' tf="$SBX_ENV_DIR/workers/$w.token" why=''
     [[ -z "$rec" ]] || { snap="$(jq -r '.snapshot | strings' "$rec" 2>/dev/null)" || snap=''; b="$(jq -r '.manifest_hash | strings' "$rec" 2>/dev/null)" || b=''; }
@@ -1565,6 +1791,13 @@ activation() {
     error 'wanted state malformed'; exec 9>&-; return 0
   fi
   now="$(date +%s)"
+  # The shared root's gate at this activation (see the header), read again: a build poll's activation
+  # comes after its builds.
+  HELD='' SHARED_GATE='' SHARED_SUMMARY=''
+  if [[ -n "${SBX_SHARED:-}" ]]; then
+    shared_status
+    SHARED_GATE="$SHARED_STATE"
+  fi
   jq -r '.run[] | [.worker, .buildId] | @tsv' <<<"$wanted" >"$WORK/run.tsv"
   : >"$WORK/starting.ids"
   if jq -e '(.starting | type) == "array"' >/dev/null 2>&1 <<<"$wanted"; then
@@ -1608,7 +1841,9 @@ activation() {
       continue
     fi
     if ! installed_worker "$w"; then
-      # Installed here when SBX_AGENT_INSTALL=1 (it takes a start slot), refused otherwise.
+      # Installed here when SBX_AGENT_INSTALL=1 (it takes a start slot), refused otherwise; held
+      # behind the shared root's closed gate (an install writes the shared root and starts the unit).
+      if [[ "$SBX_AGENT_INSTALL" == 1 ]] && gate_holds "$w"; then continue; fi
       install_worker_agent "$w" "$b" "$now"
       continue
     fi
@@ -1629,6 +1864,7 @@ activation() {
   jq -r 'if (.remove | type) == "array" then .remove[] | .worker | strings else empty end' <<<"$wanted" >"$WORK/remove.workers" 2>/dev/null ||
     : >"$WORK/remove.workers"
   reinstall_stale "$now"
+  gate_said
   if ((queued > 0)); then
     START_SUMMARY=",\"startQueued\":$queued"
     say "{\"agent\":\"queued\",\"workers\":$queued,\"why\":\"$INFLIGHT starting, SBX_START_CONCURRENCY $SBX_START_CONCURRENCY: started in a later run\"}"
@@ -2367,7 +2603,7 @@ egress() {
 }
 
 summary() { # summary [MORE]: MORE follows "errors" in the line (the egress counts)
-  say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS,\"installed\":$INSTALLED,\"preempted\":$PREEMPTED${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY}"
+  say "{\"agent\":\"summary\",\"claimed\":$CLAIMED,\"built\":$BUILT,\"failed\":$FAILED,\"started\":$STARTED,\"stopped\":$STOPPED,\"removed\":$REMOVED,\"errors\":$ERRORS,\"installed\":$INSTALLED,\"preempted\":$PREEMPTED${1:-}$MEM_SUMMARY$START_SUMMARY$GRACE_SUMMARY$SHARED_SUMMARY}"
 }
 
 # load_env_file FILE: its KEY=VALUE lines into the environment, as systemd's EnvironmentFile reads them
@@ -2381,6 +2617,57 @@ load_env_file() {
     k="${BASH_REMATCH[1]}"
     [[ "$CALLER_ENV" == *" $k "* ]] || export "$k=${BASH_REMATCH[2]}"
   done <"$1"
+}
+
+# check_shared_root: --check's shared root lines, with SBX_SHARED (plan 4b D11): its state, from
+# sbx-shared-root.sh status (it writes nothing), and how a recovery remounts it.
+check_shared_root() {
+  local sc="$SBX_SHARED_ROOT_SCRIPT" out st since reason ms="${SBX_MOUNT_SCRIPT:-/usr/local/libexec/sbx-mount-ceph.sh}" mo mp
+  if [[ ! -x "$sc" ]]; then
+    check_fail "shared root: no sbx-shared-root.sh at $sc (SBX_SHARED_ROOT_SCRIPT; install-host.sh --host-agent installs it): no check opens the gate, so no shared worker ever starts"
+  else
+    out="$(env SBX_SHARED="$SBX_SHARED" "$sc" status </dev/null 2>/dev/null)" || out=''
+    st="$(jq -r '.state | strings' <<<"$out" 2>/dev/null)" || st=''
+    since="$(jq -r '.since | numbers' <<<"$out" 2>/dev/null)" || since=''
+    reason="$(jq -r '.reason // "" | strings' <<<"$out" 2>/dev/null)" || reason=''
+    case "$st" in
+    ok) check_ok "shared root: ok since $since: the gate is open, shared workers start" ;;
+    unknown) check_warn "shared root: no state yet: the first wanted run's check opens the gate once $SBX_SHARED is mounted and probes healthy; shared workers start after it" ;;
+    recovering) check_warn "shared root: recovering since $since ($reason): shared workers start once it is ok" ;;
+    unreachable) check_warn "shared root: unreachable since $since ($reason): shared workers stay stopped until a check finds it mounted and healthy" ;;
+    stale) check_fail "shared root: stale since $since ($reason): a process outlived the cut; shared workers stay stopped until a reboot" ;;
+    *) check_fail "shared root: $sc status printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not a state" ;;
+    esac
+  fi
+  if [[ -e "$ms" || -L "$ms" ]]; then
+    # Recovery's rule (shared-root.sh's mount_root): it runs the script only so.
+    mo="$(stat -c '%a %u' "$ms" 2>/dev/null || stat -f '%Lp %u' "$ms")"
+    if [[ -L "$ms" || ! -f "$ms" || ! -x "$ms" || "${mo#* }" != "$(id -u)" || ! "${mo% *}" =~ ^[0-7]*[0145][0145]$ ]]; then
+      check_fail "shared root mount: the provisioner's script $ms (mode ${mo% *}, owner uid ${mo#* }) is not run by a recovery: it must be an executable file owned by the running user, writable by no one else and not a symlink"
+    else
+      check_ok "shared root mount: the provisioner's script $ms (mode ${mo% *}, owner uid ${mo#* }), run first by a recovery"
+    fi
+  elif [[ -n "${SBX_SHARED_FSTAB:-}" ]]; then
+    mp="$(awk '!/^[[:space:]]*(#|$)/ { print $2; exit }' "$SBX_SHARED_FSTAB")"
+    check_ok "shared root mount: SBX_SHARED_FSTAB $SBX_SHARED_FSTAB (mode 0600, owner uid $(id -u), mount point $mp, ceph): a recovery mounts it with noshare"
+  else
+    check_warn "shared root mount: no mount script ($ms) and no SBX_SHARED_FSTAB: a recovery cuts and waits, then reports unreachable (no_mount_config); remount it by hand, then run $sc check"
+  fi
+  # Every shared worker behind its start gate (install-host.sh's drop-in; an install before plan 4b
+  # wrote none, and install-host.sh --host-agent adds it).
+  local f w ungated=() gated=()
+  for f in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$f" ]] || continue
+    w="${f##*/}"; w="${w%.env}"
+    [[ "$w" =~ $WORKER_RE ]] || continue
+    shared_worker "$w" || continue
+    if [[ -f "$SBX_UNIT_DIR/sbx-worker@$w.service.d/shared.conf" ]]; then gated+=("$w"); else ungated+=("$w"); fi
+  done
+  if ((${#ungated[@]} > 0)); then
+    check_fail "shared root gate: shared worker(s) ${ungated[*]} have no start gate drop-in (sbx-worker@<id>.service.d/shared.conf): they start whatever the shared root's state, and systemd restarts them after a fence; run install-host.sh --host-agent again (it adds it), or install them again"
+  elif ((${#gated[@]} > 0)); then
+    check_ok "shared root gate: every shared worker (${gated[*]}) has its start gate drop-in"
+  fi
 }
 
 CHECK_FAILS=0
@@ -2415,6 +2702,7 @@ check_host() {
   fi
   check_settings
   check_ok "settings: $env (host $SBX_HOST_ID)"
+  [[ -z "${SBX_SHARED:-}" ]] || check_shared_root
   WORK="$(umask 077 && mktemp -d)"
   HDR="$WORK/hdr"
   # shellcheck disable=SC2064 # expand now: the trap must remove exactly this directory
@@ -2565,6 +2853,7 @@ main() {
   [[ $# -eq 1 && ( "$1" == --once || "$1" == --wanted-only || "$1" == --check ) ]] ||
     { echo 'usage: host-agent.sh --once | --wanted-only | --check' >&2; exit 2; }
   local mode="$1"
+  AGENT_MODE="$mode"
   command -v jq >/dev/null || refuse 'needs jq on PATH'
   if [[ "$mode" == --check ]]; then check_host; return; fi
   check_settings

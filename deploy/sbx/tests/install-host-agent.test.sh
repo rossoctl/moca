@@ -4,7 +4,8 @@
 # (#1143), with systemctl and curl mocked. What must hold: every prerequisite is checked before
 # anything is written, and all the missing ones are named at once; the bundle setup.sh wrote is
 # installed with its modes, merged into host-agent.env so an operator's own lines survive a re-run;
-# the agent's script and four units are installed and its two timers enabled; every file is in the
+# the agent's script and four units are installed and its two timers enabled, and the shared root's
+# recovery script and its path and service units (host failover §6.7), the path unit enabled; every file is in the
 # manifest, and the uninstall removes exactly those; and the check reports each item, exits 1 on any
 # failure, never prints the token, and calls only the read-only blob route. BUILD_VM_MEMORY_BOUND
 # (#1320) is a bundle key: installed, and replaced by a re-install's; the check reports it, and
@@ -186,7 +187,23 @@ grep -qxF 'systemd-run --scope --slice=sbx.slice -p Delegate=yes -p MemoryAccoun
 [[ "$(sort -u "$MOCK_STATE/calls")" == "GET /v1/hosts/host-1/blobs/sha256:$(printf '0%.0s' {1..64})" ]] ||
   fail "the check called more than the blob route: $(cat "$MOCK_STATE/calls")"
 ! grep -q "$TOKEN" "$TMP/out" "$MOCK_LOG" || fail 'the token appeared in the output or on a command line'
-pass 'the install writes the bundle with its modes, the script, four units and the manifest, enables both timers and checks'
+# The shared root's recovery (host failover §6.7, plan 4b Task 3): its script and two units, the path
+# unit enabled, the service in the host's mount namespace (no namespace option) and run from the
+# installed script, each in the manifest.
+cmp -s "$SRC/deploy/sbx/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" && [[ "$(mode "$SBX_LIBEXEC_DIR/sbx-shared-root.sh")" == 755 ]] ||
+  fail 'the shared-root script was not installed 0755'
+grep -qxF 'PathExistsGlob=/run/sbx/shared/recover-*' "$SBX_UNIT_DIR/sbx-shared-recover.path" &&
+  grep -qxF 'Unit=sbx-shared-recover.service' "$SBX_UNIT_DIR/sbx-shared-recover.path" || fail 'the path unit does not watch the requests'
+grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-shared-root.sh recover" "$SBX_UNIT_DIR/sbx-shared-recover.service" &&
+  grep -qxF "EnvironmentFile=$SBX_ENV_DIR/host-agent.env" "$SBX_UNIT_DIR/sbx-shared-recover.service" &&
+  grep -qxF 'Type=oneshot' "$SBX_UNIT_DIR/sbx-shared-recover.service" || fail "the recovery service does not run the installed script from this host's env file"
+! grep -qE '^(PrivateTmp|PrivateDevices|PrivateNetwork|PrivateUsers|PrivateMounts|ProtectHome|ProtectSystem|ProtectKernel[A-Za-z]*|ProtectControlGroups|ProtectProc|ProtectHostname|ProtectClock|MountFlags|RootDirectory|RootImage|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|TemporaryFileSystem|BindPaths|BindReadOnlyPaths)=' \
+  "$SBX_UNIT_DIR/sbx-shared-recover.service" || fail 'the recovery service has a mount namespace option: its mounts would not reach the host'
+grep -qxF 'systemctl enable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 'the path unit was not enabled'
+for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
+  grep -qxF "host-agent $f" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list $f"
+done
+pass 'the install writes the bundle with its modes, the scripts, six units and the manifest, enables both timers and the recovery path unit, and checks'
 
 # --- a re-run --------------------------------------------------------------------------------------
 printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\nSBX_AGENT_REPORT_REGISTRY=0\n' >>"$E"
@@ -280,6 +297,103 @@ rc=0; check || rc=$?
 grep -q '^FAIL  settings: SBX_AGENT_RENEW must be 0' "$TMP/out" || fail "the refusal does not name SBX_AGENT_RENEW: $(cat "$TMP/out")"
 mv "$TMP/env.saved" "$E"
 pass 'the check reports the token renewal state (on, or off at SBX_AGENT_RENEW=0) and refuses another value'
+# The shared root (host failover §6.7, plan 4b D11), with SBX_SHARED: a line for its state, read from
+# sbx-shared-root.sh status (the real script beside the agent; its state directory a test seam), and
+# one for how a recovery remounts it (the provisioner's script, SBX_SHARED_FSTAB's mode, owner and
+# mount point, or neither). Its settings are the agent's: a bad one is a FAIL settings line. The
+# installed agent finds the installed script beside it.
+cp "$E" "$TMP/env.saved"
+mkdir -p "$TMP/shared" "$TMP/shared-state"
+printf 'SBX_SHARED=%s\nSBX_SHARED_STATE=%s\nSBX_MOUNT_SCRIPT=%s\n' "$TMP/shared" "$TMP/shared-state" "$TMP/no-mount-script" >>"$E"
+check || fail "a shared root with no state yet failed the check (a warning): $(cat "$TMP/out")"
+grep -q '^warn  shared root: no state yet: the first wanted run.s check opens the gate' "$TMP/out" || fail "no state yet is not a warning: $(cat "$TMP/out")"
+grep -q "^warn  shared root mount: no mount script ($TMP/no-mount-script) and no SBX_SHARED_FSTAB: a recovery cuts and waits, then reports unreachable (no_mount_config)" "$TMP/out" ||
+  fail "no mount config is not a warning: $(cat "$TMP/out")"
+printf '{"since":5,"reason":""}\n' >"$TMP/shared-state/ok"
+check || fail "an ok shared root failed the check: $(cat "$TMP/out")"
+grep -q '^ok    shared root: ok since 5: the gate is open' "$TMP/out" || fail "ok is not reported: $(cat "$TMP/out")"
+(cd "$TMP" && bash -c "PATH='$SBX_UNIT_PATH' SBX_ENV_DIR='$SBX_ENV_DIR' SBX_SRV='$SBX_SRV' '$SBX_LIBEXEC_DIR/sbx-host-agent.sh' --check") >"$TMP/out" 2>&1 ||
+  fail "the installed agent's check failed: $(cat "$TMP/out")"
+grep -q '^ok    shared root: ok since 5' "$TMP/out" || fail "the installed agent did not read the installed script: $(cat "$TMP/out")"
+rm -f "$TMP/shared-state/ok"; printf '{"since":6,"reason":"not_mounted: no network mount holds /srv/cx"}\n' >"$TMP/shared-state/unreachable"
+check || fail "an unreachable shared root failed the check (a warning): $(cat "$TMP/out")"
+grep -q '^warn  shared root: unreachable since 6 (not_mounted: no network mount holds /srv/cx): shared workers stay stopped' "$TMP/out" || fail "unreachable is not a warning: $(cat "$TMP/out")"
+printf '{"since":7,"reason":"processes_left: sbx-worker@w.service"}\n' >"$TMP/shared-state/stale"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  shared root: stale since 7 (processes_left: sbx-worker@w.service): .*a reboot' "$TMP/out" || fail "stale is not a FAIL (rc $rc): $(cat "$TMP/out")"
+rm -f "$TMP/shared-state/"*
+printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER,noauto 0 0\n' "$TMP/shared" >"$TMP/shared.fstab"; chmod 600 "$TMP/shared.fstab"
+printf 'SBX_SHARED_FSTAB=%s\n' "$TMP/shared.fstab" >>"$E"
+check || fail "a good SBX_SHARED_FSTAB failed the check: $(cat "$TMP/out")"
+grep -q "^ok    shared root mount: SBX_SHARED_FSTAB $TMP/shared.fstab (mode 0600, owner uid $(id -u), mount point $TMP/shared, ceph): a recovery mounts it with noshare" "$TMP/out" ||
+  fail "the fstab line does not give its mode, owner and mount point: $(cat "$TMP/out")"
+! grep -q KEYMARKER "$TMP/out" || fail 'the check printed the shared root key'
+printf '#!/bin/sh\nexit 0\n' >"$TMP/mount-script"; chmod 0755 "$TMP/mount-script"
+printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-script" >>"$E"
+check || fail "a mount script failed the check: $(cat "$TMP/out")"
+grep -q "^ok    shared root mount: the provisioner.s script $TMP/mount-script (mode 755, owner uid $(id -u)), run first by a recovery" "$TMP/out" ||
+  fail "the mount script line: $(cat "$TMP/out")"
+# The provisioner's script by recovery's rule (shared-root.sh): a file owned by the running user (root
+# in the units), writable by no one else, not a symlink; else a FAIL, as recovery would not run it.
+chmod 0775 "$TMP/mount-script"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  shared root mount: the provisioner.s script $TMP/mount-script (mode 775, owner uid $(id -u)) is not run by a recovery: it must be an executable file owned by the running user, writable by no one else and not a symlink" "$TMP/out" ||
+  fail "a group-writable mount script is not a FAIL (rc $rc): $(cat "$TMP/out")"
+chmod 0755 "$TMP/mount-script"; ln -s "$TMP/mount-script" "$TMP/mount-link"
+printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-link" >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  shared root mount: the provisioner.s script $TMP/mount-link .*not a symlink" "$TMP/out" || fail "a symlinked mount script is not a FAIL (rc $rc): $(cat "$TMP/out")"
+printf 'SBX_MOUNT_SCRIPT=%s\n' "$TMP/mount-script" >>"$E"; rm "$TMP/mount-link"
+# A shared worker (SH_WORKSPACE_SHARED neither empty nor 0) with no start gate drop-in: a FAIL naming
+# it and the fix; with the drop-in, an ok line. An unshared one needs none.
+mkdir -p "$SBX_ENV_DIR/workers"
+printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_sw.env"; printf 'SH_WORKSPACE_SHARED=0\n' >"$SBX_ENV_DIR/workers/sbx_uw.env"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  shared root gate: shared worker(s) sbx_sw have no start gate drop-in (sbx-worker@<id>.service.d/shared.conf): .*install-host.sh --host-agent' "$TMP/out" ||
+  fail "a shared worker with no gate is not a FAIL (rc $rc): $(cat "$TMP/out")"
+mkdir -p "$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d"
+printf '[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76\n' >"$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d/shared.conf"
+check || fail "a gated shared worker failed the check: $(cat "$TMP/out")"
+grep -q '^ok    shared root gate: every shared worker (sbx_sw) has its start gate drop-in' "$TMP/out" || fail "the gate line: $(cat "$TMP/out")"
+rm -rf "$SBX_ENV_DIR/workers/sbx_sw.env" "$SBX_ENV_DIR/workers/sbx_uw.env" "$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d"
+chmod 644 "$TMP/shared.fstab"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  settings: SBX_SHARED_FSTAB .* must be mode 0600' "$TMP/out" || fail "a 0644 fstab is not a FAIL settings line (rc $rc): $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"; printf 'SBX_SHARED=%s\nSBX_SHARED_PROBE_S=0\n' "$TMP/shared" >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  settings: SBX_SHARED_PROBE_S must be whole seconds, 1 to 30' "$TMP/out" || fail "a 0 probe bound is not a FAIL settings line (rc $rc): $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"; printf 'SBX_SHARED=%s\nSBX_SHARED_ROOT_SCRIPT=%s\n' "$TMP/shared" "$TMP/no-such-script" >>"$E"
+rc=0; check || rc=$?
+[[ "$rc" == 1 ]] && grep -q "^FAIL  shared root: no sbx-shared-root.sh at $TMP/no-such-script" "$TMP/out" || fail "a missing script is not a FAIL (rc $rc): $(cat "$TMP/out")"
+mv "$TMP/env.saved" "$E"
+check || fail "the check failed without SBX_SHARED: $(cat "$TMP/out")"
+! grep -q 'shared root' "$TMP/out" || fail "the check says something of a shared root without SBX_SHARED: $(cat "$TMP/out")"
+rm -rf "$TMP/shared" "$TMP/shared-state" "$TMP/shared.fstab" "$TMP/mount-script"
+# --host-agent adds the start gate to the shared workers installed before it (an older install wrote
+# none), recorded once in the manifest and said; never to an unshared worker or one the manifest does
+# not list. Shared is the agent's rule: SH_WORKSPACE_SHARED neither empty nor 0 (sbx_yw's yes too).
+mkdir -p "$SBX_ENV_DIR/workers"
+printf 'SH_WORKSPACE_ROOT=/srv/cx/workspaces/sbx_sw\nSH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_sw.env"
+printf 'SH_WORKSPACE_ROOT=/srv/sbx/workspaces/sbx_uw\n' >"$SBX_ENV_DIR/workers/sbx_uw.env"
+printf 'SH_WORKSPACE_SHARED=yes\n' >"$SBX_ENV_DIR/workers/sbx_yw.env"
+printf 'SH_WORKSPACE_SHARED=0\n' >"$SBX_ENV_DIR/workers/sbx_zw.env"
+printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/sbx_stray.env"
+# 1bad is listed and shared but no valid worker id (valid_id: a leading digit): never gated.
+printf 'SH_WORKSPACE_SHARED=1\n' >"$SBX_ENV_DIR/workers/1bad.env"
+for w in sbx_sw sbx_uw sbx_yw sbx_zw 1bad; do printf 'worker sbx-worker@%s %s %s\n' "$w" "$SBX_ENV_DIR/workers/$w.env" "$SBX_UNIT_DIR/sbx-$w.slice" >>"$SBX_ENV_DIR/manifest"; done
+install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the host agent install with workers failed: $(cat "$TMP/out")"
+grep -q '==> start gate added to the shared worker sbx-worker@sbx_sw: it takes effect at its next start' "$TMP/out" || fail "the added gate is not said: $(cat "$TMP/out")"
+grep -q '==> start gate added to the shared worker sbx-worker@sbx_yw: it takes effect at its next start' "$TMP/out" || fail "SH_WORKSPACE_SHARED=yes did not get the gate (the agent's rule holds it as shared): $(cat "$TMP/out")"
+! grep -q 'start gate added to the shared worker sbx-worker@sbx_\(uw\|zw\|stray\)' "$TMP/out" || fail 'an unshared or unlisted worker was said gated'
+install_agent "$b" --kernel "$KERNEL" --src "$CHECKOUT" || fail "the second host agent install with workers failed: $(cat "$TMP/out")"
+G="$SBX_UNIT_DIR/sbx-worker@sbx_sw.service.d/shared.conf"
+[[ "$(cat "$G" 2>/dev/null)" == $'[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76' ]] || fail "the shared worker did not get the start gate: $(cat "$G" 2>/dev/null)"
+[[ "$(grep -cxF "file $G" "$SBX_ENV_DIR/manifest")" == 1 ]] || fail 'the added start gate is not in the manifest once'
+[[ ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_uw.service.d/shared.conf" && ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_stray.service.d/shared.conf" ]] || fail 'an unshared or unlisted worker got the start gate'
+[[ ! -e "$SBX_UNIT_DIR/sbx-worker@1bad.service.d/shared.conf" ]] || fail 'a worker id valid_id refuses got the start gate'
+rm -rf "$SBX_UNIT_DIR/sbx-worker@sbx_"{sw,yw}.service.d "$SBX_ENV_DIR/workers/sbx_"{sw,uw,yw,zw,stray}.env "$SBX_ENV_DIR/workers/1bad.env"
+{ grep -v -e 'sbx-worker@sbx_sw' -e 'sbx-worker@sbx_uw' -e 'sbx-worker@sbx_yw' -e 'sbx-worker@sbx_zw' -e 'sbx-worker@1bad' "$SBX_ENV_DIR/manifest" || true; } >"$TMP/m" && mv "$TMP/m" "$SBX_ENV_DIR/manifest"
+pass "with SBX_SHARED the check reports the shared root's state (ok; no state, recovering or unreachable a warning; stale a FAIL) and how a recovery remounts it (script, fstab, or neither: a warning), never the key; a bad shared setting, no script, a mount script recovery would not run or a shared worker with no gate is a FAIL; --host-agent adds the gate to shared workers already installed"
 # The build VMs' memory bound (#1320): ok at required, a warning at auto (this host's, from the re-run
 # above), unset or off; whether the host can bound its builds: a FAIL at required where the trial
 # scope or the cgroup v2 memory controller is missing, a warning otherwise; another value is a FAIL
@@ -354,10 +468,12 @@ pass 'the check reports each item, fails on a refused token, an unreachable cont
 : >"$MOCK_LOG"
 bash "$INSTALL" --uninstall-host-agent >"$TMP/out" 2>&1 || fail "the uninstall failed: $(cat "$TMP/out")"
 grep -q 'systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer' "$MOCK_LOG" || fail 'the timers were not disabled'
+grep -qxF 'systemctl disable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 'the recovery path unit was not disabled'
 for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.service" \
-  "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer"; do
+  "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" \
+  "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
   [[ ! -e "$f" ]] || fail "the uninstall left $f"
 done
 ! grep -q '^host-agent ' "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists host-agent files'
 [[ -d "$SBX_SRV/go" ]] || fail "the uninstall removed the agent's Go cache (state, kept like workspace data)"
-pass 'the uninstall disables the timers and removes exactly the files the manifest lists'
+pass 'the uninstall disables the timers and the recovery path unit and removes exactly the files the manifest lists'

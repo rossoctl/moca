@@ -15,3 +15,8 @@ var syncfs = func(root string) error {
 	}
 	return errors.Join(unix.Syncfs(int(f.Fd())), f.Close())
 }
+
+// cutMount is the fence's cut: umount2(point, MNT_FORCE). On CephFS the force aborts every
+// request in flight and fails every later writeback before the busy check, so EBUSY (files
+// still open) is the abort sent (plan 4b Task 8).
+func cutMount(point string) error { return unix.Unmount(point, unix.MNT_FORCE) }

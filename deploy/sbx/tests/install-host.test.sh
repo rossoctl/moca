@@ -20,6 +20,8 @@ printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
 # MOCK_SYSTEMCTL_FAIL: the one call (its exact arguments) that fails, with MOCK_SYSTEMCTL_FAIL_RC (default 1).
 [[ -z "${MOCK_SYSTEMCTL_FAIL:-}" || "$*" != "$MOCK_SYSTEMCTL_FAIL" ]] || { echo "mock systemctl: $* failed" >&2; exit "${MOCK_SYSTEMCTL_FAIL_RC:-1}"; }
 # MOCK_ACTIVE_STATE is every unit's ActiveState (show -p ActiveState); other shows answer an InvocationID.
+# MOCK_MAINPID_DIR/<unit> is that unit's MainPID (show -p MainPID --value); none answers 0.
+[[ "$1" == show && "$*" == *MainPID* ]] && { cat "${MOCK_MAINPID_DIR:-/nonexistent}/${!#}" 2>/dev/null || echo 0; exit 0; }
 [[ "$1" == show ]] && { [[ "$*" == *ActiveState* ]] && { echo "${MOCK_ACTIVE_STATE:-inactive}"; exit 0; }; echo "InvocationID=abc123"; exit 0; }
 # enable and disable keep each unit's boot state as a file in MOCK_ENABLED_DIR (the unit is the last
 # argument: `disable --now UNIT` too), so a test can check what a re-install leaves enabled.
@@ -118,7 +120,8 @@ for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_TIMING=after_turn:60,idle:30' 'SH_LEASE_TIMING=after_turn:60;waiting:120' \
   'SH_WORKER_SELF_FENCE_SECONDS=' 'SH_WORKER_SELF_FENCE_SECONDS=0' 'SH_WORKER_SELF_FENCE_SECONDS=1m' 'SH_WORKER_SELF_FENCE_SECONDS=060' \
   'SH_WORKER_SELF_FENCE_SECONDS=-3' 'SH_WORKER_SELF_FENCE_SECONDS=+60' 'SH_WORKER_SELF_FENCE_SECONDS=9223372037' 'SH_WORKER_SELF_FENCE_SECONDS= ' \
-  'SH_EXEC_FSYNC_SECONDS=' 'SH_EXEC_FSYNC_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=1.5' 'SH_EXEC_FSYNC_SECONDS=99999999999999999'; do
+  'SH_EXEC_FSYNC_SECONDS=' 'SH_EXEC_FSYNC_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=1.5' 'SH_EXEC_FSYNC_SECONDS=99999999999999999' \
+  'SH_RELAY_LIVENESS=' 'SH_RELAY_LIVENESS=2' 'SH_RELAY_LIVENESS=true' 'SH_RELAY_LIVENESS=01' 'SH_RELAY_LIVENESS= '; do
   : >"$MOCK_LOG"
   # The bad line last: env_value takes the last one, so it overrides the valid idle before it.
   ! bash "$INSTALL" "$(bundle sbx_bad $'SH_WORKSPACE_IDLE=216h\n'"$extra"$'\n')" --snapshot default >"$TMP/out" 2>&1 || fail "accepted $extra"
@@ -149,7 +152,7 @@ pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (witho
 # py312 has a template record (template-build.sh's); default has none.
 mkdir -p "$SBX_SRV/templates" && printf '{\n  "schema": "moca-sbx-template/1",\n  "id": "py312",\n  "worker": "sbx_py312"\n}\n' >"$SBX_SRV/templates/py312.json"
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_default'
-bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=on\nSH_LEASE_TIMING=after_turn:60,waiting:120\nSH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=9223372036\n')" --snapshot py312 --budget-mb 8192 \
+bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=on\nSH_LEASE_TIMING=after_turn:60,waiting:120\nSH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=9223372036\nSH_RELAY_LIVENESS=1\n')" --snapshot py312 --budget-mb 8192 \
   >"$TMP/out" 2>&1 || fail 'install sbx_py312'
 
 A="$SBX_ENV_DIR/workers/sbx_default.env" B="$SBX_ENV_DIR/workers/sbx_py312.env"
@@ -185,6 +188,9 @@ grep -qx 'SH_LEASE_TIMING=after_turn:60,waiting:120' "$B" || fail "$B: SH_LEASE_
 ! grep -q '^SH_WORKER_SELF_FENCE_SECONDS=\|^SH_EXEC_FSYNC_SECONDS=' "$A" || fail "$A: a fence term written without one in the bundle"
 [[ "$(grep -c '^SH_WORKER_SELF_FENCE_SECONDS=90$' "$B")" == 1 ]] || fail "$B: SH_WORKER_SELF_FENCE_SECONDS is not the bundle's 90, once"
 [[ "$(grep -c '^SH_EXEC_FSYNC_SECONDS=9223372036$' "$B")" == 1 ]] || fail "$B: SH_EXEC_FSYNC_SECONDS is not the bundle's, once"
+# SH_RELAY_LIVENESS likewise (host failover §6.4): the bundle's when set, else none (off).
+! grep -q '^SH_RELAY_LIVENESS=' "$A" || fail "$A: SH_RELAY_LIVENESS written without one in the bundle"
+[[ "$(grep -c '^SH_RELAY_LIVENESS=1$' "$B")" == 1 ]] || fail "$B: SH_RELAY_LIVENESS is not the bundle's 1, once"
 [[ "$(grep -c '^SH_WORKSPACE_IDLE=' "$B")" == 1 ]] || fail "$B: SH_WORKSPACE_IDLE written twice"
 grep -qx 'SH_SNAPSHOT_IMAGE=py312' "$B" || fail 'snapshot not set'
 grep -qx 'SH_MAX_COMMITTED_MB=8192' "$B" || fail 'budget not set'
@@ -223,7 +229,25 @@ grep -q 'is on the same filesystem as SBX_SRV .*spec §3.*fails closed at its ow
   fail "the same-device refusal does not name spec §3 and why: $(cat "$TMP/out")"
 [[ ! -e "$SBX_ENV_DIR/workers/sbx_shared.env" ]] || fail 'a same-device SBX_SHARED still wrote the worker env'
 NOSHIM_PATH="$PATH" PATH="$TMP/devshim:$PATH"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_shared with SBX_SHARED'
+# No shared-root recovery on this host (the host agent's install puts sbx-shared-root.sh and its two
+# units there): refused before anything is written, naming what is missing and --host-agent (final
+# review I1). Each of the three missing is refused alike.
+RECOVERY=("$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service")
+: >"$MOCK_LOG"
+rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" != 0 ]] || fail 'installed a shared worker on a host with no shared-root recovery'
+grep -q "no shared-root recovery (missing: ${RECOVERY[0]} ${RECOVERY[1]} ${RECOVERY[2]}).*install-host.sh --host-agent" "$TMP/out" ||
+  fail "the no-recovery refusal does not name what is missing and --host-agent: $(cat "$TMP/out")"
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared.env" ]] && ! grep -q systemctl "$MOCK_LOG" || fail 'a refused no-recovery install wrote the worker env or touched systemd'
+mkdir -p "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR"
+for miss in "${RECOVERY[@]}"; do
+  for f in "${RECOVERY[@]}"; do [[ "$f" == "$miss" ]] || : >"$f"; done
+  rm -f "$miss"
+  rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" != 0 ]] && grep -qF "(missing: $miss)" "$TMP/out" || fail "installed a shared worker without $miss (rc $rc): $(cat "$TMP/out")"
+done
+for f in "${RECOVERY[@]}"; do : >"$f"; done
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_shared with SBX_SHARED: $(cat "$TMP/out")"
 S="$SBX_ENV_DIR/workers/sbx_shared.env"
 grep -qx "SH_WORKSPACE_ROOT=$TMP/shared/workspaces/sbx_shared" "$S" || fail "$S: SH_WORKSPACE_ROOT is not under SBX_SHARED"
 grep -qx 'SH_WORKSPACE_SHARED=1' "$S" || fail "$S: no SH_WORKSPACE_SHARED=1"
@@ -231,6 +255,59 @@ grep -qx 'SH_WORKSPACE_SHARED=1' "$S" || fail "$S: no SH_WORKSPACE_SHARED=1"
 [[ -d "$TMP/shared/workspaces/sbx_shared" ]] || fail 'the shared workspace root was not created'
 grep -q "^SH_CHROOT_BASE=$SBX_SRV/jail/" "$S" || fail "$S: SH_CHROOT_BASE is not under SBX_SRV"
 grep -qx "SH_SNAPSHOT_DIR=$SBX_SRV/snapshots" "$S" || fail "$S: SH_SNAPSHOT_DIR is not under SBX_SRV"
+# The start gate (host failover §6.7, plan 4b D8). An unshared worker never gets one.
+GATE="$SBX_UNIT_DIR/sbx-worker@sbx_shared.service.d/shared.conf"
+[[ ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_default.service.d/shared.conf" ]] || fail 'an unshared worker got the start gate'
+# Exactly the drop-in, 0644, in the manifest. The gate closed (no ok in SBX_SHARED_STATE): systemd
+# skips the start, so the install does not wait for an attach, and says so.
+export SBX_SHARED_STATE="$TMP/shared-state"; mkdir -p "$SBX_SHARED_STATE"
+: >"$MOCK_LOG"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_shared behind a closed gate: $(cat "$TMP/out")"
+# ExecCondition, not ConditionPathExists: systemd re-runs it on its own auto-restart too (a unit
+# whose restart is queued counts as activating, and its Condition= lines are skipped, systemd v254+).
+[[ "$(cat "$GATE")" == $'[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76' ]] || fail "the start gate drop-in: $(cat "$GATE" 2>/dev/null)"
+! grep -q '^Condition' "$GATE" || fail 'the start gate is a Condition= line, which an auto-restart skips'
+grep -q '^ExecCondition=' "$SBX_UNIT_DIR/sbx-worker@.service" && fail 'the template unit has its own ExecCondition'
+
+[[ "$(stat -c %a "$GATE" 2>/dev/null || stat -f %Lp "$GATE")" == 644 ]] || fail 'the start gate drop-in is not 0644'
+grep -qxF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the start gate drop-in is not in the manifest'
+grep -q "sbx-worker@sbx_shared: the shared root's gate is closed (no $SBX_SHARED_STATE/ok)" "$TMP/out" && ! grep -q '^journalctl' "$MOCK_LOG" ||
+  fail "an install behind a closed gate waited for an attach, or did not say why it did not: $(cat "$TMP/out")"
+# The gate open: the install waits for the attach, as any.
+: >"$SBX_SHARED_STATE/ok"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_shared behind an open gate'
+grep -q 'sbx-worker@sbx_shared attached to the relay' "$TMP/out" || fail "an install behind an open gate did not wait for the attach: $(cat "$TMP/out")"
+# The script gone: a re-install is refused and leaves the drop-in and its line as they were.
+mv "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$TMP/shared-root.away"
+! SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed sbx_shared with no script'
+[[ -f "$GATE" ]] && grep -qxF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'a refused re-install with no script removed the start gate'
+mv "$TMP/shared-root.away" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+# Mixed builds (the upgrade order): another shared worker on this host whose MainPID runs another
+# build than SBX_WORKER_BIN is warned of, and nothing else is restarted; one on this build, an
+# unshared one, and a stopped one (MainPID 0) are not.
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_peer)" --snapshot default >"$TMP/out" 2>&1 || fail "install the shared peer sbx_peer: $(cat "$TMP/out")"
+! grep -q "another build than" "$TMP/out" || fail "a shared install with no peer running warned: $(cat "$TMP/out")"
+export MOCK_MAINPID_DIR="$TMP/mainpid" SBX_PROC_DIR="$TMP/proc"
+mkdir -p "$MOCK_MAINPID_DIR" "$SBX_PROC_DIR/4242" "$SBX_PROC_DIR/4343"
+echo 4242 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_peer.service"
+echo 4343 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_default.service"
+: >"$TMP/old-build"
+ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4242/exe"
+ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4343/exe"
+: >"$MOCK_LOG"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "re-install sbx_shared beside an older peer: $(cat "$TMP/out")"
+grep -q "WARNING: sbx-worker@sbx_peer on this host still run(s) another build than $SBX_WORKER_BIN.*Stop every shared worker on this host, then start them all" "$TMP/out" ||
+  fail "a shared install beside an older shared peer did not warn: $(cat "$TMP/out")"
+! grep -q 'sbx_default' <(grep "another build than" "$TMP/out") || fail 'the mixed-build warning named an unshared worker'
+! grep -q 'restart sbx-worker@sbx_peer' "$MOCK_LOG" || fail 'the mixed-build warning restarted the peer'
+ln -sf "$SBX_WORKER_BIN" "$SBX_PROC_DIR/4242/exe"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared beside a peer on this build'
+! grep -q "another build than" "$TMP/out" || fail "a peer on this build was warned of: $(cat "$TMP/out")"
+ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4242/exe"; echo 0 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_peer.service"
+SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared beside a stopped peer'
+! grep -q "another build than" "$TMP/out" || fail "a stopped peer was warned of: $(cat "$TMP/out")"
+unset MOCK_MAINPID_DIR SBX_PROC_DIR
+SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_peer >"$TMP/out" 2>&1 || fail 'uninstall sbx_peer'
 # A re-install keeps the shared root's mode (other hosts' installs made it) and never writes there
 # before the worker attaches: the boot marker stays, for the worker's Adopt to write.
 SR="$TMP/shared/workspaces/sbx_shared"
@@ -293,8 +370,10 @@ rmdir "$TMP/sh space" "$SBX_SRV/shared"
 SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_shared'
 grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared)" "$TMP/out" ||
   fail "the uninstall does not name the shared root: $(cat "$TMP/out")"
+[[ ! -e "$GATE" ]] && ! grep -qF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the uninstall left the start gate or its manifest line'
+rm -f "${RECOVERY[@]}"; rm -rf "$SBX_SHARED_STATE"; unset SBX_SHARED_STATE
 MOCK_LOG="$MAIN_LOG" PATH="$NOSHIM_PATH"
-pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
+pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, behind the start gate drop-in, and is refused on a host without the shared-root recovery (sbx-shared-root.sh and its two units); not waiting for an attach while the gate is closed; removed by the uninstall; a shared peer on another build is warned of, never restarted; the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.
@@ -1574,13 +1653,14 @@ bash "$INSTALL" --agent "$(abundle $'SH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=s
 grep -qx 'SH_LEASE_FPR_ORDER=kernel' "$E" || fail "an --agent bundle's SH_LEASE_FPR_ORDER did not reach the worker env"
 grep -qx 'SH_LEASE_HINTS=shadow' "$E" || fail "an --agent bundle's SH_LEASE_HINTS did not reach the worker env"
 grep -qx 'SH_LEASE_TIMING=after_turn:off' "$E" || fail "an --agent bundle's SH_LEASE_TIMING did not reach the worker env"
-! grep -q '^SH_WORKER_SELF_FENCE_SECONDS=\|^SH_EXEC_FSYNC_SECONDS=' "$E" || fail 'an --agent bundle without fence terms wrote one into the worker env'
+! grep -q '^SH_WORKER_SELF_FENCE_SECONDS=\|^SH_EXEC_FSYNC_SECONDS=\|^SH_RELAY_LIVENESS=' "$E" || fail 'an --agent bundle without fence terms wrote one into the worker env'
 # The fence terms in worker-defaults.env are worker defaults (#1453 review): accepted, and in the
 # worker env the unit reads, where the host agent's fence report reads them too.
-bash "$INSTALL" --agent "$(abundle $'SH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=20\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
+bash "$INSTALL" --agent "$(abundle $'SH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=20\nSH_RELAY_LIVENESS=0\n')" --token-file "$SBX_ENV_DIR/workers/$W.token" --snapshot ag-0123456789ab --no-wait --force >"$TMP/out" 2>&1 ||
   fail "--agent re-install with the fence terms in the defaults: $(cat "$TMP/out")"
 grep -qx 'SH_WORKER_SELF_FENCE_SECONDS=90' "$E" || fail "an --agent bundle's SH_WORKER_SELF_FENCE_SECONDS did not reach the worker env"
 grep -qx 'SH_EXEC_FSYNC_SECONDS=20' "$E" || fail "an --agent bundle's SH_EXEC_FSYNC_SECONDS did not reach the worker env"
+grep -qx 'SH_RELAY_LIVENESS=0' "$E" || fail "an --agent bundle's SH_RELAY_LIVENESS did not reach the worker env"
 grep -qx "agent-installed $W $(sha256 "$TMP/hostagent/worker-defaults.env")" "$SBX_ENV_DIR/manifest" || fail 'the agent-installed line is not the digest of the defaults with the fence terms'
 pass '--agent --token-file --no-wait: the token file, the record'"'"'s worker, the defaults (page order and fence terms included), both manifest lines, not enabled for boot, no wait'
 
@@ -1648,7 +1728,7 @@ abundle 'SH_WORKSPACE_IDLE=9d'$'\n' >/dev/null
 arefuse 'defaults with SH_WORKSPACE_IDLE=9d' "SH_WORKSPACE_IDLE in $TMP/hostagent/worker-defaults.env" "${args[@]}"
 abundle 'SH_LEASE_IDLE_CEILING_S=299'$'\n' >/dev/null
 arefuse 'defaults with SH_LEASE_IDLE_CEILING_S=299' "SH_LEASE_IDLE_CEILING_S in $TMP/hostagent/worker-defaults.env" "${args[@]}"
-for extra in 'SH_WORKER_SELF_FENCE_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=30s' 'SH_EXEC_FSYNC_SECONDS='; do
+for extra in 'SH_WORKER_SELF_FENCE_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=30s' 'SH_EXEC_FSYNC_SECONDS=' 'SH_RELAY_LIVENESS=2'; do
   abundle "$extra"$'\n' >/dev/null
   arefuse "defaults with $extra" "${extra%%=*} in $TMP/hostagent/worker-defaults.env" "${args[@]}"
 done

@@ -20,6 +20,39 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.66.0
+
+Host failover's safety gaps (host failover plan 4b, design §6.4, §6.7). Additive:
+
+- `POST /v1/hosts/{host}/inventory` takes a top-level `sharedRoot` from a host with
+  `limits.shared`: `{state, since, reason}`, the state of its shared mount (`ok`, `recovering`,
+  `stale`, `unreachable` or `unknown`), and `fence.freezeS`, the worker's freeze bound. The control
+  plane keeps `sharedRoot` with the host's record in Redis (`sbx:host-fence`), so a restart does
+  not forget it. A value that does not parse, or none from a host that sends `fence.freezeS`, is
+  kept as `unknown`; a `reason` over 500 characters is cut. An older control plane ignores the
+  field.
+- With `SH_FAILOVER=1`, a host that reports its shared root `stale` or `unreachable` is lost, even
+  though it keeps reporting: its builds with no live worker are marked orphaned and move after the
+  full `T_fence` from the mark (the report starts the wait, it does not shorten it). `recovering`
+  and `unknown` are lost only by silence, as before.
+- A move target must report `sharedRoot: ok`. A new `stuck` reason, on `host_unavailable`'s body
+  and the build's `takeoverStuck`: `target_shared_root_not_ok`, every fresh host holding a verified
+  copy reports its shared root other than `ok`. `mocactl sbx` prints it in words.
+- `T_fence` adds the largest `freezeS` to the Ceph side: max(max `sessionAutocloseS` + max
+  `freezeS`, max `detectS` + max `fsyncS` + max `selfFenceS` + max `flushS`) +
+  `SH_FAILOVER_MARGIN_SECONDS`, 336 s at the defaults (330 before).
+
+What clients should know:
+
+- Upgrade the hosts' bundle before the control plane. A host report without `freezeS` lacks a
+  term, so every build that would fail over is `stuck: incomplete` until every shared host reports
+  it. That fails closed: no build moves, none moves early. While the control plane rolls, keep one
+  replica or its `SH_FAILOVER` off: an older replica still waits 330 s and ignores `sharedRoot`.
+- The relay's liveness frame (`sbx:relay-liveness-v1`) is on the sandbox wire, not this API: a
+  worker that asks gets one every 5 s, and the welcome's `liveness_interval_ms` says so. Upgrade
+  every relay before setting a worker's `SH_RELAY_LIVENESS=1`.
+- A client that switches on `stuck` should show a value it does not know as it is.
+
 ## 1.65.0
 
 Crash takeover for host failover ([#1438](https://github.com/rossoctl/moca/issues/1438), host

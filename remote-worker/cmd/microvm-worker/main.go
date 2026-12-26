@@ -1076,8 +1076,8 @@ func main() {
 	})
 	// Unshared, the guard is never attached and vmpool never reports storage lost, so its
 	// fence cannot run; it only answers StorageHealthy, true.
-	g := selffence.New(selffence.Config{}, func(reason string) {
-		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %s", reason)
+	g := selffence.New(selffence.Config{}, func(tr selffence.Trigger) {
+		log.Printf("microvm-worker: storage lost outside shared mode, not fencing: %v", tr)
 	})
 	var lf *lateFence
 	// The hostname names this host's storage probe (shared mode) and is recorded in each
@@ -1090,6 +1090,9 @@ func main() {
 		}
 		chrootBase := env(get, "SH_CHROOT_BASE", vmpool.DefaultChrootBase)
 		if g, lf, err = startShared(ctx, sh, cfg.WorkspaceRoot, chrootBase, hostname); err != nil {
+			if errors.Is(err, errNoSharedMount) {
+				log.Fatalf("microvm-worker: %v", err)
+			}
 			log.Printf("microvm-worker: stopped before the shared root answered a probe: %v", err)
 			return
 		}
@@ -1106,8 +1109,12 @@ func main() {
 	lost.lost = g.StorageLost
 	cfg.OnStorageLost = lost.storageLost
 	cfg.StorageHealthy = g.Healthy
+	if lf != nil {
+		// Shared: the gate too, so an fsync that spans another fence's cut is not reported done.
+		cfg.StorageHealthy = lf.storageHealthy
+	}
 	// From here to Probe a failure is lf.fatalf: after a shared-mode fence it waits for the
-	// fence's exit 75 rather than exit 1 because of the VMs the fence killed.
+	// fence's exit (75 or 76) rather than exit 1 because of the VMs the fence killed.
 	pool, err := vmpool.New(cfg, lc, vmpool.RealClock())
 	if err != nil {
 		lf.fatalf("microvm-worker: %v", err)
@@ -1301,24 +1308,16 @@ func main() {
 	// moca.dev/build: the manifest hash verified above, so a session pinned to a build runs only here
 	// (combined control plane spec §3.4).
 	labels := session.WithBuild(session.Labels(os.LookupEnv, "microvm"), man.Hash)
-	// Shared mode only: the hook is what advertises sbx:welcome-v1, so an unshared Hello is
-	// unchanged. An attach with no accepted welcome within SH_WELCOME_SECONDS is ended.
-	attach := func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) }
-	// It also gates serving per attach: nothing is dispatched until this attach's welcome has
-	// been accepted (welcomeWatch.serving).
-	var welcome func(bool) error
-	var serving func() bool
-	var watch *welcomeWatch
-	if sh.Shared {
-		watch = newWelcomeWatch(sh.WelcomeBound, realAfter)
-		welcome = watch.hook(onWelcome(pool, g, true))
-		serving = watch.serving
-		attach = lf.gate(watch.attach(attach))
-	}
+	// The attach side (wireAttach): unshared, the Hello is unchanged; shared, the welcome and
+	// liveness watches and the fence's gate.
+	wiring := wireAttach(sh, pool, g, lf, realAfter,
+		func(c context.Context) (pb.SandboxWorker_AttachClient, error) { return client.Attach(c) })
 	sess := session.New(session.Config{
-		OnWelcome:     welcome,
-		Serving:       serving,
-		SandboxID:     env(get, "SANDBOX_ID", "sbx-microvm-1"),
+		OnWelcome:     wiring.onWelcome,
+		Liveness:      wiring.liveness,
+		OnFrame:       wiring.onFrame,
+		Serving:       wiring.serving,
+		SandboxID:     env(get, "SANDBOX_ID", defaultSandboxID),
 		Image:         env(get, "SANDBOX_IMAGE", ""),
 		Trust:         env(get, "SANDBOX_TRUST", "untrusted"),
 		Capabilities:  vmpool.HelloCapabilities(cfg, man.Capabilities),
@@ -1340,7 +1339,7 @@ func main() {
 	// SH_DIAG_STATS_ADDR. cmd/worker logs the same thing as capacity=%d. #305's own thesis
 	// is that a run whose slots came from a typo must not look like a run that chose them.
 	log.Printf("microvm-worker: relay=%s sandbox_id=%s tls=%v vmm=%s D=%d guest=%dMiB budget=%dMiB slots=%d standby_headroom=%s mem_floor=%dMiB workspace_idle=%s %s labels=%v",
-		relayAddr, env(get, "SANDBOX_ID", "sbx-microvm-1"), useTLS, cfg.VMM,
+		relayAddr, env(get, "SANDBOX_ID", defaultSandboxID), useTLS, cfg.VMM,
 		cfg.StandbyDepth, cfg.GuestRAMBytes>>20, cfg.MaxCommittedBytes>>20, maxConcurrent,
 		standbyHeadroomLabel(cfg), cfg.HostMemFloorBytes>>20,
 		effectiveWorkspaceIdle(cfg), leaseBanner(cfg), labels)
@@ -1364,13 +1363,10 @@ func main() {
 		defer stopControl()
 	}
 
-	serve := func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) }
-	if watch != nil {
-		serve = watch.serve(serve)
-	}
+	serve := wiring.serve(func(c context.Context, st pb.SandboxWorker_AttachClient) error { return sess.Serve(c, st) })
 	backoff := backoffMin
 	for ctx.Err() == nil {
-		tokenErr, err, lasted := serveOnce(ctx, token, attach, serve)
+		tokenErr, err, lasted := serveOnce(ctx, token, wiring.attach, serve)
 		detach(ctx, g)
 		if lasted > 30*time.Second {
 			backoff = backoffMin

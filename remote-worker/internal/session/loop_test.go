@@ -1332,7 +1332,7 @@ func TestHelloAdvertisesWelcomeWhenHooked(t *testing.T) {
 	cfg := testConfig()
 	// Listed by the caller too: the session must not advertise it twice.
 	cfg.Capabilities = []string{"bash", session.WelcomeCapability}
-	cfg.OnWelcome = func(bool) error { return nil }
+	cfg.OnWelcome = func(session.Welcome) error { return nil }
 	s := session.New(cfg, &scriptedRunner{})
 	serve(t, s, st)
 
@@ -1371,8 +1371,8 @@ func TestWelcomeFrameCallsHook(t *testing.T) {
 	st := newFakeStream()
 	got := make(chan bool, 4)
 	cfg := testConfig()
-	cfg.OnWelcome = func(epochChecked bool) error {
-		got <- epochChecked
+	cfg.OnWelcome = func(w session.Welcome) error {
+		got <- w.EpochChecked
 		return nil
 	}
 	s := session.New(cfg, &scriptedRunner{})
@@ -1399,7 +1399,7 @@ func TestWelcomeHookErrorEndsServe(t *testing.T) {
 	st := newFakeStream()
 	refused := errors.New("refused")
 	cfg := testConfig()
-	cfg.OnWelcome = func(bool) error { return refused }
+	cfg.OnWelcome = func(session.Welcome) error { return refused }
 	s := session.New(cfg, &scriptedRunner{})
 	sv := serve(t, s, st)
 
@@ -1430,7 +1430,7 @@ func TestNotServingRefusesNotAttached(t *testing.T) {
 	var serving atomic.Bool
 	cfg := testConfig()
 	cfg.Serving = serving.Load
-	cfg.OnWelcome = func(bool) error { serving.Store(true); return nil }
+	cfg.OnWelcome = func(session.Welcome) error { serving.Store(true); return nil }
 	r := &gatedRunner{}
 	s := session.New(cfg, r)
 	serve(t, s, st)

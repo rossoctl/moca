@@ -63,6 +63,21 @@ export const LEASE_HINTS_CAPABILITY = 'sbx:lease-hints-v1';
 export const WELCOME_CAPABILITY = 'sbx:welcome-v1';
 
 /**
+ * The reserved Hello capability of a worker that reads a RelayLiveness frame (host failover §6.4;
+ * remote-worker session.LivenessCapability, the same string). Only with WELCOME_CAPABILITY too: the
+ * welcome tells the worker the interval, then a frame follows on it until the session's teardown. A
+ * worker from before it would drop the frame unread, so it gets none, and its welcome says 0.
+ */
+export const RELAY_LIVENESS_CAPABILITY = 'sbx:relay-liveness-v1';
+
+/**
+ * How often a worker with RELAY_LIVENESS_CAPABILITY gets a RelayLiveness frame, ms. At least three
+ * fit in the worker's deadline (session.LivenessDeadline, 15 s), so one lost or late frame never
+ * ends an attach.
+ */
+export const RELAY_LIVENESS_MS = 5_000;
+
+/**
  * The largest LeaseHintRequest or LeaseKeepaliveRequest the relay forwards, in encoded bytes. Both
  * are forwarded as the client sent them, so the cap keeps a token holder from pushing large frames
  * down every relay-to-worker stream; real ones are well under 1 KiB.
@@ -264,6 +279,8 @@ interface Parked {
   cancelExpiry?: () => void;
   // Cancels a pending presence-put retry; set by Hello, called by teardown.
   cancelPresence?: () => void;
+  // Cancels the liveness frame timer; set by a Hello with RELAY_LIVENESS_CAPABILITY, called by teardown.
+  cancelLiveness?: () => void;
   // When routeKeepalive last wrote a keepalive frame, per (workspace key, session id); goes with
   // the session.
   keepaliveAtMs: Map<string, number>;
@@ -804,10 +821,46 @@ export function createRelay(deps: RelayDeps): Relay {
       // is FIFO, so the DEL reaches Redis first and no reader sees a present sandbox with a stale mark.
       void deps.detach?.clear(id).catch((e) => console.error('detach mark clear failed', e));
       putPresence(id, session, rec);
-      // epochChecked only for a session that passed the ownership check (host failover §6.2).
+      // epochChecked only for a session that passed the ownership check (host failover §6.2). The
+      // liveness frames go to any session that asks, checked or not, whatever SH_FAILOVER is: only a
+      // shared worker asks (host failover §6.4).
       if (hello.capabilities.includes(WELCOME_CAPABILITY)) {
-        stream.write({ welcome: { epochChecked: owner !== undefined } });
+        const liveness = hello.capabilities.includes(RELAY_LIVENESS_CAPABILITY);
+        stream.write({
+          welcome: {
+            epochChecked: owner !== undefined,
+            livenessIntervalMs: liveness ? RELAY_LIVENESS_MS : 0,
+          },
+        });
+        if (liveness) armLiveness(id, session);
       }
+    }
+    /**
+     * A RelayLiveness frame every RELAY_LIVENESS_MS while `session` is the one parked under `id`,
+     * until teardown cancels it. A write that throws stops this session's frames, logged once; the
+     * stream's own error path tears the session down.
+     */
+    function armLiveness(id: string, session: Parked): void {
+      let handle: unknown;
+      const liveness = () => {
+        handle = undefined;
+        if (sessions.get(id) !== session) return;
+        try {
+          stream.write({ liveness: {} });
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          console.error(`liveness frame to ${id} failed, no more are sent: ${message}`);
+          return;
+        }
+        // The write may have run the stream's end path, and teardown found no handle to clear.
+        if (sessions.get(id) !== session) return;
+        handle = timers.setTimeout(liveness, RELAY_LIVENESS_MS);
+      };
+      session.cancelLiveness = () => {
+        if (handle !== undefined) timers.clearTimeout(handle);
+        handle = undefined;
+      };
+      handle = timers.setTimeout(liveness, RELAY_LIVENESS_MS);
     }
     /**
      * The ownership check of a Hello verifyWorker admitted (host failover §6.2), with SH_FAILOVER on.
@@ -906,6 +959,7 @@ export function createRelay(deps: RelayDeps): Relay {
       if (!sandboxId || !own || sessions.get(sandboxId) !== own) return Promise.resolve();
       const parked = own;
       own = undefined;
+      parked.cancelLiveness?.();
       parked.cancelExpiry?.();
       parked.cancelPresence?.();
       // Fail any in-flight execs fast instead of leaving their routeExec

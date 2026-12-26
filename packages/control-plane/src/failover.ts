@@ -2,14 +2,23 @@ import { hostManaged } from './activation.js';
 import { relayCurrent, type BuildOwner } from './build-owner.js';
 import { auditBestEffort } from './handler-util.js';
 import type { CpDeps } from './handlers.js';
-import { fenceOf, type FenceRefusal, type HostRecord, type HostRecords } from './host-fence.js';
+import {
+  FENCE_REFUSALS,
+  fenceOf,
+  sharedRootState,
+  type HostRecord,
+  type HostRecords,
+  type SharedRoot,
+  type SharedRootState,
+} from './host-fence.js';
 import { heldBy } from './host-handlers.js';
 import type { TemplateDoc } from './template-catalog.js';
 
 /**
  * Crash takeover (host failover spec §6.4, plan 4): a sweep marks a build orphaned when its owner's
- * agent is silent and no relay holds a live marker for it, waits T_fence from that first sighting,
- * then moves its ownership to a fresh host holding a verified copy. Every unknown fails closed: a
+ * agent is silent, or reports its shared root stale or unreachable (plan 4b D12), and no relay
+ * holds a live marker for it, waits T_fence from that first sighting, then moves its ownership to
+ * a fresh host whose shared root is ok, holding a verified copy. Every unknown fails closed: a
  * host with no persisted report is never read as silent, and any doubt about the fence terms keeps
  * the build where it is.
  */
@@ -36,13 +45,21 @@ export const OWNER_LIVE_MIN_S = 90;
 
 /**
  * Why an orphaned build does not move: a fence refusal; `relay_too_old`, no sign that the relay
- * that last attached the build drops a session whose live writes fail (relayCurrent); or no host
- * to move it to.
+ * that last attached the build drops a session whose live writes fail (relayCurrent); no host to
+ * move it to (`no_failover_target`); or hosts that would be one, had they not reported their shared
+ * root other than ok (`target_shared_root_not_ok`, plan 4b D12). The API's `stuck` enum, in full.
  */
-export type FailoverRefusal = FenceRefusal | 'relay_too_old' | 'no_failover_target';
+export const FAILOVER_REFUSALS = [
+  ...FENCE_REFUSALS,
+  'relay_too_old',
+  'no_failover_target',
+  'target_shared_root_not_ok',
+] as const;
+export type FailoverRefusal = (typeof FAILOVER_REFUSALS)[number];
 
 export type Decision =
-  | { kind: 'mark'; buildId: string; epoch: number }
+  /** `root`: the owner is lost by its own report (stale or unreachable), not by its silence. */
+  | { kind: 'mark'; buildId: string; epoch: number; root?: SharedRootState }
   | { kind: 'clear'; buildId: string; epoch: number }
   /** `orphanAt`: the mark the wait ran from; the move lands only while the record still has it. */
   | { kind: 'move'; buildId: string; epoch: number; to: string; orphanAt: number }
@@ -56,14 +73,29 @@ export type FailoverState =
 
 /**
  * A fresh-host view as the target rule reads it, from the in-memory registry (deps.hosts): its last
- * inventory time (epoch s), what it holds, how many workers it runs, and whether it is shared.
+ * inventory time (epoch s), what it holds, how many workers it runs, whether it is shared, and its
+ * shared root as that inventory said it (HostState.sharedRoot).
  */
 export interface HostLive {
   at: number;
   holds: Record<string, string>;
   running: number;
   shared: boolean;
+  sharedRoot?: SharedRoot;
 }
+
+/**
+ * A host's shared-root state from its newer report, by `at` (plan 4b D12): the in-memory view's
+ * when it is strictly newer than the persisted record (a failed Redis write must not hide a later
+ * report), the record's otherwise (another replica may have heard a later one), read as
+ * sharedRootState does.
+ */
+function rootOf(rec: HostRecord, live: HostLive | undefined): SharedRootState | undefined {
+  return live !== undefined && live.at > rec.at ? live.sharedRoot?.state : sharedRootState(rec);
+}
+
+/** A shared root its own host reports it cannot write through: the host is lost (D12). */
+const lostRoot = (s: SharedRootState | undefined): boolean => s === 'stale' || s === 'unreachable';
 
 /**
  * The sweep's process memory, held in deps.failover: each build's last wait or stuck decision, and
@@ -128,7 +160,10 @@ export function unknownHosts(owners: Map<string, BuildOwner>, hosts: HostRecords
  * the build (heldBy, unpinned) and either built it (`claim.host`) or was assigned a copy
  * (`copies[host]`) without an `incompatible` failure: hostWorkerToken's rule, so the target can be
  * issued its worker token. A copy still in progress, or failed and not landed, is not held, so
- * the host is no target. Ties: fewest workers running, then the host id.
+ * the host is no target. Of those, only one whose shared root is ok by its newer report (rootOf;
+ * plan 4b D12): recovering, stale, unreachable and unknown are not, nor no sharedRoot beside
+ * `freezeS`. Ties: fewest workers running, then the host id. `target_shared_root_not_ok` when
+ * some host qualifies but for its shared root, `no_failover_target` when none does.
  */
 function targetOf(
   buildId: string,
@@ -138,7 +173,7 @@ function targetOf(
   records: Map<string, HostRecord>,
   nowMs: number,
   silentS: number,
-): string | undefined {
+): { to: string } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
   const builds = docs.flatMap((d) =>
     d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
   );
@@ -162,8 +197,11 @@ function targetOf(
     })
     .map(([id, h]) => ({ id, holds: h.holds, running: h.running }));
   const held = heldBy(fresh, buildId, undefined);
-  held.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return held[0]?.id;
+  if (held.length === 0) return { stuck: 'no_failover_target' };
+  const ok = held.filter((h) => rootOf(records.get(h.id)!, live.get(h.id)) === 'ok');
+  if (ok.length === 0) return { stuck: 'target_shared_root_not_ok' };
+  ok.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { to: ok[0]!.id };
 }
 
 /**
@@ -171,25 +209,30 @@ function targetOf(
  * record (hosts), the catalog (docs) and the fresh-host views (live). Times: nowMs and the
  * records' orphanAt and liveAt are epoch ms; HostRecord.at and HostLive.at are epoch s.
  *
- * A build is orphaned iff its owner's record is shared, the owner's last inventory is older than
- * silentS, and its live marker is absent or at least liveS old (markOrphan's and move's guard). The
- * last inventory is the later of the persisted HostRecord.at and the in-memory view's at (a
- * failed Redis write must not make a reporting host silent).
+ * A build is orphaned iff its owner's record is shared, the owner is lost, and its live marker is
+ * absent or at least liveS old (markOrphan's and move's guard). Lost: its last inventory is older
+ * than silentS, or that report says its shared root is `stale` or `unreachable` (plan 4b D12: its
+ * gated workers have detached, so the marker lapses; the wait is still the full T_fence from the
+ * mark). `recovering`, `unknown` and none are lost only by silence. The last inventory is the later
+ * of the persisted HostRecord.at and the in-memory view's at (a failed Redis write must not make a
+ * reporting host silent); its shared root is the newer report's (rootOf).
  * - Owner unknown (no record, or a malformed one): no decision.
  * - Owner silent by its reports, but this process's sweep started (startedMs) at most silentS ago:
  *   no mark and no move. After a control-plane outage every persisted `at` is old because nobody
- *   listened, not because the hosts were silent; their next inventory comes within the grace. A
- *   mark already set is kept, neither cleared (the wait would restart) nor acted on, but its wait
- *   or stuck is decided as below, so the mint and the create answer it from the start (#1453);
- *   without the target check, since no host has reported to this process yet: a wait, never
- *   `no_failover_target`.
+ *   listened, not because the hosts were silent; their next inventory comes within the grace. The
+ *   grace answers silence only: a fresh `stale` or `unreachable` report is marked at once, and waits
+ *   the full T_fence from the mark. A mark already set is kept, neither cleared (the wait would
+ *   restart) nor acted on, but its wait or stuck is decided as below, so the mint and the create
+ *   answer it from the start (#1453); without the target check, since no host has reported to this
+ *   process yet: a wait, never `no_failover_target`. Neither is ever a move in the grace.
  * - Not orphaned: `clear`, only when orphanAt is set (clearOrphan writes even when it is absent).
  * - Orphaned, no orphanAt: `mark`, then this tick's wait or stuck as though orphanAt were nowMs (the
  *   state readiness reads at once; the sweep keeps it only when the mark lands). Never a move.
  * - Orphaned, orphanAt set: the fence over every record first, `stuck` with its reason when it
  *   refuses; then the owner's relay, `stuck` `relay_too_old` unless relayCurrent (a build with no
  *   live write from this release, one that never attached included, fails closed); then the
- *   target, `stuck` `no_failover_target` with none; then `wait` until orphanAt + T_fence, or
+ *   target, `stuck` `no_failover_target` with none, or `target_shared_root_not_ok` when the only
+ *   candidates' shared roots are not ok; then `wait` until orphanAt + T_fence, or
  *   `move` once nowMs has reached it.
  */
 export function orphanDecisions(i: {
@@ -211,14 +254,16 @@ export function orphanDecisions(i: {
     const rec = i.hosts.records.get(o.host)!;
     const lastS = Math.max(rec.at, i.live.get(o.host)?.at ?? -Infinity);
     const silent = i.nowMs - lastS * 1000 > i.silentS * 1000;
+    const root = rootOf(rec, i.live.get(o.host));
     const graced = i.nowMs - i.startedMs <= i.silentS * 1000;
     const liveGone = o.liveAt === undefined || i.nowMs - o.liveAt >= i.liveS * 1000;
-    if (!(rec.shared === true && silent && liveGone)) {
+    if (!(rec.shared === true && (silent || lostRoot(root)) && liveGone)) {
       if (o.orphanAt !== undefined) out.push({ kind: 'clear', buildId, epoch: o.epoch });
       continue;
     }
-    if (graced && o.orphanAt === undefined) continue;
-    if (o.orphanAt === undefined) out.push({ kind: 'mark', buildId, epoch: o.epoch });
+    if (silent && graced && o.orphanAt === undefined) continue;
+    if (o.orphanAt === undefined)
+      out.push({ kind: 'mark', buildId, epoch: o.epoch, ...(silent ? {} : { root }) });
     const orphanAt = o.orphanAt ?? i.nowMs;
     if (!fence.ok) {
       out.push({ kind: 'stuck', buildId, reason: fence.reason });
@@ -234,11 +279,12 @@ export function orphanDecisions(i: {
       out.push({ kind: 'wait', buildId, until });
       continue;
     }
-    const to = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);
-    if (to === undefined) {
-      out.push({ kind: 'stuck', buildId, reason: 'no_failover_target' });
+    const target = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);
+    if ('stuck' in target) {
+      out.push({ kind: 'stuck', buildId, reason: target.stuck });
       continue;
     }
+    const { to } = target;
     if (o.orphanAt === undefined || i.nowMs < until) out.push({ kind: 'wait', buildId, until });
     else out.push({ kind: 'move', buildId, epoch: o.epoch, to, orphanAt: o.orphanAt });
   }
@@ -274,7 +320,13 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
   const live = new Map<string, HostLive>(
     (deps.hosts?.all() ?? []).map(([id, h]) => [
       id,
-      { at: h.at, holds: h.holds, running: h.running.length, shared: h.limits.shared === true },
+      {
+        at: h.at,
+        holds: h.holds,
+        running: h.running.length,
+        shared: h.limits.shared === true,
+        ...(h.sharedRoot ? { sharedRoot: h.sharedRoot } : {}),
+      },
     ]),
   );
   for (const h of unknownHosts(all.owners, hosts))
@@ -327,7 +379,7 @@ async function apply(
       const r = await owners.markOrphan(d.buildId, d.epoch, deps.now(), liveMs);
       if (r === 'marked')
         console.error(
-          `failover: build ${d.buildId} orphaned: owner ${o.host} silent, no live worker`,
+          `failover: build ${d.buildId} orphaned: owner ${o.host} ${d.root ? `reports its shared root ${d.root}` : 'silent'}, no live worker`,
         );
       else if (r !== 'already') unmarked.add(d.buildId);
       return;

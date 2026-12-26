@@ -10,7 +10,12 @@ import {
   sweepFailover,
   type HostLive,
 } from '../src/failover.js';
-import { MemoryHostFenceStore, type FenceReport, type HostRecord } from '../src/host-fence.js';
+import {
+  MemoryHostFenceStore,
+  type FenceReport,
+  type HostRecord,
+  type SharedRoot,
+} from '../src/host-fence.js';
 import { HostRegistry, type HostState } from '../src/host-handlers.js';
 import {
   TEMPLATE_DOC_SCHEMA,
@@ -21,7 +26,7 @@ import { makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 const BUILD = `sha256:${'a'.repeat(64)}`;
 const NOW_S = NOW_MS / 1000;
-/** The defaults give T_fence = max(300, 40 + 30 + 60 + 60) + 30 = 330 s. */
+/** The defaults give T_fence = max(300 + 6, 40 + 30 + 60 + 60) + 30 = 336 s. */
 const FENCE: Required<FenceReport> = {
   sessionTimeoutS: 60,
   sessionAutocloseS: 300,
@@ -30,16 +35,26 @@ const FENCE: Required<FenceReport> = {
   fsyncS: 30,
   detectS: 40,
   flushS: 60,
+  freezeS: 6,
 };
-const FENCE_MS = 330_000;
+const FENCE_MS = 336_000;
 const LIVE_S = 90;
 /** The relay version mark a record keeps after crashed()'s attach and detach (relayCurrent). */
 const CURRENT = { liveV: 2, liveVAt: NOW_MS - 3_600_000 };
 
-const shared = (at: number, fence: FenceReport = FENCE): HostRecord => ({
+/** A shared root the agent reports healthy (plan 4b D11). */
+const OK: SharedRoot = { state: 'ok', since: NOW_S - 3600 };
+
+/** A shared host's record: its fence block and, unless null, its sharedRoot (ok by default). */
+const shared = (
+  at: number,
+  fence: FenceReport = FENCE,
+  sharedRoot: SharedRoot | null = OK,
+): HostRecord => ({
   at,
   shared: true,
   fence,
+  ...(sharedRoot ? { sharedRoot } : {}),
 });
 
 /** Template t1 with one registered build of BUILD, built by host-a, a copy assigned to host-b. */
@@ -74,6 +89,7 @@ const view = (over: Partial<HostLive> = {}): HostLive => ({
   holds: { [BUILD]: 't1' },
   running: 0,
   shared: true,
+  sharedRoot: OK,
   ...over,
 });
 
@@ -140,6 +156,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
       fsyncS: 0,
       detectS: 0,
       flushS: 0,
+      freezeS: 0,
     };
     const records = { 'host-a': shared(NOW_S - 61, zero), 'host-b': shared(NOW_S, zero) };
     expect(orphanDecisions({ ...input({ records }), marginS: 0 })).toEqual([
@@ -322,6 +339,176 @@ describe('orphanDecisions (host failover §6.4)', () => {
     ).toEqual([{ kind: 'move', buildId: BUILD, epoch: 0, to: 'host-b', orphanAt }]);
   });
 
+  describe('an owner that reports its own shared root stale or unreachable is lost (plan 4b D12)', () => {
+    const root = (state: SharedRoot['state']): SharedRoot => ({ state, since: NOW_S - 30 });
+    /** host-a reporting fresh (5 s ago) with this shared root; host-b fresh and ok. */
+    const reporting = (r: SharedRoot | null, atS = NOW_S - 5) => ({
+      'host-a': shared(atS, FENCE, r),
+      'host-b': shared(NOW_S),
+    });
+
+    it.each(['stale', 'unreachable'] as const)(
+      'a fresh owner reporting %s is marked, waits the full T_fence from the mark, then moves',
+      (state) => {
+        const records = reporting(root(state));
+        expect(orphanDecisions(input({ records }))).toEqual([
+          { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+          { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+        ]);
+        // The report starts the clock; it does not shorten it.
+        const orphanAt = NOW_MS;
+        const at = (nowMs: number) => {
+          const s = Math.floor(nowMs / 1000);
+          return {
+            nowMs,
+            records: reporting(root(state), s - 5),
+            live: { 'host-b': view({ at: s }) },
+          };
+        };
+        expect(
+          orphanDecisions(input({ owner: { orphanAt }, ...at(orphanAt + FENCE_MS - 1) })),
+        ).toEqual([{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }]);
+        expect(orphanDecisions(input({ owner: { orphanAt }, ...at(orphanAt + FENCE_MS) }))).toEqual(
+          [{ kind: 'move', buildId: BUILD, epoch: 0, to: 'host-b', orphanAt }],
+        );
+      },
+    );
+
+    it.each(['stale', 'unreachable'] as const)(
+      "a fresh owner reporting %s is still stuck on the fence's refusal, never a move",
+      (state) => {
+        const orphanAt = NOW_MS - 10 * FENCE_MS;
+        for (const [reason, fence] of [
+          ['incomplete', { ...FENCE, freezeS: undefined }],
+          ['blocklist_off', { ...FENCE, blocklistOnTimeout: false }],
+        ] as const) {
+          const records = {
+            'host-a': shared(NOW_S - 5, fence, root(state)),
+            'host-b': shared(NOW_S),
+          };
+          expect(orphanDecisions(input({ records })), reason).toEqual([
+            { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+            { kind: 'stuck', buildId: BUILD, reason },
+          ]);
+          expect(orphanDecisions(input({ records, owner: { orphanAt } })), reason).toEqual([
+            { kind: 'stuck', buildId: BUILD, reason },
+          ]);
+        }
+      },
+    );
+
+    it.each(['stale', 'unreachable'] as const)(
+      'a fresh owner reporting %s is stuck relay_too_old without a live write from this release',
+      (state) => {
+        const records = reporting(root(state));
+        const stuck = { kind: 'stuck', buildId: BUILD, reason: 'relay_too_old' };
+        for (const owner of [{ liveV: undefined }, { liveV: 1 }]) {
+          expect(orphanDecisions(input({ records, owner }))).toEqual([
+            { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+            stuck,
+          ]);
+          const late = { ...owner, orphanAt: NOW_MS - 10 * FENCE_MS };
+          expect(orphanDecisions(input({ records, owner: late }))).toEqual([stuck]);
+        }
+      },
+    );
+
+    it('a live marker still holds off the mark: the gated workers must have detached', () => {
+      const records = reporting(root('stale'));
+      expect(orphanDecisions(input({ records, owner: { liveAt: NOW_MS - 1000 } }))).toEqual([]);
+    });
+
+    it('recovering, ok, unknown or no sharedRoot with freezeS is not lost while the owner reports', () => {
+      for (const r of [root('recovering'), root('ok'), root('unknown'), null])
+        expect(orphanDecisions(input({ records: reporting(r) })), String(r?.state)).toEqual([]);
+    });
+
+    it('an unknown, recovering or ok owner that goes silent is still lost by its silence', () => {
+      for (const r of [root('recovering'), root('unknown'), null])
+        expect(
+          orphanDecisions(input({ records: reporting(r, NOW_S - 61) })),
+          String(r?.state),
+        ).toEqual([
+          { kind: 'mark', buildId: BUILD, epoch: 0 },
+          { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+        ]);
+    });
+
+    it('ok again clears the mark', () => {
+      const orphanAt = NOW_MS - 100_000;
+      expect(
+        orphanDecisions(input({ records: reporting(root('stale')), owner: { orphanAt } })),
+      ).toEqual([{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }]);
+      for (const r of [root('ok'), root('recovering')])
+        expect(orphanDecisions(input({ records: reporting(r), owner: { orphanAt } }))).toEqual([
+          { kind: 'clear', buildId: BUILD, epoch: 0 },
+        ]);
+    });
+
+    it('an unshared owner reporting stale is not lost', () => {
+      const records = {
+        'host-a': { at: NOW_S - 5, sharedRoot: root('stale') },
+        'host-b': shared(NOW_S),
+      };
+      expect(orphanDecisions(input({ records }))).toEqual([]);
+    });
+
+    it('the newer report counts, by at: the in-memory view over an older persisted record, and back', () => {
+      // Persisted stale 5 s ago; the in-memory inventory of now says ok (its Redis write failed).
+      expect(
+        orphanDecisions(
+          input({
+            records: reporting(root('stale'), NOW_S - 5),
+            live: { 'host-a': view({ at: NOW_S, sharedRoot: root('ok') }), 'host-b': view() },
+          }),
+        ),
+      ).toEqual([]);
+      // Persisted ok 5 s ago; the in-memory inventory of now says stale.
+      expect(
+        orphanDecisions(
+          input({
+            records: reporting(root('ok'), NOW_S - 5),
+            live: { 'host-a': view({ at: NOW_S, sharedRoot: root('stale') }), 'host-b': view() },
+          }),
+        ).map((d) => d.kind),
+      ).toEqual(['mark', 'wait']);
+      // The persisted record is the newer (another replica heard it): it wins over this view.
+      expect(
+        orphanDecisions(
+          input({
+            records: reporting(root('stale'), NOW_S),
+            live: { 'host-a': view({ at: NOW_S - 5, sharedRoot: root('ok') }), 'host-b': view() },
+          }),
+        ).map((d) => d.kind),
+      ).toEqual(['mark', 'wait']);
+      // A newer in-memory view without sharedRoot (an older agent) is not lost by report.
+      expect(
+        orphanDecisions(
+          input({
+            records: reporting(root('stale'), NOW_S - 5),
+            live: { 'host-a': view({ at: NOW_S, sharedRoot: undefined }), 'host-b': view() },
+          }),
+        ),
+      ).toEqual([]);
+    });
+
+    it('within the start-up grace a fresh stale or unreachable report is marked at once, a silent owner is not', () => {
+      // The grace answers silence (nobody listened), not a report: the report starts the full wait.
+      const startedMs = NOW_MS - HOST_SILENT_S * 1000;
+      for (const state of ['stale', 'unreachable'] as const) {
+        const d = orphanDecisions(input({ records: reporting(root(state)), startedMs }));
+        expect(d).toEqual([
+          { kind: 'mark', buildId: BUILD, epoch: 0, root: state },
+          { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+        ]);
+      }
+      // The same owner, silent with a stale last report: no mark in the grace.
+      expect(
+        orphanDecisions(input({ records: reporting(root('stale'), NOW_S - 61), startedMs })),
+      ).toEqual([]);
+    });
+  });
+
   describe('the target', () => {
     const after = { owner: { orphanAt: NOW_MS - FENCE_MS } };
     const target = (over: Parameters<typeof input>[0]) => {
@@ -399,6 +586,69 @@ describe('orphanDecisions (host failover §6.4)', () => {
       expect(target({ docs: [docOf({ status: 'retired' })] })).toBe('stuck');
     });
 
+    /** The decision's target, or its stuck reason. */
+    const why = (over: Parameters<typeof input>[0]) => {
+      const d = orphanDecisions(input({ ...after, ...over }))[0]!;
+      return d.kind === 'move' ? d.to : d.kind === 'stuck' ? d.reason : d.kind;
+    };
+    const rooted = (r: SharedRoot | null, liveRoot: SharedRoot | undefined = OK) => ({
+      records: { 'host-a': shared(NOW_S - 61), 'host-b': shared(NOW_S, FENCE, r) },
+      live: { 'host-b': view({ sharedRoot: liveRoot }) },
+    });
+
+    it('a target must report sharedRoot ok (plan 4b D12)', () => {
+      expect(why(rooted(OK))).toBe('host-b');
+      for (const state of ['stale', 'unreachable', 'recovering', 'unknown'] as const)
+        expect(why(rooted({ state, since: NOW_S }, { state, since: NOW_S })), state).toBe(
+          'target_shared_root_not_ok',
+        );
+    });
+
+    it('a target with freezeS and no sharedRoot is unknown, no target', () => {
+      expect(why(rooted(null, undefined))).toBe('target_shared_root_not_ok');
+    });
+
+    it("the target's newer report counts, by at", () => {
+      // Persisted ok; this process heard stale since.
+      expect(
+        why({
+          records: { 'host-a': shared(NOW_S - 61), 'host-b': shared(NOW_S - 5) },
+          live: { 'host-b': view({ sharedRoot: { state: 'stale', since: NOW_S } }) },
+        }),
+      ).toBe('target_shared_root_not_ok');
+      // Persisted stale; this process heard ok since.
+      expect(
+        why({
+          records: {
+            'host-a': shared(NOW_S - 61),
+            'host-b': shared(NOW_S - 5, FENCE, { state: 'stale', since: NOW_S - 5 }),
+          },
+        }),
+      ).toBe('host-b');
+    });
+
+    it('no_failover_target when no host holds it, whatever the roots; not ok only when one does', () => {
+      expect(
+        why({ ...rooted({ state: 'stale', since: NOW_S }), docs: [docOf({ copies: {} })] }),
+      ).toBe('no_failover_target');
+      expect(why({ live: {} })).toBe('no_failover_target');
+    });
+
+    it('a not-ok holder is passed over for an ok one', () => {
+      const copies = { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S } };
+      expect(
+        why({
+          docs: [docOf({ copies })],
+          records: {
+            'host-a': shared(NOW_S - 61),
+            'host-b': shared(NOW_S, FENCE, { state: 'unreachable', since: NOW_S }),
+            'host-c': shared(NOW_S),
+          },
+          live: { 'host-b': view(), 'host-c': view({ running: 3 }) },
+        }),
+      ).toBe('host-c');
+    });
+
     it('ties go to the fewest workers running, then the host id', () => {
       const copies = { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S }, 'host-d': { at: NOW_S } };
       const docs = [docOf({ copies })];
@@ -447,6 +697,7 @@ const hostState = (
     agentInstall: false,
     shared: true,
   },
+  sharedRoot: OK,
 });
 
 describe('the failover sweep', () => {
@@ -530,7 +781,7 @@ describe('the failover sweep', () => {
     expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
     expect(d.failover!.state(BUILD)).toBeUndefined();
     expect(lines()).toContain(
-      `failover: build ${BUILD} moved from host-a to host-b at epoch 1 after 330 s`,
+      `failover: build ${BUILD} moved from host-a to host-b at epoch 1 after 336 s`,
     );
     expect(audits(d)).toEqual([
       expect.objectContaining({
@@ -684,6 +935,81 @@ describe('the failover sweep', () => {
     expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
   });
 
+  it('a stored stale survives a control-plane restart: the owner is still lost, and a stale holder still no target (Review Focus 6)', async () => {
+    const s = stores();
+    const stale: SharedRoot = {
+      state: 'stale',
+      since: NOW_S - 30,
+      reason: 'pid 7 outlived the cut',
+    };
+    // host-a owns BUILD and keeps reporting, its shared root stale; host-b, the only other holder,
+    // reports stale too.
+    await crashed(s, NOW_S);
+    await s.fence.put('host-a', shared(NOW_S, FENCE, stale));
+    await s.fence.put('host-b', shared(NOW_S, FENCE, stale));
+    const first = plane(s);
+    first.hosts.set('host-b', hostState(NOW_S, { [BUILD]: 't1' }));
+    await sweepFailover(first.d);
+    expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS);
+    expect(first.d.failover!.state(BUILD)).toEqual({
+      kind: 'stuck',
+      reason: 'target_shared_root_not_ok',
+    });
+    expect(lines()).toContain(
+      `failover: build ${BUILD} orphaned: owner host-a reports its shared root stale, no live worker`,
+    );
+    // A new control plane on the same stores: an empty registry and memory, past its grace.
+    const second = plane(s, NOW_MS + 61_000, true);
+    second.clock.ms = NOW_MS + 122_000;
+    const t = Math.floor(second.clock.ms / 1000);
+    await s.fence.put('host-a', shared(t, FENCE, stale));
+    await s.fence.put('host-b', shared(t, FENCE, stale));
+    second.hosts.set('host-b', hostState(t, { [BUILD]: 't1' }));
+    await sweepFailover(second.d);
+    expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS);
+    expect(second.d.failover!.state(BUILD)).toEqual({
+      kind: 'stuck',
+      reason: 'target_shared_root_not_ok',
+    });
+    // The in-memory view is older than the stored stale: it does not make host-b ok.
+    second.hosts.set('host-b', { ...hostState(t - 1, { [BUILD]: 't1' }), sharedRoot: OK });
+    await sweepFailover(second.d);
+    expect(second.d.failover!.state(BUILD)).toEqual({
+      kind: 'stuck',
+      reason: 'target_shared_root_not_ok',
+    });
+    // host-b recovers: a move once T_fence has passed from the first mark.
+    second.clock.ms = NOW_MS + FENCE_MS;
+    const u = Math.floor(second.clock.ms / 1000);
+    await s.fence.put('host-a', shared(u, FENCE, stale));
+    second.hosts.set('host-b', hostState(u, { [BUILD]: 't1' }));
+    await s.fence.put('host-b', shared(u));
+    await sweepFailover(second.d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
+  });
+
+  it("the sweep reads a host's in-memory shared root when it is newer than the persisted one", async () => {
+    const s = stores();
+    await crashed(s, NOW_S - 5);
+    const { d, hosts, inventoryB } = plane(s);
+    await inventoryB();
+    // host-a's inventory of now said stale, but its Redis write failed: the record says ok, 5 s old.
+    hosts.set('host-a', { ...hostState(NOW_S, {}), sharedRoot: { state: 'stale', since: NOW_S } });
+    await sweepFailover(d);
+    expect((await s.owners.get(BUILD))!.orphanAt).toBe(NOW_MS);
+    // host-b's inventory of now said unreachable, its record ok: no target.
+    hosts.set('host-b', {
+      ...hostState(NOW_S, { [BUILD]: 't1' }),
+      sharedRoot: { state: 'unreachable', since: NOW_S },
+    });
+    await s.fence.put('host-b', shared(NOW_S - 1));
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual({
+      kind: 'stuck',
+      reason: 'target_shared_root_not_ok',
+    });
+  });
+
   it('a restart after a long outage marks no healthy host: silence counts from the sweep start', async () => {
     const s = stores();
     const OTHER = `sha256:${'c'.repeat(64)}`;
@@ -809,7 +1135,7 @@ describe('the failover sweep', () => {
       ...CURRENT,
       orphanAt: NOW_MS,
     });
-    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 630_000 });
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 636_000 });
   });
 
   it('an owner with no persisted report is unknown: never marked, logged once per process', async () => {

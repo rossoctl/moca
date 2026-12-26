@@ -1,9 +1,10 @@
 // Package selffence stops a worker writing to a shared workspace root before another host may
 // take its workspaces over (spec §6.3). Once a cut-off host is evicted, its sandboxes may move,
-// so this host must have stopped by then. Two things trigger that: the relay gone, after it was
-// once attached, for SelfFenceAfter; and the shared root failing a probe, or not answering one
-// within its bound. Either calls the fence, once; what the fence does (close the pool, syncfs,
-// exit) is the caller's.
+// so this host must have stopped by then. Three things trigger that: the relay gone, after it was
+// once attached, for SelfFenceAfter; the shared root failing a probe, or not answering one within
+// its bound; and the process found to have been frozen (freeze.go). Each calls the fence, once,
+// told which (Trigger); what the fence does (close the pool, syncfs, cut the mount, exit 75 or 76)
+// is the caller's.
 package selffence
 
 import (
@@ -30,7 +31,51 @@ type Config struct {
 	ProbePath      string                            // "" = no probe
 	AfterFunc      func(time.Duration, func()) Timer // nil = time.AfterFunc
 	Probe          func(path string) error           // nil = write 8 bytes, fsync, close
+	// Boottime is the freeze watch's clock (freeze.go), nil = the platform's: CLOCK_BOOTTIME on
+	// Linux, which runs on through a SIGSTOP, a cgroup freeze and a suspend.
+	Boottime func() time.Duration
+	// Ticks is the freeze watch's tick, nil = a FreezeTick ticker.
+	Ticks <-chan struct{}
 }
+
+// Kind is what fired a fence.
+type Kind int
+
+const (
+	// RelayLost: the relay was gone for SelfFenceAfter after an attach. Every way a stream ends
+	// (the liveness watch, the gRPC keepalive, the relay closing it) reaches the fence only so,
+	// through Detached; it says nothing of the storage.
+	RelayLost Kind = iota + 1
+	// StorageLost: the shared root failed or did not answer a probe, an fsync (an Exec's end, a
+	// lease's) failed or passed its bound, or Adopt failed (StorageLost). The storage is in doubt.
+	StorageLost
+	// Frozen: the process was stopped for more than FreezeBound past a tick (freeze.go), or a
+	// trigger found the clock showing such a gap. The storage is in doubt, and the fence does not
+	// flush (plan 4b D6). It takes precedence over every other kind.
+	Frozen
+)
+
+func (k Kind) String() string {
+	switch k {
+	case RelayLost:
+		return "relay lost"
+	case StorageLost:
+		return "storage lost"
+	case Frozen:
+		return "frozen"
+	}
+	return fmt.Sprintf("Kind(%d)", int(k))
+}
+
+// Trigger is what the fence is told: the kind, the trigger's own words, and the boottime it fired
+// at, the mark a running fence reads FrozenSince with.
+type Trigger struct {
+	Kind   Kind
+	Detail string
+	At     time.Duration
+}
+
+func (t Trigger) String() string { return t.Kind.String() + ": " + t.Detail }
 
 // logf writes the guard's log lines. A variable, so a test can read them.
 var logf = log.Printf
@@ -39,15 +84,23 @@ var logf = log.Printf
 // lost. Its methods are safe for concurrent use.
 type Guard struct {
 	cfg   Config
-	fence func(reason string)
+	fence func(Trigger)
 	// fired is won by the first trigger, which runs fence. Not a sync.Once: Once holds its lock
 	// across fence, and the fence ends in exit, so every later trigger (an exec settling after
 	// the loss, say) would block until exit instead of returning to clean up.
 	fired atomic.Bool
 
-	// lost latches: once storage was lost it stays lost for the life of the process, so an
-	// exec that finished after the loss is not reported done (vmpool's StorageHealthy).
+	// lost latches: once storage was lost, or the process was frozen, it stays lost for the life
+	// of the process, so an exec that finished after the loss is not reported done (vmpool's
+	// StorageHealthy).
 	lost atomic.Bool
+
+	fz freezeState // the freeze watch's (freeze.go)
+	// ticked, nil outside tests, is called once each tick has been handled (its fence included).
+	ticked func()
+	// beforeFrozenFence, nil outside tests, runs after a tick found a freeze and moved last on,
+	// before its fenceOnce: where another trigger can win the fence.
+	beforeFrozenFence func()
 
 	mu       sync.Mutex
 	attached bool   // Attached was called since start
@@ -56,7 +109,7 @@ type Guard struct {
 }
 
 // New returns a Guard that calls fence on the first loss.
-func New(cfg Config, fence func(reason string)) *Guard {
+func New(cfg Config, fence func(Trigger)) *Guard {
 	if cfg.SelfFenceAfter <= 0 {
 		cfg.SelfFenceAfter = DefaultSelfFenceAfter
 	}
@@ -69,7 +122,10 @@ func New(cfg Config, fence func(reason string)) *Guard {
 	if cfg.Probe == nil {
 		cfg.Probe = writeProbe
 	}
-	return &Guard{cfg: cfg, fence: fence}
+	if cfg.Boottime == nil {
+		cfg.Boottime = platformBoottime
+	}
+	return &Guard{cfg: cfg, fence: fence, fz: freezeState{frozen: make(chan struct{})}}
 }
 
 // Attached records a welcome with epoch_checked: the relay is back, so a pending relay-loss
@@ -109,7 +165,7 @@ func (g *Guard) relayExpired(gen uint64) {
 	}
 	g.relay = nil
 	g.mu.Unlock()
-	g.fenceOnce(relayLostReason(g.cfg.SelfFenceAfter))
+	g.fenceOnce(Trigger{Kind: RelayLost, Detail: relayLostReason(g.cfg.SelfFenceAfter)})
 }
 
 func relayLostReason(d time.Duration) string { return fmt.Sprintf("relay lost for %v", d) }
@@ -117,14 +173,43 @@ func relayLostReason(d time.Duration) string { return fmt.Sprintf("relay lost fo
 // StorageLost latches Healthy false and fences now.
 func (g *Guard) StorageLost(reason string) {
 	g.lost.Store(true)
-	g.fenceOnce(reason)
+	g.fenceOnce(Trigger{Kind: StorageLost, Detail: reason})
 }
 
-// Healthy reports false once storage was lost; nothing makes it true again.
-func (g *Guard) Healthy() bool { return !g.lost.Load() }
-
-func (g *Guard) fenceOnce(reason string) {
-	if g.fired.CompareAndSwap(false, true) {
-		g.fence(reason)
+// Healthy reports false once storage was lost or the process was frozen; nothing makes it true
+// again. It reads the clock against the freeze watch's last tick as well, so an fsync that
+// returns at a thaw, before the watch's next tick, is not reported done: a gap found here latches
+// the loss, and the watch's tick, which sees the same gap, fences.
+func (g *Guard) Healthy() bool {
+	if g.lost.Load() {
+		return false
 	}
+	g.fz.mu.Lock()
+	_, gap := g.pendingGap(g.cfg.Boottime())
+	g.fz.mu.Unlock()
+	return !gap && !g.lost.Load()
+}
+
+// fenceOnce runs the fence for the first trigger. That trigger first reads the clock against the
+// freeze watch's last tick (precedence, plan 4b D4): at a thaw an overdue timer (T_self, an
+// fsync's bound) can fire before the watch's next tick, and a gap makes the fence a frozen one,
+// which does not flush.
+func (g *Guard) fenceOnce(tr Trigger) {
+	if !g.fired.CompareAndSwap(false, true) {
+		return
+	}
+	g.fz.mu.Lock()
+	now := g.cfg.Boottime()
+	gap, found := g.pendingGap(now)
+	if !found && g.fz.found {
+		// Found before, by a tick that has moved last on but not yet reached this fence (it lost the
+		// race to this trigger), or by a Healthy read: the freeze still decides the fence.
+		gap, found = g.fz.gap, true
+	}
+	g.fz.mu.Unlock()
+	if found && tr.Kind != Frozen {
+		tr = Trigger{Kind: Frozen, Detail: frozenDetail(gap) + "; found when " + tr.String() + " fired"}
+	}
+	tr.At = now
+	g.fence(tr)
 }

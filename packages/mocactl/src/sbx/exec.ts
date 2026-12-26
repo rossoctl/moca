@@ -172,6 +172,8 @@ const STUCK: Record<string, string> = {
   fsync_not_below_timeout: "a host's fsync bound is not below its CephFS session timeout",
   relay_too_old:
     "the build's record shows no live write from a relay at this release since it was written (most likely an un-upgraded relay: upgrade it first)",
+  target_shared_root_not_ok:
+    'every other host holding a verified copy reports its shared root not ok (stale, unreachable, recovering or unknown)',
 };
 
 /**
