@@ -41,9 +41,10 @@ interface Element {
  * the one it moved from, its builder included, is not. The request carries no epoch (an egress
  * host's token is static), and needs none: a host is the owner or it is not. A host that only holds
  * a copy runs nothing of the build, so holding admits nothing. With no record (worker tokens off,
- * or no token minted yet) the builder, `claim.host`, is the owner, as the heal makes it. Records
- * unreadable: the builder, as before D13, with one log line. A malformed record: no host, as
- * nothing says who owns the build, with one log line.
+ * or no token minted yet) the builder, `claim.host`, is the owner, as the heal makes it: no move
+ * happens without a record. The records unreadable: 503 redis_unavailable, with one log line (the
+ * build may have moved since its builder owned it). A malformed record: no host, as nothing says
+ * who owns the build, with one log line.
  *
  * There is no status check on the build: a ready sandbox on a build retired since keeps its egress
  * until it ends, as its running worker does (§3.5).
@@ -63,7 +64,10 @@ async function servedHere(
   return (await servingHost(deps, build.buildId, build.claim?.host)) === hostId;
 }
 
-/** The host a store build's sandboxes run on (servedHere): its record's, else its builder. */
+/**
+ * The host a store build's sandboxes run on (servedHere): its record's, else its builder; undefined
+ * for a malformed record. Throws redis_unavailable when the record cannot be read.
+ */
 async function servingHost(
   deps: Parameters<Handler>[1],
   buildId: string,
@@ -79,11 +83,12 @@ async function servingHost(
       );
       return undefined;
     }
+    // Fail closed, as orphanRefusal maps it: the build may have moved since its builder owned it.
     console.error(
-      `egress credential: the build owner record for ${buildId} could not be read, its builder` +
-        ` admitted: ${e instanceof Error ? e.message : String(e)}`,
+      `egress credential refused: the build owner record for ${buildId} could not be read: ` +
+        (e instanceof Error ? e.message : String(e)),
     );
-    return builder;
+    throw new CpError('redis_unavailable', 'redis is not answering');
   }
 }
 

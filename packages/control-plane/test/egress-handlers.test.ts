@@ -838,12 +838,13 @@ describe('lookupEgressCredential for a store build that moved (host failover D13
     expect(errors).toEqual([]);
   });
 
-  it('with the records unreadable, admits the builder only, and logs one line', async () => {
+  it('with the records unreadable, admits no host, the builder included: 503, one log line', async () => {
     const d = await movedDeps(failing(new Error('ECONNREFUSED')));
-    expect((await lookup(d, TPL)).status).toBe(200);
+    // The build may have moved since its builder last owned it: nothing short of the record says.
+    expect(await codeOf(() => lookup(d, TPL))).toBe('redis_unavailable');
     expect(errors).toHaveLength(1);
     expect(String(errors[0]![0])).toContain(BUILD);
-    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+    expect(await codeOf(() => lookup(d, KVM))).toBe('redis_unavailable');
   });
 
   it('with the record malformed, admits no host, the builder included, and logs it', async () => {
