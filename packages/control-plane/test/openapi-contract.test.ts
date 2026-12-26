@@ -492,6 +492,19 @@ describe('the operator view (GET /v1/admin/failover, 1.67.0)', () => {
     expect(Object.keys(s.FailoverBuild.properties).sort()).toEqual(
       [...s.FailoverBuild.required].sort(),
     );
+    // Every property schema well formed: no key a stray comma in a flow mapping left null.
+    for (const name of ['FailoverView', 'FailoverHost', 'FailoverBuild'])
+      for (const [k, v] of Object.entries(s[name].properties as Record<string, object>))
+        for (const [kk, vv] of Object.entries(v)) expect(vv, `${name}.${k}.${kk}`).not.toBeNull();
+    expect(s.FailoverBuild.properties.state.enum).toEqual([
+      'owned',
+      'orphaned',
+      'stuck',
+      'draining',
+      'held',
+      'malformed',
+      'undecided',
+    ]);
     const b = s.FailoverBuild.properties;
     expect(b.hold.enum).toEqual([...DRAIN_HOLDS, null]);
     expect(b.stuck.enum).toEqual([...HOST_UNAVAILABLE_STUCK, null]);

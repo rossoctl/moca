@@ -199,7 +199,6 @@ export interface SbxRuntimeRead {
   readAt: number;
 }
 
-/** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
 /** A host's maintenance drain (host failover §6.5), as GET /v1/hosts and the drain routes answer it. */
 export interface SbxHostDrain {
   graceSeconds: number;
@@ -223,11 +222,13 @@ export interface SbxFailoverHost {
   reportedAt: number | null;
   ageS: number | null;
   shared: boolean;
-  sharedRoot: { state: string; since: number; reason?: string } | null;
+  sharedRoot: { state: string; since?: number; reason?: string } | null;
   fence: { terms: Record<string, unknown>; complete: boolean; missing: string[] } | null;
   lost: string | null;
   drain: SbxHostDrain | null;
   drainCapable: boolean;
+  /** Why a draining host's builds have no drain decision on this replica. */
+  drainUndecided?: 'unheard' | 'silent' | null;
   owned: number;
   orphaned: number;
   stuck: string[];
@@ -270,6 +271,7 @@ export interface SbxFailoverView {
   malformed: { owners: string[]; hosts: string[] };
 }
 
+/** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
 export interface SbxSettingsView {
   schema: string;
   /**

@@ -33,7 +33,9 @@ const fenceCell = (h: SbxFailoverHost): string =>
       ? '-'
       : h.fence.complete
         ? 'ok'
-        : `missing ${(h.fence.missing ?? []).map(cell).join(',') || '?'}`;
+        : Object.keys(h.fence.terms ?? {}).length === 0
+          ? 'none reported'
+          : `missing ${(h.fence.missing ?? []).map(cell).join(',') || '?'}`;
 
 /** A drain as one line: when, by whom, its grace and reason. */
 const drainText = (host: string, d: SbxHostDrain): string =>
@@ -61,6 +63,8 @@ function why(b: SbxFailoverBuild): string {
     }
     case 'malformed':
       return 'its ownership record does not parse: no failover for it';
+    case 'undecided':
+      return 'no decision: its host has no readable report (it has not reported since this control plane started, or its record does not parse)';
     default:
       return b.next === 'clear' ? 'its host reports again: the sweep clears its mark' : '-';
   }
@@ -102,7 +106,18 @@ export async function cmdAdminFailover(c: SbxCtx, host?: string): Promise<number
         ]),
       ),
     );
-    for (const h of v.hosts) if (h.drain) c.io.out(drainText(h.id, h.drain) + '\n');
+    for (const h of v.hosts) {
+      if (!h.drain) continue;
+      c.io.out(drainText(h.id, h.drain) + '\n');
+      if (h.drainUndecided === 'unheard')
+        c.io.out(
+          `${cell(h.id)}: this replica has not heard its inventory yet: no drain decision for its builds here\n`,
+        );
+      else if (h.drainUndecided === 'silent')
+        c.io.out(
+          `${cell(h.id)}: silent for over a minute: its builds follow the crash path, not the drain\n`,
+        );
+    }
     c.io.out('\n');
     c.io.out(
       columns(

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { sbxMain } from '../src/sbx/cli.js';
 import { DRAIN_HOLD, STUCK } from '../src/sbx/unavailable.js';
-import { fakeCp, setup } from './helpers/sbx.js';
+import { saveAuth } from '../src/config.js';
+import { sbxPaths } from '../src/sbx/cli.js';
+import { fakeCp, LOGIN, setup, URL_ } from './helpers/sbx.js';
+
+const SBX_DISCOVERY = { profile: 'sandbox', execEndpoint: 'sbx-exec.example.invalid:443' };
 
 // `mocactl sbx admin failover|drain|undrain` (host failover plan 4c D10): the operator view
 // (GET /v1/admin/failover) and the maintenance drain's routes (PUT/DELETE /v1/hosts/{host}/drain).
@@ -17,7 +21,7 @@ const FENCE = {
   detectS: 40,
   flushS: 60,
   freezeS: 6,
-  stopWatchS: 12,
+  stopWatchS: 20,
 };
 const { stopWatchS: _w, ...NO_WATCH } = FENCE;
 const DRAIN = { graceSeconds: 120, by: 'github:1', since: NOW - 10, reason: 'kernel update' };
@@ -33,6 +37,7 @@ const host = (over: Record<string, unknown>) => ({
   lost: null,
   drain: null,
   drainCapable: true,
+  drainUndecided: null,
   owned: 0,
   orphaned: 0,
   stuck: [],
@@ -265,7 +270,63 @@ describe('mocactl sbx admin failover', () => {
   });
 });
 
+describe('mocactl sbx admin failover: hosts and builds with no decision', () => {
+  it('a shared host that reported no fence block, an undecided build, and a drain this replica cannot decide', async () => {
+    const body = {
+      ...VIEW,
+      fence: { ok: false, reason: 'incomplete' },
+      hosts: [
+        host({
+          id: 'host-b',
+          fence: { terms: {}, complete: false, missing: Object.keys(FENCE) },
+        }),
+        host({ id: 'host-d', drain: DRAIN, drainUndecided: 'unheard' }),
+        host({ id: 'host-q', drain: DRAIN, drainUndecided: 'silent', lost: 'silent' }),
+        host({ id: 'host-z', reportedAt: null, ageS: null, sharedRoot: null, fence: null }),
+      ],
+      builds: [build({ buildId: id('3'), owner: 'host-z', state: 'undecided' })],
+    };
+    const { code, out } = await run(['admin', 'failover'], viewRoute(body));
+    expect(code).toBe(0);
+    expect(out).toMatch(/^host-b +0 s ago +ok +- +none reported +- /m);
+    expect(out).toMatch(/^host-z +never +- +- +- +- /m);
+    expect(out).toContain(
+      'host-d: this replica has not heard its inventory yet: no drain decision for its builds here',
+    );
+    expect(out).toContain(
+      'host-q: silent for over a minute: its builds follow the crash path, not the drain',
+    );
+    expect(out).toMatch(
+      /undecided +- +no decision: its host has no readable report \(it has not reported since this control plane started, or its record does not parse\)$/m,
+    );
+  });
+});
+
 describe('mocactl sbx admin drain|undrain', () => {
+  it("refuses another deployment's login before the write, drain and undrain alike", async () => {
+    for (const argv of [
+      ['admin', 'drain', 'h1'],
+      ['admin', 'undrain', 'h1'],
+    ]) {
+      const { home, env, io, paths } = setup();
+      const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
+      const other = `${b64({ alg: 'EdDSA' })}.${b64({ iss: 'sh-control-plane', sub: 'github:1' })}.sig`;
+      saveAuth(sbxPaths(paths), { ...LOGIN, apiToken: other });
+      const cp = fakeCp({
+        'GET /v1/discovery': () => ({ status: 200, body: SBX_DISCOVERY }),
+        'PUT /v1/hosts/h1/drain': () => ({ status: 200, body: {} }),
+        'DELETE /v1/hosts/h1/drain': () => ({ status: 200, body: {} }),
+      });
+      expect(await sbxMain(argv, env, io, { home, fetchImpl: cp.fetchImpl }), argv.join(' ')).toBe(
+        1,
+      );
+      expect(io.errs.join('\n')).toContain(
+        `refused: the login was issued by 'sh-control-plane', but ${URL_} (profile sandbox)`,
+      );
+      expect(cp.calls.map((c) => c.path)).toEqual(['/v1/discovery']);
+    }
+  });
+
   const hostBody = (drain: unknown, record: string | null = `sha256:${'r'.repeat(64)}`) => ({
     id: 'h1',
     configured: true,

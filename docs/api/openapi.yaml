@@ -1690,6 +1690,7 @@ components:
           lost,
           drain,
           drainCapable,
+          drainUndecided,
           owned,
           orphaned,
           stuck,
@@ -1700,18 +1701,17 @@ components:
         configured: { type: boolean, description: in SH_TEMPLATE_HOSTS }
         malformed: { type: boolean, description: its stored fence record does not parse }
         reportedAt:
-          {
-            type: [integer, 'null'],
-            description: its last inventory,
-            by the newer of the persisted and in-memory reports,
-          }
+          type: [integer, 'null']
+          description: 'its last inventory, by the newer of the persisted and in-memory reports'
         ageS: { type: [integer, 'null'] }
         shared: { type: boolean }
         sharedRoot:
-          description: its shared root by its newer report; null with no report
+          description: |
+            its shared root by its newer report (`since` and `reason` only as that report carried
+            them); null with no report
           oneOf:
             - type: object
-              required: [state, since]
+              required: [state]
               properties:
                 state: { type: string, enum: [ok, recovering, stale, unreachable, unknown] }
                 since: { type: number }
@@ -1721,7 +1721,8 @@ components:
           description: |
             its persisted fence block: the terms it reported, whether they are complete (a counted
             host missing any is `incomplete`, no crash takeover anywhere), and the missing ones by
-            name (`stopWatchS`: no stopped-worker watch, or its heartbeat stale). Null with none.
+            name (`stopWatchS`: no stopped-worker watch, or its heartbeat stale). A shared host with
+            no block has empty `terms` and every term missing; null for an unshared host with none.
           oneOf:
             - type: object
               additionalProperties: false
@@ -1738,6 +1739,12 @@ components:
         drain:
           oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
         drainCapable: { type: boolean, description: 'its agent reports `limits.drain`' }
+        drainUndecided:
+          type: [string, 'null']
+          enum: [unheard, silent, null]
+          description: |
+            why a draining host's builds have no drain decision on this replica: `unheard`, no
+            inventory of it in this process yet; `silent`, none for 60 s (the crash path has them)
         owned: { type: integer, description: builds whose ownership record names it }
         orphaned: { type: integer }
         stuck:
@@ -1784,21 +1791,19 @@ components:
         orphanAt: { type: [integer, 'null'] }
         state:
           type: string
-          enum: [owned, orphaned, stuck, draining, held, malformed]
+          enum: [owned, orphaned, stuck, draining, held, malformed, undecided]
           description: |
             `orphaned`: waiting T_fence for its takeover; `stuck`: orphaned and unable to move
             (`stuck`); `draining`: released by its host's drain, its move due by `until`; `held`:
-            on a draining host, kept running (`hold`); `malformed`: its record does not parse.
+            on a draining host, kept running (`hold`); `malformed`: its record does not parse;
+            `undecided`: its owner has no readable fence record, so the sweep decides nothing.
         next:
           type: [string, 'null']
           enum: [mark, clear, move, null]
           description: the sweep's next write for it
         until:
-          {
-            type: [integer, 'null'],
-            description: the takeover time,
-            or the drained move's due time,
-          }
+          type: [integer, 'null']
+          description: "the takeover time, or the drained move's due time"
         waitRemainingS: { type: [integer, 'null'] }
         to: { type: [string, 'null'], description: the move target as decided now }
         stuck:
@@ -5568,8 +5573,8 @@ paths:
                       minimum: 0
                       description: |
                         1.67.0: T_watch, the host's stopped-worker watch bound,
-                        SBX_SHARED_STOPPED_S + 10 (20 at the default); the workers' side takes the larger of it and
-                        flushS. Sent only while sbx-shared-watch.service runs with a fresh
+                        SBX_SHARED_STOPPED_S + 10 (20 at the default); the workers' side
+                        takes the larger of it and flushS. Sent only while sbx-shared-watch.service runs with a fresh
                         heartbeat; missing, no build anywhere fails over
                 copying:
                   type: array

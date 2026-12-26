@@ -2935,7 +2935,7 @@ describe('the token mint on a worker that is not attached (§7.4)', () => {
       detectS: 40,
       flushS: 60,
       freezeS: 6,
-      stopWatchS: 12,
+      stopWatchS: 20,
     };
     /**
      * stopped(), with failover on (unless `failover` is false) and t1's build orphaned on host-1 at

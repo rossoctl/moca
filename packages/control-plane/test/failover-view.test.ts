@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
-import { FailoverMemory, sweepFailover } from '../src/failover.js';
+import { drainReleasesFor, FailoverMemory, hostLives, sweepFailover } from '../src/failover.js';
 import { failoverView, type FailoverView } from '../src/failover-view.js';
 import { HANDLERS } from '../src/handlers.js';
 import {
   MemoryHostFenceStore,
+  RedisHostFenceStore,
   type FenceReport,
   type HostFenceStore,
   type HostRecord,
@@ -19,7 +20,7 @@ import { admin, alice, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './he
 
 const NOW_S = NOW_MS / 1000;
 const id = (c: string) => `sha256:${c.repeat(64)}`;
-/** The defaults: T_fence = max(300 + 6, 40 + 30 + 60 + max(60, 12)) + 30 = 336 s. */
+/** The defaults: T_fence = max(300 + 6, 40 + 30 + 60 + max(60, 20)) + 30 = 336 s. */
 const FENCE: Required<FenceReport> = {
   sessionTimeoutS: 60,
   sessionAutocloseS: 300,
@@ -29,7 +30,7 @@ const FENCE: Required<FenceReport> = {
   detectS: 40,
   flushS: 60,
   freezeS: 6,
-  stopWatchS: 12,
+  stopWatchS: 20,
 };
 const FENCE_S = 336;
 const OK: SharedRoot = { state: 'ok', since: NOW_S - 3600 };
@@ -391,6 +392,90 @@ describe('the operator view (GET /v1/admin/failover, plan 4c D10)', () => {
     expect(b.get(D)).toMatchObject({ state: 'held', hold: 'failover_off' });
   });
 
+  it('rounds a fractional wait up and a past time down, as the 503 does', async () => {
+    const { d, owners } = await world();
+    // Marked 100.5 s ago: due 235.5 s from now.
+    await owners.clearOrphan(A, 0);
+    await owners.markOrphan(A, 0, NOW_MS - 100_500, 90_000);
+    expect(byId(await failoverView(d)).get(A)).toMatchObject({
+      orphanAt: NOW_S - 101,
+      until: NOW_S + 236,
+      waitRemainingS: 236,
+    });
+  });
+
+  it('a shared host with no fence block is named incomplete, every term missing; an unshared one has none', async () => {
+    const { d, fence } = await world();
+    await fence.put('host-b', { at: NOW_S, shared: true, sharedRoot: OK });
+    await fence.put('host-u', { at: NOW_S });
+    const v = await failoverView(d);
+    expect(hostOf(v, 'host-b').fence).toEqual({
+      terms: {},
+      complete: false,
+      missing: Object.keys(FENCE),
+    });
+    expect(hostOf(v, 'host-u').fence).toBeNull();
+    expect(v.fence).toEqual({ ok: false, reason: 'incomplete' });
+  });
+
+  it('a shared root with no report object: its state, no since made up', async () => {
+    const { d, fence, hosts } = await world();
+    await fence.put('host-b', { at: NOW_S + 1, shared: true, fence: FENCE });
+    const v = await failoverView(d);
+    expect(hostOf(v, 'host-b').sharedRoot).toEqual({ state: 'unknown' });
+    // In memory only, with none either: nothing at all.
+    const { sharedRoot: _r, ...bare } = hostState(NOW_S, []);
+    hosts.set('host-n', bare as HostState);
+    expect(hostOf(await failoverView(d), 'host-n').sharedRoot).toBeNull();
+  });
+
+  it('a draining host whose agent does not say limits.drain: drainCapable false, its builds held agent_too_old', async () => {
+    const { d, hosts } = await world();
+    const st = hosts.get('host-d')!;
+    hosts.set('host-d', { ...st, limits: { ...st.limits, drain: false } });
+    const v = await failoverView(d);
+    expect(hostOf(v, 'host-d')).toMatchObject({ drainCapable: false });
+    expect(byId(v).get(D)).toMatchObject({ state: 'held', hold: 'agent_too_old' });
+  });
+
+  it('an owner with no readable fence record: no decision for its builds, as the sweep logs it', async () => {
+    const { d, owners, docs } = await world();
+    const Z = id('3');
+    await attachedOnce(owners, Z, 'host-z');
+    docs.push(doc(8, Z, 'host-z'));
+    const v = await failoverView(d);
+    expect(byId(v).get(Z)).toMatchObject({ owner: 'host-z', state: 'undecided', next: null });
+    expect(hostOf(v, 'host-z')).toMatchObject({ reportedAt: null, lost: null, owned: 1 });
+  });
+
+  it('a draining host this replica has not heard, or hears no more: why its builds have no drain decision', async () => {
+    const { d, hosts } = await world();
+    const fresh = new HostRegistry([], undefined, [['host-d', DRAIN]]);
+    for (const h of ['host-a', 'host-b', 'host-s']) fresh.set(h, hosts.get(h)!);
+    const v = await failoverView({ ...d, hosts: fresh });
+    expect(hostOf(v, 'host-d')).toMatchObject({ drain: DRAIN, drainUndecided: 'unheard' });
+    expect(byId(v).get(D)).toMatchObject({ state: 'owned', hold: null });
+    expect(hostOf(v, 'host-a')).toMatchObject({ drainUndecided: null });
+    const heard = await failoverView(d);
+    expect(hostOf(heard, 'host-d')).toMatchObject({ drainUndecided: null });
+  });
+
+  it("the view's read leaves the store's once-per-process malformed log to the sweep", async () => {
+    const raw: Record<string, string> = { 'host-x': '{not json' };
+    const store = new RedisHostFenceStore({
+      hSet: async () => 1,
+      hGetAll: async () => raw,
+    });
+    const { d } = await world();
+    errors.mockClear();
+    const v = await failoverView({ ...d, hostFence: store });
+    expect(v.malformed.hosts).toEqual(['host-x']);
+    expect(errors).not.toHaveBeenCalled();
+    await store.all();
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(String(errors.mock.calls[0]![0])).toContain('host fence record malformed: host-x');
+  });
+
   it('writes nothing: stores, registry and memory that throw on every write still answer the same', async () => {
     const { d } = await world();
     const want = await failoverView(d);
@@ -465,8 +550,23 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
     const before = new Map(
       await Promise.all(ALL.map(async (b) => [b, await w.owners.get(b)] as const)),
     );
+    // The wanted answer's drain list, per draining host, from the same reads.
+    const all = await w.owners.all();
+    const records = await w.fence.all();
+    const asked = new Set<string>();
+    for (const h of w.hosts.draining())
+      for (const r of drainReleasesFor(w.d, h, {
+        owners: all.owners,
+        hosts: records,
+        docs: w.docs,
+        live: hostLives(w.d),
+        nowMs: w.clock.ms,
+      }))
+        asked.add(r.buildId);
     await sweepFailover(w.d);
     for (const b of v.builds) {
+      if (b.state === 'draining') expect(asked.has(b.buildId), b.buildId).toBe(true);
+      if (b.state === 'held') expect(asked.has(b.buildId), b.buildId).toBe(false);
       const st = w.failover.state(b.buildId);
       const rec = await w.owners.get(b.buildId);
       const was = before.get(b.buildId)!;
@@ -522,7 +622,9 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
     const w = await world();
     w.hosts.set('host-d', hostState(NOW_S - 61, [D, E]));
     await w.fence.put('host-d', record(NOW_S - 61));
-    const b = byId(await failoverView(w.d));
+    const v = await failoverView(w.d);
+    const b = byId(v);
+    expect(hostOf(v, 'host-d')).toMatchObject({ drainUndecided: 'silent' });
     expect(b.get(D)).toMatchObject({ state: 'orphaned', next: 'mark' });
     expect(b.get(E)).toMatchObject({ state: 'stuck', stuck: 'relay_too_old' });
     await agree(w);

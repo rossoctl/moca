@@ -68,8 +68,9 @@ design §6.5). Additive:
   waits on it waits on a drain too.
 - The inventory's `fence.stopWatchS`, `T_watch`: how long after a shared worker stops (`SIGSTOP`,
   `ptrace`, a frozen cgroup) the host's stopped-worker watch (`sbx-shared-watch.service`) has
-  killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 10 (a watch pass of up
-  to its heartbeat's 5 s freshness window, charged twice: 20 s at the default, 40 at most). The agent sends it only while the watch runs with a fresh heartbeat. `T_fence`'s
+  killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 10 (a watch pass of
+  up to its heartbeat's 5 s freshness window, charged twice: 20 s at the default, 40 at most). The
+  agent sends it only while the watch runs with a fresh heartbeat. `T_fence`'s
   workers' side takes it beside `flushS`: max(max `sessionAutocloseS` + max `freezeS`, max
   `detectS` + max `fsyncS` + max `selfFenceS` + max(max `flushS`, max `stopWatchS`)) +
   `SH_FAILOVER_MARGIN_SECONDS`, which changes no number (336 s at the defaults, 220 s at the target
@@ -88,22 +89,25 @@ design §6.5). Additive:
   `lease_ended(host_drained)`); one admitted after the drain began is refused `worker_stopping:`, as
   before, and retried after a fresh mint. A client that does not know `host_drained` shows its
   generic "guest restarted (host_drained, HH:MM)" line, which promises nothing about files.
-- `GET /v1/admin/failover[?host=H]` (an admin, or the installer bearer), the operator view: what
-  the failover sweep would decide now on the answering replica (`replica`), computed with its own
+- `GET /v1/admin/failover[?host=H]` (an admin, or the installer bearer), the operator view: what the
+  failover sweep would decide now on the answering replica (`replica`), computed with its own
   decision functions and writing nothing (no record, mark or lease). `failover`, `workerTokens`,
   `sweep` (`startedAt`, `settled`), `fence` (`{ok, seconds, terms}` with each term's maximum, or
   `{ok: false, reason}`); per host (`FailoverHost`) its last report and age, shared root, `lost`
   (`silent`, `stale`, `unreachable`), its fence block with `complete` and the `missing` terms (a
-  host without the stopped-worker watch names `stopWatchS`), its `drain`, `drainCapable`, the
-  builds it `owned`, `orphaned` and `stuck`, and `staticWorkers` (workers with no ownership record,
-  which a drain leaves); per build (`FailoverBuild`) its owner, epoch, live marker, `relayCurrent`,
-  `orphanAt`, `state` (`owned`, `orphaned`, `stuck`, `draining`, `held`, `malformed`), the sweep's
-  `next` write (`mark`, `clear`, `move`), `until` and `waitRemainingS`, the target `to`, `stuck`
-  (`drain_overdue` for an overdue drain, with `overdue`), and a drain's `hold` with its
-  `holdDetail` and the agent's `drainFailed`. Malformed ownership and fence records are listed. A
-  failed Redis read is `503 redis_unavailable`. `mocactl sbx admin failover [--host H] [--json]`
-  prints it as two tables, every reason in words; `mocactl sbx admin drain HOST` (with `--grace S`
-  and `--reason TEXT`) and `mocactl sbx admin undrain HOST` call the drain routes.
+  host without the stopped-worker watch names `stopWatchS`; a shared host with no block, every
+  term), its `drain`, `drainCapable`, `drainUndecided` (`unheard` or `silent`: why this replica
+  decides no drain for its builds), the builds it `owned`, `orphaned` and `stuck`, and
+  `staticWorkers` (workers with no ownership record, which a drain leaves); per build
+  (`FailoverBuild`) its owner, epoch, live marker, `relayCurrent`, `orphanAt`, `state` (`owned`,
+  `orphaned`, `stuck`, `draining`, `held`, `malformed`, and `undecided` when its owner has no
+  readable fence record), the sweep's `next` write (`mark`, `clear`, `move`), `until` and
+  `waitRemainingS`, the target `to`, `stuck` (`drain_overdue` for an overdue drain, with `overdue`),
+  and a drain's `hold` with its `holdDetail` and the agent's `drainFailed`. Malformed ownership and
+  fence records are listed. A failed Redis read is `503 redis_unavailable`. `mocactl sbx admin
+failover` (with `--host H` and `--json`) prints it as two tables, every reason in words; `mocactl
+sbx admin drain HOST` (with `--grace S` and `--reason TEXT`) and `mocactl sbx admin undrain HOST`
+  call the drain routes.
 
 ## 1.66.0
 

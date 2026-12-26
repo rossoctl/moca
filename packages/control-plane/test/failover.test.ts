@@ -29,7 +29,7 @@ import { makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 const BUILD = `sha256:${'a'.repeat(64)}`;
 const NOW_S = NOW_MS / 1000;
-/** The defaults give T_fence = max(300 + 6, 40 + 30 + 60 + max(60, 12)) + 30 = 336 s. */
+/** The defaults give T_fence = max(300 + 6, 40 + 30 + 60 + max(60, 20)) + 30 = 336 s. */
 const FENCE: Required<FenceReport> = {
   sessionTimeoutS: 60,
   sessionAutocloseS: 300,
@@ -39,7 +39,7 @@ const FENCE: Required<FenceReport> = {
   detectS: 40,
   flushS: 60,
   freezeS: 6,
-  stopWatchS: 12,
+  stopWatchS: 20,
 };
 const FENCE_MS = 336_000;
 const LIVE_S = 90;

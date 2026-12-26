@@ -67,8 +67,12 @@ export interface HostRecords {
 export interface HostFenceStore {
   /** Replaces the host's record. */
   put(host: string, rec: HostRecord): Promise<void>;
-  /** Every host's record; a value that does not parse is named in `malformed`, never dropped unseen. */
-  all(): Promise<HostRecords>;
+  /**
+   * Every host's record; a value that does not parse is named in `malformed`, never dropped unseen.
+   * `quiet`: log nothing (the operator view's read), so the once-per-host malformed line stays the
+   * sweep's to say.
+   */
+  all(opts?: { quiet?: boolean }): Promise<HostRecords>;
 }
 
 /** One hash; field = host id, value = JSON HostRecord. */
@@ -223,7 +227,7 @@ export class RedisHostFenceStore implements HostFenceStore {
     await this.redis.hSet(this.key, host, JSON.stringify(rec));
   }
 
-  async all(): Promise<HostRecords> {
+  async all(opts: { quiet?: boolean } = {}): Promise<HostRecords> {
     const raw = await this.redis.hGetAll(this.key);
     const records = new Map<string, HostRecord>();
     const malformed: string[] = [];
@@ -233,7 +237,7 @@ export class RedisHostFenceStore implements HostFenceStore {
       else malformed.push(host);
     }
     // fenceOf refuses while any is malformed; its next inventory rewrites a live host's field.
-    const fresh = malformed.filter((h) => !this.logged.has(h));
+    const fresh = opts.quiet ? [] : malformed.filter((h) => !this.logged.has(h));
     for (const h of fresh) this.logged.add(h);
     if (fresh.length > 0)
       console.error(
@@ -275,8 +279,8 @@ export type Fence = { ok: true; fenceS: number } | { ok: false; reason: FenceRef
  * and starts the cut, at most `stopWatchS` later, as a fence's writes end within `flushS`. Its
  * default, 20 s (SBX_SHARED_STOPPED_S 10 plus twice the agent's 5 s heartbeat window), and its
  * largest, 40, are under the worker's 60 s `flushS`, so it changes no number (host-fence.test.ts
- * pins this against both sources). A counted host without it (no watch, or a watch whose heartbeat is not
- * fresh) is `incomplete`, as for any missing term (plan 4c Ruling 4): the stopped-worker limit is
+ * pins this against both sources). A counted host without it (no watch, or a watch whose heartbeat
+ * is not fresh) is `incomplete`, as for any missing term (plan 4c Ruling 4): the stopped-worker limit is
  * open on that host.
  *
  * A host counts when its record is `shared` or carries a fence block. One that is neither (no

@@ -10,6 +10,7 @@ import {
   lostRoot,
   rootOf,
   targetOf,
+  unknownHosts,
   type DrainDecision,
   type DrainHold,
   type FailoverRefusal,
@@ -43,7 +44,12 @@ import type { TemplateDoc } from './template-catalog.js';
 
 const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
-export type BuildViewState = 'owned' | 'orphaned' | 'stuck' | 'draining' | 'held' | 'malformed';
+/**
+ * `undecided`: its owner has no readable fence record (none yet after a restart, or a malformed
+ * one), so the sweep decides nothing for it (unknownHosts: it logs "no decision").
+ */
+export type BuildViewState =
+  'owned' | 'orphaned' | 'stuck' | 'draining' | 'held' | 'malformed' | 'undecided';
 
 export interface FailoverBuildView {
   buildId: string;
@@ -79,11 +85,17 @@ export interface FailoverHostView {
   reportedAt: number | null;
   ageS: number | null;
   shared: boolean;
-  sharedRoot: SharedRoot | null;
+  /** By its newer report; `since` only when that report carried one. */
+  sharedRoot: { state: SharedRoot['state']; since?: number; reason?: string } | null;
   fence: { terms: FenceReport; complete: boolean; missing: string[] } | null;
   lost: 'silent' | 'stale' | 'unreachable' | null;
   drain: HostDrainRecord | null;
   drainCapable: boolean;
+  /**
+   * Why a draining host's builds have no drain decision on this replica: `unheard` (no inventory
+   * of it in this process yet) or `silent` (none for HOST_SILENT_S: the crash path has them).
+   */
+  drainUndecided: 'unheard' | 'silent' | null;
   owned: number;
   orphaned: number;
   stuck: string[];
@@ -129,7 +141,8 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
   let records: HostRecords;
   try {
     all = await deps.buildOwners.all();
-    records = await deps.hostFence.all();
+    // Quiet: the sweep, not the view, spends the store's once-per-process malformed log.
+    records = await deps.hostFence.all({ quiet: true });
   } catch {
     throw new CpError('redis_unavailable', 'redis is not answering');
   }
@@ -137,6 +150,7 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
   const nowMs = deps.now();
   const mem = deps.failover;
   const live = hostLives(deps);
+  const unknown = unknownHosts(all.owners, records);
   const { orphans, drains } = failoverDecisions(deps, {
     owners: all.owners,
     hosts: records,
@@ -222,6 +236,8 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
     } else if (dr && dr.d.kind === 'hold') {
       Object.assign(base, { state: 'held', hold: dr.d.reason, holdDetail: dr.d.detail ?? null });
     }
+    if (base.state === 'owned' && base.next === null && unknown.has(o.host))
+      base.state = 'undecided';
     builds.push(base);
   }
   for (const buildId of all.malformed) {
@@ -344,20 +360,30 @@ function hostView(
     reportedAt: reported ? Math.floor(lastS) : null,
     ageS: reported ? Math.max(0, Math.floor(i.nowMs / 1000 - lastS)) : null,
     shared: i.rec?.shared === true || i.live?.shared === true,
-    sharedRoot: state ? { ...(root ?? { since: lastS }), state } : null,
-    fence: i.rec?.fence
-      ? {
-          terms: i.rec.fence,
-          // fenceOf's own judgement of this host's block alone.
-          complete: completeFence(id, i.rec),
-          missing: missingTerms(i.rec.fence),
-        }
-      : null,
+    sharedRoot: state ? { ...(root ?? {}), state } : null,
+    // A counted host (shared, or with a block) is judged; a shared one with no block lacks every term.
+    fence:
+      i.rec && (i.rec.fence || i.rec.shared)
+        ? {
+            terms: i.rec.fence ?? {},
+            // fenceOf's own judgement of this host's block alone.
+            complete: completeFence(id, i.rec),
+            missing: missingTerms(i.rec.fence ?? {}),
+          }
+        : null,
     // orphanDecisions' rule: silent by its last report, or lost by its shared root's state.
     lost:
       i.rec === undefined ? null : silent ? 'silent' : lostRoot(state) ? (state as 'stale') : null,
     drain: deps.hosts?.drain(id) ?? null,
     drainCapable: st?.limits.drain === true,
+    // drainDecisionsFor's own conditions for deciding nothing on a draining host.
+    drainUndecided: !deps.hosts?.drain(id)
+      ? null
+      : !st
+        ? 'unheard'
+        : i.nowMs - st.at * 1000 > HOST_SILENT_S * 1000
+          ? 'silent'
+          : null,
     owned: i.builds.length,
     orphaned: i.builds.filter((b) => b.state === 'orphaned').length,
     stuck,

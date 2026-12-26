@@ -2301,7 +2301,7 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
     detectS: 40,
     flushS: 60,
     freezeS: 6,
-    stopWatchS: 12,
+    stopWatchS: 20,
   };
   const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
   const at = (d: TestDeps, s: number) => {
