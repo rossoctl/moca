@@ -1536,10 +1536,22 @@ What this decides:
 
 ### 9.5 The stopped-worker watch, live (plan 4c)
 
-> **PLACEHOLDER: not run yet.** Plan 4c's live acceptance of the watch (its Task 11 Part A) has not
-> run. Its results replace this note: a table of each case (how the worker was stopped, the seconds
-> from the stop to each of the watch's steps, the `umount -f` answer, the cgroups after, the
-> recovery request and the recovery's result, and the peer's checksums), and what it decides.
+**Run 2026-12-26** (plan 4c Task 11 Part A, `sbx-shared-root.sh` at `8bf84e41`). Every case passes:
+
+| Case | How                                  | Stop seen         | Then, in order                                                                         | `umount -f` | Cgroups after        | Request                                            |
+| ---- | ------------------------------------ | ----------------- | -------------------------------------------------------------------------------------- | ----------- | -------------------- | -------------------------------------------------- |
+| 1    | `kill -STOP` of the worker           | `T`, at 10 s      | gate unlinked, `pool-1` and the unit killed, cut started, request filed at T0 + 10.1 s | unmounted   | both `populated 0`   | `worker_stopped: (T) for 10 s`, with the cut's pid |
+| 2    | `cgroup.freeze` of the unit          | `frozen`, at 10 s | the same                                                                               | unmounted   | both `populated 0`   | `worker_stopped: (frozen) for 10 s`                |
+| 3    | `kill -STOP`, `kill -CONT` 5 s later | not acted on      | nothing: gate kept, no request                                                         | not run     | both still populated | none                                               |
+
+- **Nothing landed late.** After case 1, the peer client's size and checksum of the file the "VM" was
+  writing were the same at +0, +60 and +180 s.
+- **Recovery after a watch fence.** Run on a fresh case-1 fence, recovery closed the gate to
+  `recovering`, found the root already unmounted by the watch (nothing to cut), stopped the writers,
+  waited for the watch's background cut by its pid (`cut_wait`), mounted from the fstab, probed and
+  wrote `ok`, in 0.14 s, with the request consumed.
+- **Two notes for the procedure, not the code.** The watch refuses to start without `SBX_HOST_ID`,
+  and a test that freezes a unit cgroup must thaw it (`cgroup.freeze` 0) before reusing it.
 
 The method is §9.4's: privileged pods on a storage node that runs no sandbox workers, each its own
 kernel CephFS client in its own network namespace, mounted as recovery mounts. The "worker" and its
