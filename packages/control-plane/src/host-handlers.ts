@@ -394,12 +394,31 @@ export class HostRegistry {
   setDrain(id: string, dr: HostDrainRecord | undefined): void {
     if (dr) this.drained.set(id, { ...dr });
     else this.drained.delete(id);
+    this.lastReleases.delete(id);
     const st = this.hosts.get(id);
     if (!st) return;
     // Any change of the drain (an undrain, a new drain, an admin's edit of its grace or reason)
     // forgets the agent's drain failures: the builds they held are tried again (plan 4c ruling 3).
     const { drainFailed: _f, ...rest } = st;
     this.hosts.set(id, this.withDrain(id, rest));
+  }
+  /**
+   * host id -> the releases its last decided wanted answer listed in `drain` (drainReleasesOf), so
+   * an answer that cannot decide lists them again rather than put them back in `run` (final review
+   * M4). Forgotten at any change of the drain, and per build when its release moves it or is held.
+   */
+  private readonly lastReleases = new Map<
+    string,
+    Map<string, Extract<DrainDecision, { kind: 'release' }>>
+  >();
+  keepReleases(id: string, rs: Map<string, Extract<DrainDecision, { kind: 'release' }>>): void {
+    this.lastReleases.set(id, new Map(rs));
+  }
+  keptReleases(id: string): Map<string, Extract<DrainDecision, { kind: 'release' }>> {
+    return new Map(this.lastReleases.get(id));
+  }
+  forgetRelease(id: string, buildId: string): void {
+    this.lastReleases.get(id)?.delete(buildId);
   }
   /** A host's drain, if it is draining: known before its first inventory, from the hosts store. */
   drain(id: string): HostDrainRecord | undefined {
@@ -1079,6 +1098,7 @@ async function releaseOwnership(
   if (d.kind === 'hold') {
     // Held: back in `run` at its next answer, served as before from now on (ruling 2).
     if (deps.failover?.state(buildId)?.kind === 'drain') deps.failover.delete(buildId);
+    deps.hosts!.forgetRelease(host, buildId);
     return refuse(d.reason, `held (${d.reason}${d.detail ? `: ${d.detail}` : ''})`);
   }
   // The worker's whole unit (final review C1): every build it carries is released with this one, to
@@ -1124,6 +1144,7 @@ async function releaseOwnership(
     // sets no drain state for it again (FailoverMemory.released).
     deps.failover?.delete(id);
     deps.failover?.released(id, epoch - 1);
+    deps.hosts!.forgetRelease(host, id);
     // It no longer runs here, as after `detached`, in both views placement reads.
     st.running = st.running.filter((y) => y !== id);
     if (st.refused) delete st.refused[id];
@@ -2402,11 +2423,12 @@ async function pinsAndOwnersOf(
  * The releases a draining host is asked for (plan 4c D3, D4): drainDecisions' `release`s for this
  * host, by build id. None unless the host drains, this process heard its inventory within
  * HOST_SILENT_S (a silent host's builds follow the crash path) and the ownership records were read
- * (`owners`); a failed read of the host records releases nothing this pass, logged. Every hold
- * leaves its build where placement puts it. `decided`: false when a read failed (the ownership
- * records, with worker tokens on, or the host records), so the answer cannot tell a release from a
- * hold this pass: the caller keeps the drain states it has rather than reopen the mint to a
- * worker that may be draining.
+ * (`owners`). Every hold leaves its build where placement puts it. `decided`: false when a read
+ * failed (the ownership records, with worker tokens on, or the host records; logged), so the answer
+ * cannot tell a release from a hold this pass: the releases are then the last decided answer's
+ * (HostRegistry.keptReleases) still held here, registered and not failed since, so the agent goes
+ * on with a drain rather than undo it (final review M4), and the caller keeps the drain states it
+ * has rather than reopen the mint to a worker that may be draining.
  */
 async function drainReleasesOf(
   deps: CpDeps,
@@ -2422,17 +2444,28 @@ async function drainReleasesOf(
   const none = { releases: out, decided: true };
   const nowMs = deps.now();
   if (!mine?.drain || !deps.hostFence || !deps.hosts) return none;
-  if (!owners)
-    return { releases: out, decided: !(deps.buildOwners && deps.config.workerTokens === true) };
+  const registry = deps.hosts;
+  // Not decided: the last decided answer's releases, those still held here, registered and not
+  // failed since, so the agent goes on with its drain rather than undo it (final review M4).
+  const undecided = () => {
+    const registered = new Set(
+      docs.flatMap((d) => d.builds.filter((b) => b.status === 'registered').map((b) => b.buildId)),
+    );
+    for (const [id, r] of registry.keptReleases(host))
+      if (registered.has(id) && mine.holds[id] !== undefined && !mine.drainFailed?.[id])
+        out.set(id, r);
+    return { releases: out, decided: false };
+  };
+  if (!owners) return deps.buildOwners && deps.config.workerTokens === true ? undecided() : none;
   if (nowMs - mine.at * 1000 > HOST_SILENT_S * 1000) return none;
   let hosts: HostRecords;
   try {
     hosts = await deps.hostFence.all();
   } catch (e) {
     console.error(
-      `drain: host records read failed: ${e instanceof Error ? e.message : String(e)}; nothing released this pass`,
+      `drain: host records read failed: ${e instanceof Error ? e.message : String(e)}; the last decided releases stand this pass`,
     );
-    return { releases: out, decided: false };
+    return undecided();
   }
   for (const d of drainReleasesFor(deps, host, {
     owners,
@@ -2494,7 +2527,10 @@ async function wantedAnswer(
   // it, not only at the sweep's next tick. A build this answer puts back in `run` (held again)
   // answers as before at once (ruling 2); an answer that could not decide drops nothing.
   for (const r of releases.values()) deps.failover?.setDrain(r.buildId, host, r, deps.now());
-  if (decided) deps.failover?.dropDrains(host, new Set(releases.keys()));
+  if (decided) {
+    deps.failover?.dropDrains(host, new Set(releases.keys()));
+    deps.hosts?.keepReleases(host, releases);
+  }
   // Preemption (self-serve templates §7.2): the idle personal workers this host is asked to stop
   // for a system-wide build waiting for room. Each stays in `run` until its `detached`
   // (`preempted`); the build it makes room for is not placed, so not in `run`, until the room shows.

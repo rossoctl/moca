@@ -3026,16 +3026,52 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
     it('keeps it when the answer could not decide: the host records or the ownership records unreadable', async () => {
       const { d, mem } = await withMemory();
       await wanted(d, 'host-1');
+      // Not decided: the last decided answer's drain stands, and the build is not put back in
+      // `run`, which would have the agent undo the drain (final review M4).
       const all = vi.spyOn(d.hostFence!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
-      expect(ids((await wanted(d, 'host-1')).drain)).toEqual([]);
+      let w = await wanted(d, 'host-1');
       expect(all).toHaveBeenCalled();
+      expect(ids(w.drain)).toEqual([HASH]);
+      expect(ids(w.run)).toEqual([]);
       expect(mem.state(HASH)).toEqual(DRAINING);
       vi.spyOn(d.buildOwners!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
-      await wanted(d, 'host-1');
+      w = await wanted(d, 'host-1');
+      expect(ids(w.drain)).toEqual([HASH]);
+      expect(ids(w.run)).toEqual([]);
       expect(mem.state(HASH)).toEqual(DRAINING);
       // Readable again: decided, released, the state as it was.
       expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
       expect(mem.state(HASH)).toEqual(DRAINING);
+    });
+
+    it('an answer that could not decide does not list again a build released or failed since', async () => {
+      // Moved by its release: no longer this host's to drain.
+      {
+        const { d } = await withMemory();
+        await wanted(d, 'host-1');
+        await released(d);
+        vi.spyOn(d.hostFence!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
+        expect(await wanted(d, 'host-1')).not.toHaveProperty('drain');
+      }
+      // Failed: back in `run`, as a decided answer puts it.
+      {
+        const { d } = await withMemory();
+        await wanted(d, 'host-1');
+        await report(d, { buildId: HASH, event: 'drain_failed', reason: 'no_answer' });
+        vi.spyOn(d.hostFence!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
+        const w = await wanted(d, 'host-1');
+        expect(w).not.toHaveProperty('drain');
+        expect(ids(w.run)).toEqual([HASH]);
+      }
+      // Undrained: nothing kept.
+      {
+        const { d } = await withMemory();
+        await wanted(d, 'host-1');
+        d.hosts!.setDrain('host-1', undefined);
+        d.hosts!.setDrain('host-1', { ...DRAIN, since: NOW_S - 5 });
+        vi.spyOn(d.hostFence!, 'all').mockRejectedValueOnce(new Error('ECONNRESET'));
+        expect(await wanted(d, 'host-1')).not.toHaveProperty('drain');
+      }
     });
 
     it('a sweep tick that read the record before the release sets no drain state for the moved build (final review M3)', async () => {
