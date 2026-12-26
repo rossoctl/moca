@@ -3243,7 +3243,7 @@ function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs
 
 /**
  * `503 host_unavailable` with `migrating: true` (plan 5 D8, D10), or null: a sandbox record (`wsk`
- * given) on a worker being migrated, or whose key a migration's undo moves back; a build (a create,
+ * given) on a worker being migrated, or on the target an undo drains; a build (a create,
  * an activation) whose worker is being migrated, or an open migration's target. From the migrations
  * store's memory alone (refusalFor): no Redis read, so it answers before any outage would, and
  * whatever SH_FAILOVER says (a migration needs worker tokens, not failover). Due by `until`, its
@@ -3258,7 +3258,7 @@ export function migrationRefusal(
   if (!m) return null;
   const head =
     m.state === 'undoing'
-      ? `template '${x.template}': its workspace is being moved back from ${m.to.worker} to ${m.worker}`
+      ? `template '${x.template}': worker ${m.to.worker} is draining to move ${m.worker}'s workspaces back`
       : x.worker === m.worker
         ? `template '${x.template}': its worker ${m.worker} is being migrated to ${m.to.template}'s build ${m.to.buildId}`
         : `template '${x.template}' build ${m.to.buildId} is taking over ${m.worker}'s sandboxes`;

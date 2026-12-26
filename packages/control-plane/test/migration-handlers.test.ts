@@ -736,7 +736,7 @@ describe('undo (plan 5, D10)', () => {
     await expect(undo(d, OLD, alice)).rejects.toMatchObject({ code: 'forbidden' });
   });
 
-  it('lists `migrate` with undo and the keys; 503s only the moved keys; `migrated {undo}` rewrites exactly those back; `undone`', async () => {
+  it('lists `migrate` with undo and the keys; 503s every sandbox on the target (review S5); `migrated {undo}` rewrites exactly the moved keys back; `undone`', async () => {
     const { d, w0, s, keys } = await migrated();
     // Created on the replica since.
     const since = await stored(d, { worker: w0, buildId: H0 });
@@ -760,8 +760,11 @@ describe('undo (plan 5, D10)', () => {
       },
     ]);
     expect(await refused(mint(d, s.live))).toMatchObject({ migrating: true });
-    expect((await mint(d, since.id)).status).toBe(200);
-    expect((await mint(d, s.pre)).status).toBe(200);
+    // Every other sandbox on the target too: its worker is being drained (review S5).
+    expect(await refused(mint(d, since.id))).toMatchObject({ migrating: true });
+    expect(await refused(mint(d, s.pre))).toMatchObject({ migrating: true });
+    // And a create on the target (review S6, M13).
+    expect(await refused(create(d, `default@${H0}`))).toMatchObject({ migrating: true });
     expect(
       (await report(d, { event: 'migrated', worker: OLD, undo: true, keys: [] })).body,
     ).toEqual({ recorded: 'migrated' });
@@ -1100,5 +1103,73 @@ describe('a drain of the host, or a move of the target, waits for an open migrat
     const after = await move(H0).catch((e: Body) => e.extra?.reason);
     expect(after).not.toBe('migration_open');
     expect((await drain('host-a')).status).toBe(200);
+  });
+});
+
+describe('more of the undo and the target (review S6)', () => {
+  it("the undo is asked at the target's epoch now, and its report judged by it (M5)", async () => {
+    const { d, owners } = await world();
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    // The target moved off and back since (epoch 2), as a drain and a move would.
+    expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+    expect(await owners.release(H0, 'host-b', 1, 'host-a', NOW_MS, 0)).toBe('moved');
+    const r = await undo(d);
+    expect((r.body as Body).migration.to.ownerEpoch).toBe(2);
+    expect((await wanted(d, 'host-a')).migrate).toEqual([
+      expect.objectContaining({ ownerEpoch: 2, undo: true }),
+    ]);
+    expect((await report(d, { event: 'migrated', worker: OLD, undo: true })).body).toEqual({
+      recorded: 'migrated',
+    });
+    expect(d.migrations!.get(OLD)?.state).toBe('undone');
+  });
+
+  it('the default target prefers the set the default tag names over a newer staged one on the host (M26)', async () => {
+    const { d, owners } = await world();
+    // A second set, staged beside the first (other inputs), its replica 0 also on host-a, with a
+    // build id that sorts first.
+    const L0 = hash('0');
+    const L1 = hash('3');
+    await HANDLERS.createTemplateBuild!(
+      ctx({
+        principal: admin,
+        params: { id: 'default' },
+        body: {
+          image: IMAGE,
+          spec: { ...SPEC, seed: 'echo second' },
+          replicas: { n: 2, hosts: HOSTS },
+        },
+      }),
+      d,
+    );
+    const doc = (await d.templates!.get('default'))!;
+    const [q0, q1] = doc.builds
+      .filter((b) => b.replica !== undefined && b.status === 'queued')
+      .sort((x, y) => x.replica! - y.replica!);
+    for (const [host, r, h] of [
+      ['host-a', q0!, L0],
+      ['host-b', q1!, L1],
+    ] as const) {
+      await HANDLERS.hostClaimBuilds!(asHost(host, {}, { max: 1 }), d);
+      const out = (
+        await HANDLERS.hostBuildReport!(
+          asHost(host, { build: r.handle! }, { event: 'built', ...records(r.handle!, h) }),
+          d,
+        )
+      ).body as Body;
+      expect(out.status).toBe('registered');
+      await owners.ensure(h, host);
+      expect(await owners.live(h, host, 0, NOW_MS - 3_600_000)).toBe('ok');
+      await owners.clearLive(h, host, 0);
+    }
+    await inventory(d, 'host-a', { holds: [H0, H1, L0, L1], running: [OLD] });
+    // The default tag names the first set: its member wins, though the staged one sorts first.
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      tags: { ...cur!.tags, default: H0 },
+    }));
+    await start(d, { worker: OLD });
+    expect(d.migrations!.get(OLD)?.to.buildId).toBe(H0);
   });
 });

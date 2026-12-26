@@ -246,7 +246,8 @@ export class MigrationStore {
    * undefined: the hot path of every mint, create and activation, so it reads no Redis and copies
    * nothing it does not return.
    * - a record (`wsk` given) whose worker is a draining or moved migration's old worker; or, being
-   *   undone, whose key the migration moved, on the target's worker;
+   *   undone, on the target's worker, whose worker the agent drains to move the keys back (every
+   *   such record, a sandbox made there since included: Task 8 review S5);
    * - a build (no `wsk`: a create, an activation) whose worker is a draining or moved migration's
    *   old worker, or which is an open migration's target (its worker is about to take the old one's
    *   keys, or to give them back: plan 5 Task 4 ruling N1).
@@ -259,7 +260,7 @@ export class MigrationStore {
           ? (migratingFrom(m) && x.worker === m.worker) || x.buildId === m.to.buildId
           : migratingFrom(m)
             ? x.worker === m.worker
-            : x.worker === m.to.worker && this.keysOf(m).has(x.wsk);
+            : x.worker === m.to.worker;
       if (hit) return copyOf(m);
     }
     return undefined;

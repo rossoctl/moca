@@ -280,8 +280,9 @@ components:
           description: |
             1.68.0, host_unavailable: true when the sandbox's worker, a declared template's, is
             being migrated to a store build (host failover plan 5 D8: drained, stopped, its
-            workspaces moved), when an undo moves the sandbox's workspace back (D10), or, on a
-            create or an activation, when the build is an open migration's target. Answered from
+            workspaces moved), when the sandbox is on the target an undo drains to move the keys
+            back (D10), or, on a create or an activation, when the build is an open migration's
+            target. Answered from
             the control plane's memory before any other check, whatever SH_FAILOVER says. Due by
             `until`, Retry-After 5; past it, `stuck: migration_overdue` too, Retry-After 30. Ends
             for each sandbox once its record names the target (or the migration failed)
@@ -5360,8 +5361,10 @@ paths:
         those keys back, starts the old worker again and the target's, and reports `migrated` with
         `undo: true`. Then the records of those keys that name the target are rewritten back to
         the old template, worker and build, and the migration is `undone`; a sandbox created on
-        the target since is not touched. Meanwhile those sandboxes answer `503 host_unavailable`
-        with `migrating`. Tag `default` back first when the old build was the tagged one. Audited
+        the target since is not touched. The old build is the migration's `from.buildId`, the
+        imported build's id: a record that had no build (one from before builds) gets that id
+        back, which names the same worker. Meanwhile every sandbox on the target answers `503
+        host_unavailable` with `migrating` (its worker is drained), as does a create on it. Tag `default` back first when the old build was the tagged one. Audited
         `migration_undo_started`, `migration_undone`. Any admin, or the installer bearer.
       security: [{ sessionToken: [] }, { installerToken: [] }]
       responses:

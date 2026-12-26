@@ -49,9 +49,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   restarts, for the owner and epoch asked of, and dropped once the record moves (audited
   `build_move_cleared`). `DELETE` cancels it (the worker's drain undone).
 - `moves` and `replicaSets` (with `coLocated`) in `GET /v1/admin/failover`.
-- A declared template's worker migrated to a store build (plan 5 D8, D10): `POST
-/v1/admin/migrations` (`{worker, to?, host?, graceSeconds?}`), `GET /v1/admin/migrations` and
-  `POST /v1/admin/migrations/{worker}/undo`, any admin or the installer bearer; kept in
+- A declared template's worker migrated to a store build (plan 5 D8, D10), by the routes
+  `POST /v1/admin/migrations` (`{worker, to?, host?, graceSeconds?}`), `GET /v1/admin/migrations`
+  and `POST /v1/admin/migrations/{worker}/undo`, any admin or the installer bearer; kept in
   `migrations.json` across restarts, each change a `migration` provenance record (a new record
   kind) on the old template's stream. Refusals are `409 migration_refused` with a `reason`
   (`MigrationRefusal`). While one is open, every mint, create and activation on the old worker

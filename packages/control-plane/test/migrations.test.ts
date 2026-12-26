@@ -101,6 +101,17 @@ describe('MigrationStore (plan 5, D8)', () => {
       JSON.stringify({ migrations: { sbx_default: { ...M, state: 'gone' } } }),
     );
     expect(() => new MigrationStore({ dir, provenance })).toThrow(/migrations.json is invalid/);
+    // An unknown field, in a migration or at the top level (review nit).
+    writeFileSync(
+      join(dir, 'migrations.json'),
+      JSON.stringify({ migrations: { sbx_default: { ...M, extra: 1 } } }),
+    );
+    expect(() => new MigrationStore({ dir, provenance })).toThrow(/migrations.json is invalid/);
+    writeFileSync(
+      join(dir, 'migrations.json'),
+      JSON.stringify({ migrations: { sbx_default: M }, other: {} }),
+    );
+    expect(() => new MigrationStore({ dir, provenance })).toThrow(/migrations.json is invalid/);
     // Keyed by its own worker.
     writeFileSync(join(dir, 'migrations.json'), JSON.stringify({ migrations: { other: M } }));
     expect(() => new MigrationStore({ dir, provenance })).toThrow(/migrations.json is invalid/);
