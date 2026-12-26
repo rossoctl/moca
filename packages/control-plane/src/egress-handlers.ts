@@ -8,6 +8,7 @@ import { isEnrolledForSandbox } from './sandbox-config.js';
 import { SANDBOX_ID_RE } from './sandbox-handlers.js';
 import { viewOf, type SandboxRecord } from './sandbox-store.js';
 import { hostManaged } from './activation.js';
+import { MalformedOwnerRecord } from './build-owner.js';
 import { buildById } from './template-catalog.js';
 
 /**
@@ -32,14 +33,22 @@ interface Element {
  * Whether a store-built sandbox is the calling host's (self-serve templates spec §4.4, #1146): the
  * calling egress host is also a template host, still listed in SH_TEMPLATE_HOSTS (dropping a host
  * from it is revocation, §3.5); the sandbox's build is host-managed, asks for egress (the spec as
- * the client sent it, `request.spec`; the build's kept `spec` holds no egress field), and was
- * claimed by this host. Not behind SH_WORKER_TOKENS: an operator-installed store build needs it as
- * much.
+ * the client sent it, `request.spec`; the build's kept `spec` holds no egress field), and is served
+ * by this host. Not behind SH_WORKER_TOKENS: an operator-installed store build needs it as much.
+ *
+ * The serving host (host failover D13) is the one the build's ownership record names, at whatever
+ * epoch: a crash or drain move rewrites the record, so the host the build moved to is admitted and
+ * the one it moved from, its builder included, is not. The request carries no epoch (an egress
+ * host's token is static), and needs none: a host is the owner or it is not. A host that only holds
+ * a copy runs nothing of the build, so holding admits nothing. With no record (worker tokens off,
+ * or no token minted yet) the builder, `claim.host`, is the owner, as the heal makes it. Records
+ * unreadable: the builder, as before D13, with one log line. A malformed record: no host, as
+ * nothing says who owns the build, with one log line.
  *
  * There is no status check on the build: a ready sandbox on a build retired since keeps its egress
  * until it ends, as its running worker does (§3.5).
  */
-async function builtHere(
+async function servedHere(
   deps: Parameters<Handler>[1],
   rec: SandboxRecord,
   hostId: string,
@@ -48,12 +57,34 @@ async function builtHere(
   if (!deps.config.templateHosts?.some((h) => h.id === hostId)) return false;
   const doc = await deps.templates.get(rec.template);
   const build = doc ? buildById(doc.builds, rec.buildId) : undefined;
-  return (
-    build !== undefined &&
-    hostManaged(build) &&
-    build.request?.spec.egress === true &&
-    build.claim?.host === hostId
-  );
+  if (build === undefined || !hostManaged(build) || build.request?.spec.egress !== true) {
+    return false;
+  }
+  return (await servingHost(deps, build.buildId, build.claim?.host)) === hostId;
+}
+
+/** The host a store build's sandboxes run on (servedHere): its record's, else its builder. */
+async function servingHost(
+  deps: Parameters<Handler>[1],
+  buildId: string,
+  builder: string | undefined,
+): Promise<string | undefined> {
+  if (!deps.buildOwners) return builder;
+  try {
+    return (await deps.buildOwners.get(buildId))?.host ?? builder;
+  } catch (e) {
+    if (e instanceof MalformedOwnerRecord) {
+      console.error(
+        `egress credential refused: the build owner record for ${buildId} is malformed`,
+      );
+      return undefined;
+    }
+    console.error(
+      `egress credential: the build owner record for ${buildId} could not be read, its builder` +
+        ` admitted: ${e instanceof Error ? e.message : String(e)}`,
+    );
+    return builder;
+  }
 }
 
 export const EGRESS_HANDLERS: Record<string, Handler> = {
@@ -79,11 +110,11 @@ export const EGRESS_HANDLERS: Record<string, Handler> = {
     // 2. Sandbox: live and on this host; one code for unknown, terminated and another host's.
     const rec = await deps.sandboxes.get(sandboxId, now);
     // A curated worker is listed in the host's `workers`; a store-built one is in no list, and is
-    // this host's when its build says so (builtHere, #1146).
+    // this host's when its build's owner is (servedHere, #1146, host failover D13).
     if (
       !rec ||
       viewOf(rec, now).state !== 'ready' ||
-      !(host.workers.includes(rec.worker) || (await builtHere(deps, rec, host.id)))
+      !(host.workers.includes(rec.worker) || (await servedHere(deps, rec, host.id)))
     ) {
       throw new CpError('sandbox_not_found', 'no such sandbox');
     }

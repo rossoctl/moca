@@ -1,11 +1,13 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MalformedOwnerRecord, MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
 import { parseCredentialBody } from '../src/credential-store.js';
 import type { EgressHost } from '../src/egress-config.js';
 import { CpError } from '../src/errors.js';
 import type { ResolvedHeaders } from '../src/egress-resolver.js';
 import { HANDLERS, type CpDeps } from '../src/handlers.js';
+import { HostRegistry, type HostState } from '../src/host-handlers.js';
 import type { MembersStore } from '../src/members.js';
 import { buildHandler } from '../src/server.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
@@ -700,6 +702,179 @@ describe('lookupEgressCredential for a store-built sandbox (#1146)', () => {
     const d = await storeDeps(true);
     const r = await call(d, KVM, { sandbox: sbxA, host: 'github.com' });
     expect(r.status).toBe(200);
+  });
+});
+
+// Plan 5 D13: after a move (crash or drain) the build's sandboxes run on the host its ownership
+// record names, so that host, and no other, gets their egress credentials. `tpl` built it.
+describe('lookupEgressCredential for a store build that moved (host failover D13)', () => {
+  const BUILD = 'sha256:' + '1'.repeat(64);
+  const WORKER = 'sbx_store1_' + '2'.repeat(12);
+  const TPL: EgressHost = { id: 'tpl', workers: [], token: 'c'.repeat(64) }; // notsecret
+  const sbxS = 'sbx-' + 'd'.repeat(26);
+  const doc: TemplateDoc = {
+    schema: 'moca-template/1',
+    id: 'store1',
+    owner: ALICE,
+    visibility: 'private',
+    description: '',
+    tags: { default: BUILD },
+    builds: [
+      {
+        buildId: BUILD,
+        status: 'registered',
+        profile: 'base',
+        worker: WORKER,
+        spec: { tools: [] },
+        createdAt: 0,
+        request: {
+          image: 'quay.io/x/y@sha256:' + '3'.repeat(64),
+          spec: { egress: true, tools: [] },
+        },
+        claim: { host: 'tpl', at: 0 },
+      },
+    ],
+    createdAt: 0,
+  };
+  const heldBy = (at: number): HostState => ({
+    at,
+    holds: { [BUILD]: 'store1' },
+    running: [],
+    limits: {
+      activeLimit: 4,
+      idleLimitSeconds: 600,
+      buildConcurrency: 1,
+      diskFreeGb: 100,
+      diskFloorGb: 10,
+      agentInstall: false,
+      shared: true,
+    },
+  });
+  async function movedDeps(
+    owners: BuildOwners | undefined,
+    templateHosts = ['tpl', 'kvm', 'kvm2'],
+  ): Promise<TestDeps> {
+    const d = await egressDeps();
+    d.templates = {
+      list: async () => [doc],
+      get: async (id) => (id === doc.id ? doc : null),
+    };
+    d.config.templateHosts = templateHosts.map((id) => ({ id, token: 'e'.repeat(64) })); // notsecret
+    d.buildOwners = owners;
+    await d.sandboxes!.create(
+      rec(sbxS, WORKER, { template: 'store1', buildId: BUILD }),
+      { perSubject: 99, total: 99, retentionS: 1000 },
+      NOW_S,
+    );
+    return d;
+  }
+  /** The record as a drain from tpl to `to` leaves it: {to, 1}. */
+  async function movedTo(to: string): Promise<MemoryBuildOwners> {
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(BUILD, 'tpl');
+    expect(await owners.release(BUILD, 'tpl', 0, to, NOW_MS, 0)).toBe('moved');
+    return owners;
+  }
+  /** An ownership store whose every read fails with `err`; nothing else of it is called. */
+  const failing = (err: Error): BuildOwners =>
+    ({
+      get: async () => {
+        throw err;
+      },
+    }) as unknown as BuildOwners;
+  const lookup = (d: CpDeps, host: EgressHost) =>
+    call(d, host, { sandbox: sbxS, host: 'github.com' });
+  let errors: unknown[][];
+  let origError: typeof console.error;
+  beforeEach(() => {
+    errors = [];
+    origError = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a);
+  });
+  afterEach(() => {
+    console.error = origError;
+  });
+
+  it('admits the host the record names after a move, and refuses the builder', async () => {
+    const d = await movedDeps(await movedTo('kvm'));
+    const r = await lookup(d, KVM);
+    expect(r.status).toBe(200);
+    expect((r.body as Body).credentials.map((c) => c.name)).toEqual(['gh']);
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+    expect(errors).toEqual([]);
+  });
+
+  it('follows the record, not its epoch: moved back to the builder, the builder again', async () => {
+    const owners = await movedTo('kvm');
+    expect(await owners.release(BUILD, 'kvm', 1, 'tpl', NOW_MS, 0)).toBe('moved');
+    expect(await owners.get(BUILD)).toMatchObject({ host: 'tpl', epoch: 2 });
+    const d = await movedDeps(owners);
+    expect((await lookup(d, TPL)).status).toBe(200);
+    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+  });
+
+  it('admits the builder while the record still names it, and no one else', async () => {
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(BUILD, 'tpl');
+    const d = await movedDeps(owners);
+    expect((await lookup(d, TPL)).status).toBe(200);
+    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+  });
+
+  it('keeps admitting the owner while its build is marked orphaned but not yet moved', async () => {
+    const owners = await movedTo('kvm');
+    expect(await owners.markOrphan(BUILD, 1, NOW_MS, 0)).toBe('marked');
+    const d = await movedDeps(owners);
+    expect((await lookup(d, KVM)).status).toBe(200);
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('with no record (tokens off, or none made yet), admits the builder as before', async () => {
+    for (const owners of [new MemoryBuildOwners(), undefined]) {
+      const d = await movedDeps(owners);
+      expect((await lookup(d, TPL)).status).toBe(200);
+      expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+    }
+    expect(errors).toEqual([]);
+  });
+
+  it('with the records unreadable, admits the builder only, and logs one line', async () => {
+    const d = await movedDeps(failing(new Error('ECONNREFUSED')));
+    expect((await lookup(d, TPL)).status).toBe(200);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0]![0])).toContain(BUILD);
+    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+  });
+
+  it('with the record malformed, admits no host, the builder included, and logs it', async () => {
+    const d = await movedDeps(failing(new MalformedOwnerRecord(BUILD)));
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0]![0])).toContain('malformed');
+    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+  });
+
+  it('refuses a host that only holds a copy of the build', async () => {
+    const d = await movedDeps(await movedTo('kvm'));
+    d.hosts = new HostRegistry([]);
+    for (const h of ['tpl', 'kvm', 'kvm2']) d.hosts.set(h, heldBy(NOW_S));
+    expect(await codeOf(() => lookup(d, KVM2))).toBe('sandbox_not_found');
+    expect((await lookup(d, KVM)).status).toBe(200);
+  });
+
+  it('refuses the owner once it is no longer a template host', async () => {
+    const d = await movedDeps(await movedTo('kvm'), ['tpl', 'kvm2']);
+    expect(await codeOf(() => lookup(d, KVM))).toBe('sandbox_not_found');
+    expect(await codeOf(() => lookup(d, TPL))).toBe('sandbox_not_found');
+  });
+
+  it('leaves a declared worker sandbox to SH_EGRESS_HOSTS, the records unread', async () => {
+    const d = await movedDeps(failing(new MalformedOwnerRecord(BUILD)));
+    expect((await call(d, KVM, { sandbox: sbxA, host: 'github.com' })).status).toBe(200);
+    expect(await codeOf(() => call(d, TPL, { sandbox: sbxA, host: 'github.com' }))).toBe(
+      'sandbox_not_found',
+    );
+    expect(errors).toEqual([]);
   });
 });
 
