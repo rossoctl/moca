@@ -22,8 +22,9 @@ that shipped it ("The data plane's twin … goes to"):
 
 ## 1.67.0
 
-The maintenance drain, the operator view and the stopped-worker watch (host failover plan 4c,
-design §6.5). Additive:
+Host failover's operations half (host failover plan 4c, design §6.2, §6.4, §6.5, §7): the
+maintenance drain and its ownership release, the operator view, and the stopped-worker watch's
+bound in `T_fence`. Additive:
 
 - `PUT /v1/hosts/{host}/drain` (`{graceSeconds?, reason?}`, an admin) drains a template host for
   maintenance, and `DELETE /v1/hosts/{host}/drain` (an admin named in the settings, or the
@@ -31,7 +32,9 @@ design §6.5). Additive:
   move target for a crash takeover; a build pinned to it is still placed there, and a build it runs
   stays. `graceSeconds` is 0 to 3600 (default 300), `reason` at most 200 characters. The drain is
   kept in the template store's `hosts.json` beside the host's narrowing, each change a `host`
-  record on the `hosts` provenance stream, audited `host_drain_set` and `host_drain_cleared`.
+  record on the `hosts` provenance stream, audited `host_drain_set` and `host_drain_cleared`. The
+  same grace and reason again write nothing. An edit keeps `since`, when the drain began, and sets
+  `by` to the admin who made it; a changed grace reaches only workers not yet asked to drain.
 - `GET /v1/hosts` lists each host's `drain` (`{graceSeconds, reason?, by, since}`, or null).
 - The inventory's `limits.drain` (absent reads false): the agent handles the wanted answer's
   `drain` list. An older agent's builds are all held on a draining host (`agent_too_old`).
@@ -104,10 +107,23 @@ design §6.5). Additive:
   readable fence record), the sweep's `next` write (`mark`, `clear`, `move`), `until` and
   `waitRemainingS`, the target `to`, `stuck` (`drain_overdue` for an overdue drain, with `overdue`),
   and a drain's `hold` with its `holdDetail` and the agent's `drainFailed`. Malformed ownership and
-  fence records are listed. A failed Redis read is `503 redis_unavailable`. `mocactl sbx admin
-failover` (with `--host H` and `--json`) prints it as two tables, every reason in words; `mocactl
-sbx admin drain HOST` (with `--grace S` and `--reason TEXT`) and `mocactl sbx admin undrain HOST`
-  call the drain routes.
+  fence records are listed. A failed Redis read is `503 redis_unavailable`.
+
+What clients should know:
+
+- `mocactl` waits on `503 host_unavailable`, a takeover's or a drain's, at the create (`sbx create`,
+  `sbx up`) and the activation (`sbx templates activate --wait`) as it already did at the mint,
+  honouring Retry-After within each command's budget; `activate` without `--wait` fails at once and
+  says to add it. A wait on a `stuck` reason runs to the end of its budget.
+- `mocactl sbx admin failover [--host H] [--json]` prints the operator view as two tables, every
+  reason in words. `mocactl sbx admin drain HOST [--grace S] [--reason TEXT]` and
+  `mocactl sbx admin undrain HOST` call the drain routes.
+- Upgrade the hosts' bundle first (the worker, the agent, the shared-root script and the watch
+  unit, every shared worker stopped and then started on the new binary), then the control plane.
+  An older control plane ignores `limits.drain` and `fence.stopWatchS`; a control plane upgraded
+  first keeps every build from failing over (`stuck: incomplete`) until every shared host reports
+  `stopWatchS`, and holds a draining host's builds whose agent is older (`agent_too_old`). The relay
+  does not change.
 
 ## 1.66.0
 

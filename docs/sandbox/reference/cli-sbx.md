@@ -547,9 +547,9 @@ admins only:
                                                  fence terms (missing ones named), its drain and
                                                  the builds it owns; per build its owner and epoch,
                                                  its state (owned, orphaned, stuck, draining, held,
-                                                 malformed), the wait left and why. --host: that
-                                                 host and its builds only (admins only; a read,
-                                                 changes nothing)
+                                                 malformed, undecided), the wait left and why.
+                                                 --host: that host and its builds only (admins
+                                                 only; a read, changes nothing)
   mocactl sbx admin drain HOST [--grace S] [--reason TEXT] [--json]
                                                  drain HOST for maintenance: no new build is placed
                                                  there, and each build it owns moves to another
@@ -557,7 +557,8 @@ admins only:
                                                  take keeps running there; admin failover says
                                                  why). --grace: how long a draining worker lets
                                                  the commands in flight finish, 0 to 3600 s
-                                                 (default 300). --reason: the operator's words,
+                                                 (default 300; a worker already asked keeps its
+                                                 first grace). --reason: the operator's words,
                                                  kept with the drain. Any admin
   mocactl sbx admin undrain HOST [--json]        HOST takes new builds again (builds already moved
                                                  stay); an admin named in the settings only

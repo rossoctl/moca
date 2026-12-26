@@ -297,6 +297,13 @@ before the `end` or the `error`. `state` is `start`, `end` (with an end `reason`
   already written back is there). A lease the same host's worker finds open at a restart ends
   `worker_restart`, as does one opened by a worker that did not record its host, and every lease a
   worker finds when it cannot read its own hostname.
+- **`host_drained`** is the `end` of a lease whose host an operator drained for maintenance: the
+  worker ended it after the guest's sync and the host's fsync of the workspace both returned, so
+  every file is kept. The guest's state, `/tmp`, installs outside `/workspace` and background
+  processes are gone. It says nothing about where the sandbox runs next: it usually moves to another
+  host, but an undrain after the end leaves it where it was. A lease whose sync did not return in
+  time is left open, and ends `host_moved` on the new host instead. An Exec still running at the
+  drain's grace fails with `lease_ended(host_drained)`.
 - **A per-exec Exec never carries one.** A downgrade's `mode_change` end therefore comes back in the
   `set_mode` result's `status.pending`.
 
