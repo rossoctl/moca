@@ -45,6 +45,7 @@ export const CP_ERROR_CODES = [
   'build_in_use',
   'release_refused',
   'move_refused',
+  'migration_refused',
   'worker_tokens_off',
   'templates_not_enabled',
   'no_build_host',
@@ -161,6 +162,10 @@ const STATUS: Record<CpErrorCode, number> = {
   // why (MOVE_REFUSALS: not_host_managed, no_owner, draining, host_silent, to_not_target,
   // to_conflict, a hold).
   move_refused: 409,
+  // 409: an admin's migration of a declared worker (host failover plan 5 D8, D10), its undo, or an
+  // agent's report on one, not taken; the body's `reason` says why (MIGRATION_REFUSALS). To an
+  // agent's `migrated`, it means: move the files back and start the old worker again.
+  migration_refused: 409,
   // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
   worker_tokens_off: 403,
   // 403: the template's owner has a memory allowance of 0 (memoryMib, self-serve templates §5.1):

@@ -42,6 +42,7 @@ import {
   type TemplateDoc,
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
+import { migrateEntries, migrationReport } from './migration-handlers.js';
 import { setOwners, templateWorkers, workerIdOf, workerOwnHandle } from './replica-set.js';
 import {
   copiesFor,
@@ -270,6 +271,13 @@ export interface HostState {
      * nothing (an older agent, whose builds a drain holds `agent_too_old`) or anything but `true`.
      */
     drain?: boolean;
+    /**
+     * The agent handles the wanted answer's `migrate` list (host failover plan 5 D8): it drains a
+     * declared worker, stops it, moves its workspaces into a store build's shared root and reports
+     * `migrated`. Sent as `limits.migrate: true`; false when the inventory says nothing (an older
+     * agent, whose host a migration refuses `agent_too_old`) or anything but `true`.
+     */
+    migrate?: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -1589,13 +1597,20 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       event !== 'removed' &&
       event !== 'preempt_refused' &&
       event !== 'released' &&
-      event !== 'drain_failed'
+      event !== 'drain_failed' &&
+      event !== 'migrate_drained' &&
+      event !== 'migrated' &&
+      event !== 'migrate_failed'
     ) {
       throw new CpError(
         'invalid_request',
-        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed',
+        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released, drain_failed, migrate_drained, migrated or migrate_failed',
       );
     }
+    // A migration's reports (plan 5 D8) name the old, declared worker, which no host holds as a
+    // build: judged by the migration asked of this host, not by a held build.
+    if (event === 'migrate_drained' || event === 'migrated' || event === 'migrate_failed')
+      return migrationReport(deps, host, b);
     // A failed install says why (install-host.sh's last error line): the reason is what readiness
     // and the mint pass on, and what a repeat is judged by.
     if (event === 'install_failed' && (typeof b.reason !== 'string' || b.reason === ''))
@@ -1994,6 +2009,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       preempt: l.preempt === true,
       shared: l.shared === true,
       drain: l.drain === true,
+      migrate: l.migrate === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
@@ -2601,7 +2617,8 @@ export function wantedVersion(body: Record<string, unknown>): string {
   // places, which is not stable across reads, and a reordering is no change the agent acts on.
   const sorted = (v: unknown) =>
     Array.isArray(v) ? v.map((x) => canonicalJson(x)).sort() : (v ?? null);
-  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish, drain } = body;
+  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish, drain, migrate } =
+    body;
   // The distribution lists (host failover §5) only when present, so an answer without them keeps
   // the version it had before they existed.
   const extra = (name: string, v: unknown) => (v === undefined ? {} : { [name]: sorted(v) });
@@ -2616,6 +2633,7 @@ export function wantedVersion(body: Record<string, unknown>): string {
     ...extra('copy', copy),
     ...extra('unpublish', unpublish),
     ...extra('drain', drain),
+    ...extra('migrate', migrate),
   });
   return `w1:${sha256Hex(key).slice(0, 32)}`;
 }
@@ -2972,6 +2990,9 @@ async function wantedAnswer(
   const { publish, copy, unpublish } = mine
     ? await distributionOf(deps, cat, docs, host, mine, views, nowS)
     : { publish: [], copy: [], unpublish: [] };
+  // A declared worker this host migrates (plan 5 D8, D10), from the migrations store's memory: its
+  // worker is in no other list (a declared worker never is: not hostManaged).
+  const migrate = migrateEntries(deps, host);
   return {
     status: 200,
     body: {
@@ -2985,6 +3006,7 @@ async function wantedAnswer(
       ...(copy.length > 0 ? { copy } : {}),
       ...(unpublish.length > 0 ? { unpublish } : {}),
       ...(drain.length > 0 ? { drain } : {}),
+      ...(migrate.length > 0 ? { migrate } : {}),
     },
   };
 }

@@ -60,6 +60,10 @@ const SHARED = [
   // One build's move (host failover plan 5 D7): an operator act, as the drain is.
   'PUT /v1/admin/builds/{build}/move',
   'DELETE /v1/admin/builds/{build}/move',
+  // A declared worker's migration (host failover plan 5 D8): an operator act, as the move is.
+  'POST /v1/admin/migrations',
+  'GET /v1/admin/migrations',
+  'POST /v1/admin/migrations/{worker}/undo',
   'PUT /v1/policy',
   // #1206: the policy write's dry run.
   'POST /v1/policy/dry-run',

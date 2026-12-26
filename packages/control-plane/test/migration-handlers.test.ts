@@ -1,0 +1,754 @@
+// A declared worker's migration to a store build (host failover §10 item 6, plan 5 D8, D10): the
+// admin's start and its refusals; the `503 host_unavailable` with `migrating` the mint, the create
+// and the activation answer for the old worker's sandboxes, from memory alone and whatever
+// SH_FAILOVER says; the host's wanted `migrate` entry; the agent's reports; the records rewritten
+// only after every key moved, and only while they name the old worker; the resume at start; the
+// undo, which moves back exactly the keys the migration moved. Per-host default templates (such as
+// `default-w2`) fold into `default` (ruling 2).
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { MemoryBuildOwners } from '../src/build-owner.js';
+import { FailoverMemory } from '../src/failover.js';
+import { HANDLERS } from '../src/handlers.js';
+import { HostRegistry, wantedVersion, workerIdOf } from '../src/host-handlers.js';
+import { resumeMigrations } from '../src/migration-handlers.js';
+import { MIGRATE_CLOSE_S, MigrationStore, type Migration } from '../src/migrations.js';
+import { ProvenanceStore } from '../src/provenance.js';
+import type { SandboxRecord } from '../src/sandbox-store.js';
+import { FileTemplateCatalog, importedBuildId } from '../src/template-catalog.js';
+import { FilePolicyStore } from '../src/template-policy-store.js';
+import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
+import { WantedWake } from '../src/wanted-wake.js';
+import { admin, alice, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+
+const hash = (c: string) => `sha256:${c.repeat(64)}`;
+type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+const EX = resolve(__dirname, '../../../deploy/sbx/template-onboarding/examples');
+const SAMPLE = JSON.parse(readFileSync(join(EX, 'default.json'), 'utf8')) as Body;
+const { id: _id, image: IMAGE, schema: _s, ...SPEC } = SAMPLE as Body & { image: string };
+const DIGEST = (IMAGE as string).slice((IMAGE as string).indexOf('@') + 1);
+const HOSTS = ['host-a', 'host-b'];
+const POLICY: Policy = {
+  ...DEFAULT_POLICY,
+  quota: { ...DEFAULT_POLICY.quota, memoryMib: 1_048_576 },
+};
+const NOW_S = NOW_MS / 1000;
+/** The declared workers: `default` on host-a, `default-w2` (its second host's) on host-b. */
+const OLD = 'sbx_default';
+const OLD2 = 'sbx_default_w2';
+const H0 = hash('1');
+const H1 = hash('2');
+/** Replica 0's and replica 1's workers, in a world()'s options. */
+const W0 = '<w0>';
+const W1 = '<w1>';
+
+let seq = 0;
+let queued: string[] = [];
+const nextId = () => queued.shift() ?? `${(++seq).toString(16).padStart(12, '0')}${'0'.repeat(20)}`;
+
+const asHost = (host: string, params: Record<string, string> = {}, body: unknown = {}) =>
+  ({ ...ctx({ params: { host, ...params }, body }), host }) as ReturnType<typeof ctx> & {
+    host: string;
+  };
+
+interface HostOpts {
+  migrate?: boolean;
+  shared?: boolean;
+  running?: string[];
+  holds?: string[];
+}
+
+const records = (handle: string, h: string) => ({
+  templateRecord: JSON.stringify({
+    schema: 'moca-sbx-template/1',
+    id: 'default',
+    worker: workerIdOf('default', handle),
+    snapshot: `default-${handle.slice(2, 14)}`,
+    image: IMAGE,
+    guest_ram_mb: SPEC.guest_ram_mb,
+    vcpus: SPEC.vcpus,
+    manifest_hash: h,
+  }),
+  manifest: JSON.stringify({
+    hash_version: 2,
+    hash: h,
+    guest_ram_mb: SPEC.guest_ram_mb,
+    vcpus: SPEC.vcpus,
+    source_image_digest: DIGEST,
+  }),
+});
+
+/**
+ * The deployment before its migration: `default` (worker sbx_default, on host-a) and
+ * `default-w2` (sbx_default_w2, on host-b) declared, as a deployment that declared its default once
+ * per host; the default's replica set of two built, replica 0 owned by host-a, replica 1 by host-b,
+ * each attached once through a relay of this release (relayCurrent), staged (the default tag still
+ * on the imported build). Both hosts shared, with agents that migrate. Failover OFF: a migration
+ * needs worker tokens, not failover.
+ */
+async function world(o: { a?: HostOpts; b?: HostOpts; dir?: string } = {}) {
+  queued = [];
+  const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'cp-migration-'));
+  const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+  const base = makeDeps().config.sandbox!;
+  const attached: string[] = [OLD, OLD2];
+  const d = makeDeps({
+    newId: nextId,
+    templates: new FileTemplateCatalog({
+      dir,
+      declared: [
+        { id: 'default', worker: OLD, description: 'bash, git, Python 3', tools: ['bash'] },
+        { id: 'default-w2', worker: OLD2, description: 'on host 2', tools: ['bash'] },
+      ],
+      provenance,
+    }),
+    provenance,
+    policy: new FilePolicyStore({ dir, provenance }),
+    hosts: new HostRegistry(),
+    buildOwners: new MemoryBuildOwners(),
+    failover: new FailoverMemory(),
+    migrations: new MigrationStore({ dir, provenance }),
+    presence: {
+      list: async () => attached.map((w) => ({ sandboxId: w, labels: {}, capacityMax: 3 })),
+    },
+    config: {
+      routeProfile: 'sandbox',
+      sandbox: { ...base, maxPerSubject: 50 },
+      templateHosts: HOSTS.map((id) => ({ id, token: 'e'.repeat(64) })),
+      workerTokens: true,
+      workerTokenTtlS: 604_800,
+    },
+  });
+  d.failover!.settled = true;
+  const wake = new WantedWake();
+  d.wantedWake = wake;
+  await d.policy!.set(POLICY, admin.sub);
+  for (const h of HOSTS) await inventory(d, h, { holds: [] });
+  await HANDLERS.createTemplateBuild!(
+    ctx({
+      principal: admin,
+      params: { id: 'default' },
+      body: { image: IMAGE, spec: SPEC, replicas: { n: 2, hosts: HOSTS } },
+    }),
+    d,
+  );
+  const doc = (await d.templates!.get('default'))!;
+  const [r0, r1] = doc.builds
+    .filter((b) => b.replica !== undefined && b.status === 'queued')
+    .sort((x, y) => x.replica! - y.replica!);
+  const handles: string[] = [];
+  for (const [host, r, h] of [
+    ['host-a', r0!, H0],
+    ['host-b', r1!, H1],
+  ] as const) {
+    await HANDLERS.hostClaimBuilds!(asHost(host, {}, { max: 1 }), d);
+    const out = (
+      await HANDLERS.hostBuildReport!(
+        asHost(host, { build: r.handle! }, { event: 'built', ...records(r.handle!, h) }),
+        d,
+      )
+    ).body as Body;
+    expect(out.status).toBe('registered');
+    handles.push(r.handle!);
+  }
+  const w0 = workerIdOf('default', handles[0]!);
+  const w1 = workerIdOf('default', handles[1]!);
+  attached.push(w0, w1);
+  const owners = d.buildOwners as MemoryBuildOwners;
+  for (const [b, h] of [
+    [H0, 'host-a'],
+    [H1, 'host-b'],
+  ] as const) {
+    await owners.ensure(b, h);
+    expect(await owners.live(b, h, 0, NOW_MS - 3_600_000)).toBe('ok');
+    await owners.clearLive(b, h, 0);
+  }
+  // `running` may name the replicas' workers before they exist, as W0 and W1.
+  const named = (o: HostOpts | undefined) =>
+    o?.running ? { ...o, running: o.running.map((w) => (w === W0 ? w0 : w === W1 ? w1 : w)) } : o;
+  await inventory(d, 'host-a', { holds: [H0, H1], running: [OLD, w0], ...named(o.a) });
+  await inventory(d, 'host-b', { holds: [H0, H1], running: [OLD2, w1], ...named(o.b) });
+  return { d, dir, provenance, w0, w1, owners, wake, attached };
+}
+
+function inventory(d: TestDeps, host: string, o: HostOpts) {
+  return HANDLERS.hostInventory!(
+    asHost(
+      host,
+      {},
+      {
+        holds: (o.holds ?? []).map((manifestHash) => ({ manifestHash, template: 'default' })),
+        limits: {
+          activeLimit: 8,
+          idleLimitSeconds: 3600,
+          agentInstall: true,
+          ...(o.shared === false ? {} : { shared: true }),
+          ...(o.migrate === false ? {} : { migrate: true }),
+          drain: true,
+        },
+        memory: { runningWorkers: o.running ?? [] },
+      },
+    ),
+    d,
+  );
+}
+
+const start = (d: TestDeps, body: Body, principal = admin) =>
+  HANDLERS.startMigration!(ctx({ principal, body }), d);
+const undo = (d: TestDeps, worker = OLD, principal = admin) =>
+  HANDLERS.undoMigration!(ctx({ principal, params: { worker } }), d);
+const report = (d: TestDeps, body: Body, host = 'host-a') =>
+  HANDLERS.hostWorkerReport!(asHost(host, {}, body), d);
+const wanted = async (d: TestDeps, host: string) =>
+  (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
+const mint = (d: TestDeps, id: string) =>
+  HANDLERS.mintSandboxToken!(ctx({ principal: alice, params: { id }, body: {} }), d);
+const create = (d: TestDeps, template = 'default') =>
+  HANDLERS.createSandbox!(ctx({ principal: alice, body: { template } }), d);
+const activate = (d: TestDeps, id = 'default') =>
+  HANDLERS.activateTemplate!(ctx({ principal: alice, params: { id }, body: {} }), d);
+
+/** The reason of a 409 migration_refused. */
+async function refusal(p: Promise<unknown>): Promise<string> {
+  try {
+    await p;
+  } catch (e) {
+    const err = e as { code?: string; extra?: Record<string, unknown> };
+    expect(err.code).toBe('migration_refused');
+    return String(err.extra?.reason);
+  }
+  throw new Error('not refused');
+}
+/** A refusal's code, status details and Retry-After. */
+const refused = (p: Promise<unknown>) =>
+  p.then(
+    () => null,
+    (e: Body) => ({
+      code: e.code,
+      retryAfterS: e.retryAfterS,
+      migrating: e.extra?.migrating,
+      until: e.extra?.until,
+      stuck: e.extra?.stuck,
+      message: String(e.message),
+    }),
+  );
+
+/** A sandbox record on `worker`, stored directly (a retained or a pre-build one, say). */
+async function stored(d: TestDeps, over: Partial<SandboxRecord> & { worker: string }) {
+  const id = `sbx-${(++seq).toString(16).padStart(26, '0')}`;
+  const rec: SandboxRecord = {
+    id,
+    owner: alice.sub,
+    tenant: alice.sub,
+    name: '',
+    template: 'default',
+    buildId: importedBuildId(OLD),
+    wsk: id,
+    labels: {},
+    createdAt: NOW_S - 100,
+    expiresAt: NOW_S + 3600,
+    mode: 'per-exec',
+    idleTimeoutS: 0,
+    modeEpoch: 0,
+    ...over,
+  };
+  // `buildId: undefined`: a record from before builds, which has none.
+  if (rec.buildId === undefined) delete rec.buildId;
+  expect(
+    await d.sandboxes!.create(rec, { perSubject: 50, total: 100, retentionS: 86_400 }, NOW_S - 100),
+  ).toBe('ok');
+  return rec;
+}
+
+/** The old worker's sandboxes: two live, one retained (deleted), one from before builds. */
+async function oldSandboxes(d: TestDeps) {
+  const live = ((await create(d)).body as Body).id as string;
+  const live2 = await stored(d, { worker: OLD });
+  const retained = await stored(d, { worker: OLD });
+  expect(await d.sandboxes!.markDeleted(retained.id, NOW_S - 50, 86_400)).toBe('deleted');
+  const pre = await stored(d, { worker: OLD, buildId: undefined });
+  expect(pre).not.toHaveProperty('buildId');
+  return { live, live2: live2.id, retained: retained.id, pre: pre.id };
+}
+
+const rec = (d: TestDeps, id: string) => d.sandboxes!.get(id, NOW_S);
+
+describe('POST /v1/admin/migrations: the start (plan 5, D8)', () => {
+  it('stores `draining` with the target the default tag set gives on that host, audits it and wakes the held read', async () => {
+    const { d, w0, wake, provenance } = await world();
+    const fire = vi.spyOn(wake, 'fire');
+    const r = await start(d, { worker: OLD });
+    expect(r.status).toBe(200);
+    const m: Migration = {
+      worker: OLD,
+      host: 'host-a',
+      from: { template: 'default', buildId: importedBuildId(OLD) },
+      to: { template: 'default', buildId: H0, worker: w0, ownerEpoch: 0 },
+      graceSeconds: 60,
+      since: NOW_S,
+      by: admin.sub,
+      state: 'draining',
+    };
+    expect((r.body as Body).migration).toEqual({
+      ...m,
+      keys: null,
+      reason: null,
+      drainedAt: null,
+    });
+    expect(d.migrations!.get(OLD)).toEqual(m);
+    expect(fire).toHaveBeenCalled();
+    expect(d.logLines.filter((l) => l.decision === 'migration_started')).toEqual([
+      expect.objectContaining({ worker: OLD, host: 'host-a', buildId: H0, subject: admin.sub }),
+    ]);
+    const chain = await provenance.chain('template/default');
+    expect(chain.filter((x) => x.kind === 'migration').map((x) => x.body.state)).toEqual([
+      'draining',
+    ]);
+    // GET lists it.
+    const list = await HANDLERS.listMigrations!(ctx({ principal: admin }), d);
+    expect((list.body as Body).migrations.map((x: Body) => [x.worker, x.state])).toEqual([
+      [OLD, 'draining'],
+    ]);
+  });
+
+  it("folds a per-host template's worker into `default`'s replica on its host (ruling 2)", async () => {
+    const { d, w1 } = await world();
+    await start(d, { worker: OLD2, graceSeconds: 0 });
+    expect(d.migrations!.get(OLD2)).toMatchObject({
+      host: 'host-b',
+      from: { template: 'default-w2', buildId: importedBuildId(OLD2) },
+      to: { template: 'default', buildId: H1, worker: w1, ownerEpoch: 0 },
+      graceSeconds: 0,
+    });
+  });
+
+  it('refuses a non-admin (403) and a bad body (400)', async () => {
+    const { d } = await world();
+    await expect(start(d, { worker: OLD }, alice)).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(start(d, { worker: 'no such' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    await expect(start(d, { worker: OLD, graceSeconds: 3601 })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    await expect(start(d, { worker: OLD, extra: 1 })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+  });
+
+  it('not_declared: a store build’s worker', async () => {
+    const { d, w0 } = await world();
+    expect(await refusal(start(d, { worker: w0 }))).toBe('not_declared');
+  });
+
+  it('not_running: on no host heard; runs_elsewhere: on two hosts, or not on the one named', async () => {
+    const { d } = await world({ a: { running: [W0] } });
+    expect(await refusal(start(d, { worker: OLD }))).toBe('not_running');
+    // Stopped: its host named.
+    await start(d, { worker: OLD, host: 'host-a' });
+    expect(d.migrations!.get(OLD)?.host).toBe('host-a');
+    const two = await world({ b: { running: [OLD, OLD2, W1] } });
+    expect(await refusal(start(two.d, { worker: OLD }))).toBe('runs_elsewhere');
+    expect(await refusal(start(two.d, { worker: OLD2, host: 'host-a' }))).toBe('runs_elsewhere');
+  });
+
+  it('host_silent: its host not heard within HOST_SILENT_S', async () => {
+    const { d } = await world();
+    d.now = () => NOW_MS + 61_000;
+    expect(await refusal(start(d, { worker: OLD, host: 'host-a' }))).toBe('host_silent');
+  });
+
+  it('agent_too_old without limits.migrate; not_shared without limits.shared', async () => {
+    expect(await refusal(start((await world({ a: { migrate: false } })).d, { worker: OLD }))).toBe(
+      'agent_too_old',
+    );
+    expect(await refusal(start((await world({ a: { shared: false } })).d, { worker: OLD }))).toBe(
+      'not_shared',
+    );
+  });
+
+  it('worker_tokens_off: with worker tokens off', async () => {
+    const { d } = await world();
+    d.config.workerTokens = false;
+    expect(await refusal(start(d, { worker: OLD }))).toBe('worker_tokens_off');
+  });
+
+  it('no_target: no kept replica owned by the host; or no registered build `to` names', async () => {
+    const { d, owners } = await world();
+    expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+    expect(await refusal(start(d, { worker: OLD }))).toBe('no_target');
+    expect(await refusal(start(d, { worker: OLD, to: hash('9') }))).toBe('no_target');
+  });
+
+  it('not_host_managed: `to` an imported build', async () => {
+    const { d } = await world();
+    expect(await refusal(start(d, { worker: OLD, to: importedBuildId(OLD2) }))).toBe(
+      'not_host_managed',
+    );
+  });
+
+  it('target_not_here: `to` owned by another host', async () => {
+    const { d } = await world();
+    expect(await refusal(start(d, { worker: OLD, to: H1 }))).toBe('target_not_here');
+  });
+
+  it('target_not_held: the host does not hold the target', async () => {
+    const { d } = await world({ a: { holds: [H1], running: [OLD, W0] } });
+    expect(await refusal(start(d, { worker: OLD, to: H0 }))).toBe('target_not_held');
+  });
+
+  it('relay_unchecked: the target never attached through a relay of this release', async () => {
+    const { d, owners } = await world();
+    // A fresh record: moved and back, with no attach since.
+    expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+    expect(await owners.release(H0, 'host-b', 1, 'host-a', NOW_MS, 0)).toBe('moved');
+    expect(await refusal(start(d, { worker: OLD }))).toBe('relay_unchecked');
+  });
+
+  it('draining: the host drains, or the target is being moved', async () => {
+    const { d } = await world();
+    d.hosts!.setDrain('host-a', { graceSeconds: 60, by: admin.sub, since: NOW_S });
+    expect(await refusal(start(d, { worker: OLD }))).toBe('draining');
+    const m = await world();
+    m.d.hosts!.setMove(H0, {
+      graceSeconds: 60,
+      host: 'host-a',
+      epoch: 0,
+      by: admin.sub,
+      since: NOW_S,
+    });
+    expect(await refusal(start(m.d, { worker: OLD }))).toBe('draining');
+  });
+
+  it('host_busy: another migration of the host is open; open: this one is; done: undo it first', async () => {
+    const { d } = await world({ a: { running: [OLD, OLD2, W0] }, b: { running: [] } });
+    await start(d, { worker: OLD });
+    expect(await refusal(start(d, { worker: OLD }))).toBe('open');
+    expect(await refusal(start(d, { worker: OLD2, to: H0 }))).toBe('host_busy');
+    // Failed: replaced by a new start.
+    await report(d, { event: 'migrate_failed', worker: OLD, reason: 'vmm_differs' });
+    expect(d.migrations!.get(OLD)?.state).toBe('failed');
+    await start(d, { worker: OLD });
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'draining' });
+    expect(d.migrations!.get(OLD)?.reason).toBeUndefined();
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    expect(d.migrations!.get(OLD)?.state).toBe('done');
+    expect(await refusal(start(d, { worker: OLD }))).toBe('done');
+  });
+});
+
+describe('the 503 host_unavailable with `migrating` (plan 5, D8)', () => {
+  it('the mint, the create and the activation of the old worker: 503 migrating, until, Retry-After 5, failover off, no ownership read', async () => {
+    const { d, w0 } = await world();
+    const { live } = await oldSandboxes(d);
+    const other = await stored(d, { worker: w0, buildId: H0 });
+    await start(d, { worker: OLD, graceSeconds: 120 });
+    // No ownership read on the hot path: a store that throws changes nothing.
+    const boom = () => {
+      throw new Error('redis down');
+    };
+    d.buildOwners = { ...d.buildOwners!, get: boom, all: boom } as unknown as typeof d.buildOwners;
+    const until = NOW_S + 120 + MIGRATE_CLOSE_S;
+    const want = {
+      code: 'host_unavailable',
+      retryAfterS: 5,
+      migrating: true,
+      until,
+      stuck: undefined,
+    };
+    expect(await refused(mint(d, live))).toMatchObject(want);
+    expect(await refused(create(d))).toMatchObject(want);
+    expect(await refused(activate(d))).toMatchObject(want);
+    // A record on another worker mints.
+    expect((await mint(d, other.id)).status).toBe(200);
+    // Past `until`: overdue.
+    d.now = () => (until + 1) * 1000;
+    expect(await refused(mint(d, live))).toMatchObject({
+      code: 'host_unavailable',
+      migrating: true,
+      stuck: 'migration_overdue',
+      retryAfterS: 30,
+    });
+  });
+
+  it('a create on the target, or a choice that could land on it, is kept off it while open (N1)', async () => {
+    const { d, w1 } = await world();
+    // The flip: a bare default spreads over the set.
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      tags: { ...cur!.tags, default: H0 },
+    }));
+    await start(d, { worker: OLD });
+    for (let i = 0; i < 6; i++) {
+      const r = await create(d);
+      expect(r.status).toBe(201);
+      expect((r.body as Body).buildId).toBe(H1);
+      expect((await rec(d, (r.body as Body).id))!.worker).toBe(w1);
+    }
+    expect(await refused(create(d, `default@${H0}`))).toMatchObject({
+      code: 'host_unavailable',
+      migrating: true,
+    });
+  });
+});
+
+describe('the wanted `migrate` entry (plan 5, D8)', () => {
+  it("lists the target's worker, build and epoch on the host's answer only; the version moves with it", async () => {
+    const { d, w0 } = await world();
+    const before = await wanted(d, 'host-a');
+    expect(before).not.toHaveProperty('migrate');
+    await start(d, { worker: OLD, graceSeconds: 30 });
+    const w = await wanted(d, 'host-a');
+    expect(w.migrate).toEqual([
+      {
+        worker: OLD,
+        toWorker: w0,
+        toBuild: H0,
+        ownerEpoch: 0,
+        graceSeconds: 30,
+        since: NOW_S,
+        undo: false,
+      },
+    ]);
+    expect(wantedVersion(w)).not.toBe(wantedVersion(before));
+    // The old worker is in no other list.
+    for (const k of ['run', 'stop', 'remove', 'drain', 'preempt'])
+      expect(JSON.stringify(w[k] ?? [])).not.toContain(`"${OLD}"`);
+    expect(await wanted(d, 'host-b')).not.toHaveProperty('migrate');
+  });
+});
+
+describe("the agent's reports (plan 5, D8)", () => {
+  it('migrated: `moved`, then every record on the old worker rewritten (live, retained, pre-build), `done`; the 503 ends', async () => {
+    const { d, w0, w1 } = await world();
+    const s = await oldSandboxes(d);
+    const onTarget = await stored(d, { worker: w0, buildId: H0 });
+    const onW2 = await stored(d, { worker: OLD2, template: 'default-w2' });
+    await start(d, { worker: OLD });
+    expect((await report(d, { event: 'migrate_drained', worker: OLD })).body).toEqual({
+      recorded: 'migrate_drained',
+    });
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'draining', drainedAt: NOW_S });
+    const keys = [s.live, s.live2, s.retained, s.pre];
+    expect((await report(d, { event: 'migrated', worker: OLD, keys, openLeases: 1 })).body).toEqual(
+      { recorded: 'migrated' },
+    );
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'done', keys });
+    // A late `migrate_drained` changes nothing and is no 409 (which says: move the files back).
+    expect((await report(d, { event: 'migrate_drained', worker: OLD })).body).toEqual({
+      recorded: null,
+    });
+    for (const id of keys)
+      expect(await rec(d, id)).toMatchObject({ template: 'default', worker: w0, buildId: H0 });
+    expect((await rec(d, s.retained))!.deletedAt).toBe(NOW_S - 50);
+    expect(await rec(d, onTarget.id)).toEqual(onTarget);
+    expect(await rec(d, onW2.id)).toEqual(onW2);
+    expect(d.logLines.filter((l) => l.decision === 'migration_done')).toHaveLength(1);
+    // The 503 ended: the mint goes to the replica.
+    expect((await mint(d, s.live)).status).toBe(200);
+    // The entry is off the answer; a repeat of the report is answered as taken.
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+    expect((await report(d, { event: 'migrated', worker: OLD, keys })).body).toEqual({
+      recorded: null,
+    });
+    // A per-host template's records fold into `default` (ruling 2).
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [onW2.wsk] }, 'host-b');
+    expect(await rec(d, onW2.id)).toMatchObject({ template: 'default', worker: w1, buildId: H1 });
+  });
+
+  it('nothing is rewritten before `migrated`: draining and drained, the records name the old worker', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrate_drained', worker: OLD });
+    await wanted(d, 'host-a');
+    for (const id of [s.live, s.live2, s.retained, s.pre])
+      expect((await rec(d, id))!.worker).toBe(OLD);
+  });
+
+  it('stale: the target moved meanwhile: 409 migration_refused stale, nothing rewritten, `failed`; the 503 ends', async () => {
+    const { d, owners } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+    expect(await refusal(report(d, { event: 'migrated', worker: OLD, keys: [s.live] }))).toBe(
+      'stale',
+    );
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'failed', reason: 'stale' });
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+    expect((await mint(d, s.live)).status).toBe(200);
+  });
+
+  it('host_silent: a `migrated` from a host not heard within HOST_SILENT_S fails closed, nothing rewritten', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    d.now = () => NOW_MS + 61_000;
+    expect(await refusal(report(d, { event: 'migrated', worker: OLD, keys: [s.live] }))).toBe(
+      'host_silent',
+    );
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'failed', reason: 'host_silent' });
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+  });
+
+  it('a report from another host, or of no migration: 404; migrated with bad keys: 400', async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD });
+    await expect(
+      report(d, { event: 'migrated', worker: OLD, keys: [] }, 'host-b'),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    await expect(report(d, { event: 'migrated', worker: OLD2, keys: [] })).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    await expect(
+      report(d, { event: 'migrated', worker: OLD, keys: ['a', 'a'] }),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(report(d, { event: 'migrated', worker: OLD })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect(d.migrations!.get(OLD)?.state).toBe('draining');
+  });
+
+  it('migrate_failed: `failed` with the reason; the old worker serves again; refused once `moved`', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await expect(report(d, { event: 'migrate_failed', worker: OLD })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect(
+      (await report(d, { event: 'migrate_failed', worker: OLD, reason: 'image_too_large' })).body,
+    ).toEqual({
+      recorded: 'migrate_failed',
+    });
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'failed', reason: 'image_too_large' });
+    expect(d.logLines.filter((l) => l.decision === 'migration_failed')).toHaveLength(1);
+    expect((await mint(d, s.live)).status).toBe(200);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+  });
+
+  it('a rewrite cut short (the store fails) stays `moved`, listed, and the next report finishes it', async () => {
+    const { d, w0 } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    const real = d.sandboxes!.rewriteWorker.bind(d.sandboxes!);
+    let calls = 0;
+    d.sandboxes!.rewriteWorker = async (...a) => {
+      if (++calls === 2) throw Object.assign(new Error('redis'), { code: 'redis_unavailable' });
+      return real(...a);
+    };
+    const keys = [s.live, s.live2, s.retained, s.pre];
+    await expect(report(d, { event: 'migrated', worker: OLD, keys })).rejects.toThrow();
+    expect(d.migrations!.get(OLD)?.state).toBe('moved');
+    // Still answered 503 for the records not yet rewritten.
+    const left = [];
+    for (const id of keys) if ((await rec(d, id))!.worker === OLD) left.push(id);
+    expect(left.length).toBeGreaterThan(0);
+    expect(await refused(mint(d, s.live2))).toMatchObject({ migrating: true });
+    expect((await wanted(d, 'host-a')).migrate).toHaveLength(1);
+    expect((await report(d, { event: 'migrated', worker: OLD, keys })).body).toEqual({
+      recorded: 'migrated',
+    });
+    expect(d.migrations!.get(OLD)?.state).toBe('done');
+    for (const id of keys) expect((await rec(d, id))!.worker).toBe(w0);
+  });
+
+  it('a control-plane restart with a `moved` migration resumes the rewrite at start', async () => {
+    const { d, dir, provenance, w0 } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    const m = d.migrations!.get(OLD)!;
+    // As a crash left it: `moved`, the keys stored, no record rewritten yet.
+    writeFileSync(
+      join(dir, 'migrations.json'),
+      JSON.stringify({ migrations: { [OLD]: { ...m, state: 'moved', keys: [s.live] } } }),
+    );
+    d.migrations = new MigrationStore({ dir, provenance });
+    await resumeMigrations(d);
+    expect(d.migrations.get(OLD)?.state).toBe('done');
+    for (const id of [s.live, s.live2, s.retained, s.pre])
+      expect((await rec(d, id))!.worker).toBe(w0);
+  });
+});
+
+describe('undo (plan 5, D10)', () => {
+  async function migrated() {
+    const r = await world();
+    const s = await oldSandboxes(r.d);
+    await start(r.d, { worker: OLD });
+    const keys = [s.live, s.live2, s.retained];
+    // `pre` had no workspace: not a key the agent moved, though its record was rewritten.
+    await report(r.d, { event: 'migrated', worker: OLD, keys });
+    return { ...r, s, keys };
+  }
+
+  it('only a done migration: 409 not_done otherwise; a non-admin 403; none 404', async () => {
+    const { d } = await world();
+    await expect(undo(d)).rejects.toMatchObject({ code: 'not_found' });
+    await start(d, { worker: OLD });
+    expect(await refusal(undo(d))).toBe('not_done');
+    await expect(undo(d, OLD, alice)).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('lists `migrate` with undo and the keys; 503s only the moved keys; `migrated {undo}` rewrites exactly those back; `undone`', async () => {
+    const { d, w0, s, keys } = await migrated();
+    // Created on the replica since.
+    const since = await stored(d, { worker: w0, buildId: H0 });
+    d.now = () => NOW_MS + 10_000;
+    await inventory(d, 'host-a', { holds: [H0, H1], running: [w0] });
+    const r = await undo(d);
+    expect((r.body as Body).migration).toMatchObject({ state: 'undoing', since: NOW_S + 10 });
+    expect(d.logLines.filter((l) => l.decision === 'migration_undo_started')).toHaveLength(1);
+    expect((await wanted(d, 'host-a')).migrate).toEqual([
+      {
+        worker: OLD,
+        toWorker: w0,
+        toBuild: H0,
+        ownerEpoch: 0,
+        graceSeconds: 60,
+        since: NOW_S + 10,
+        undo: true,
+        keys,
+      },
+    ]);
+    expect(await refused(mint(d, s.live))).toMatchObject({ migrating: true });
+    expect((await mint(d, since.id)).status).toBe(200);
+    expect((await mint(d, s.pre)).status).toBe(200);
+    expect(
+      (await report(d, { event: 'migrated', worker: OLD, undo: true, keys: [] })).body,
+    ).toEqual({ recorded: 'migrated' });
+    expect(d.migrations!.get(OLD)?.state).toBe('undone');
+    for (const id of keys)
+      expect(await rec(d, id)).toMatchObject({
+        template: 'default',
+        worker: OLD,
+        buildId: importedBuildId(OLD),
+      });
+    expect((await rec(d, since.id))!.worker).toBe(w0);
+    expect((await rec(d, s.pre))!.worker).toBe(w0);
+    expect((await mint(d, s.live)).status).toBe(200);
+    expect(d.logLines.filter((l) => l.decision === 'migration_undone')).toHaveLength(1);
+    // Undone: migrated again by a new start.
+    await inventory(d, 'host-a', { holds: [H0, H1], running: [OLD, w0] });
+    await start(d, { worker: OLD });
+    expect(d.migrations!.get(OLD)?.state).toBe('draining');
+  });
+
+  it("an undo's migrate_failed: `done` again with the reason, records untouched", async () => {
+    const { d, w0, keys } = await migrated();
+    await undo(d);
+    await report(d, { event: 'migrate_failed', worker: OLD, undo: true, reason: 'drain' });
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'done', reason: 'drain' });
+    for (const id of keys) expect((await rec(d, id))!.worker).toBe(w0);
+  });
+
+  it('stale at the undo: the target no longer owned by the host', async () => {
+    const { d, owners } = await migrated();
+    expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+    expect(await refusal(undo(d))).toBe('stale');
+  });
+});

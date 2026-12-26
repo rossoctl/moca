@@ -106,6 +106,8 @@ import { MEMBER_HANDLERS } from './member-handlers.js';
 import { FAILOVER_VIEW_HANDLERS } from './failover-view.js';
 import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
 import type { HostLimitsStore } from './host-limits.js';
+import { MIGRATION_HANDLERS } from './migration-handlers.js';
+import type { MigrationStore } from './migrations.js';
 import type { MembersStore } from './members.js';
 import { EGRESS_HANDLERS } from './egress-handlers.js';
 import { TURN_HANDLERS } from './turn-handlers.js';
@@ -475,6 +477,11 @@ export interface CpDeps {
    * `provenance`: absent without SH_PROVENANCE_DIR, and then each host uses its own limits.
    */
   hostLimits?: HostLimitsStore;
+  /**
+   * The declared workers' migrations to store builds (host failover plan 5 D8, migrations.ts),
+   * opened with `provenance`: absent without SH_PROVENANCE_DIR, and then nothing is migrated.
+   */
+  migrations?: MigrationStore;
   /**
    * Enrollment and roles through the API, opened with `provenance`: absent without
    * SH_PROVENANCE_DIR, when roles and enrollment come from the settings alone, as before.
@@ -2019,6 +2026,7 @@ export const HANDLERS: Record<string, Handler> = {
   ...HOST_HANDLERS,
   ...MEMBER_HANDLERS,
   ...HOST_LIMITS_HANDLERS,
+  ...MIGRATION_HANDLERS,
   ...FAILOVER_VIEW_HANDLERS,
   ...EGRESS_HANDLERS,
   ...TURN_HANDLERS,

@@ -27,6 +27,8 @@ import {
 } from '../src/host-fence.js';
 import { MemoryBuildOwners } from '../src/build-owner.js';
 import { DRAIN_FAILED_MAX } from '../src/host-handlers.js';
+import { MIGRATION_REFUSALS } from '../src/migration-handlers.js';
+import { MIGRATION_OVERDUE, MIGRATION_STATES } from '../src/migrations.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -366,7 +368,10 @@ describe('§9.3 test 3 — contract drift', () => {
     const d = doc();
     const sorted = [...HOST_UNAVAILABLE_STUCK].sort();
     expect(sorted).toEqual([...FAILOVER_REFUSALS, 'drain_overdue'].sort());
-    expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(sorted);
+    // The error body's also has a migration's (1.68.0), which no build's takeover ever reads.
+    expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(
+      [...HOST_UNAVAILABLE_STUCK, MIGRATION_OVERDUE].sort(),
+    );
     expect([...d.components.schemas.TemplateBuild.properties.takeoverStuck.enum].sort()).toEqual(
       sorted,
     );
@@ -426,6 +431,41 @@ describe('§9.3 test 3 — contract drift', () => {
     expect([...refused.properties.reason.enum].sort()).toEqual([...RELEASE_REFUSALS].sort());
     const ok = report.responses['200'].content['application/json'].schema.properties;
     expect(Object.keys(ok).sort()).toEqual(['moved', 'ownerEpoch', 'recorded']);
+  });
+
+  it("documents a migration's routes, wanted entry, reports, 503 `migrating` and EXACTLY its refusals (1.68.0)", () => {
+    const d = doc();
+    expect(d.components.schemas.Error.properties.migrating).toMatchObject({ type: 'boolean' });
+    expect(d.components.schemas.Error.properties.migrating.description).toMatch(/^1\.68\.0/);
+    const inv =
+      d.paths['/v1/hosts/{host}/inventory'].post.requestBody.content['application/json'].schema;
+    expect(inv.properties.limits.properties.migrate.type).toBe('boolean');
+    const wanted =
+      d.paths['/v1/hosts/{host}/wanted'].get.responses['200'].content['application/json'].schema;
+    expect(wanted.properties.migrate.items.required.sort()).toEqual(
+      ['graceSeconds', 'ownerEpoch', 'since', 'toBuild', 'toWorker', 'undo', 'worker'].sort(),
+    );
+    const report = d.paths['/v1/hosts/{host}/workers/report'].post;
+    const body = report.requestBody.content['application/json'].schema;
+    expect(body.properties.event.enum).toEqual(
+      expect.arrayContaining(['migrate_drained', 'migrated', 'migrate_failed']),
+    );
+    expect(body.properties.keys.type).toBe('array');
+    expect(body.properties.worker.type).toBe('string');
+    const m = d.components.schemas.Migration;
+    expect([...m.properties.state.enum].sort()).toEqual([...MIGRATION_STATES].sort());
+    expect([...d.components.schemas.MigrationRefusal.enum].sort()).toEqual(
+      [...MIGRATION_REFUSALS].sort(),
+    );
+    for (const [path, method] of [
+      ['/v1/admin/migrations', 'post'],
+      ['/v1/admin/migrations/{worker}/undo', 'post'],
+    ] as const)
+      expect(
+        d.paths[path][method].responses['409'].content['application/json'].schema.allOf[1]
+          .properties.reason.$ref,
+      ).toBe('#/components/schemas/MigrationRefusal');
+    expect(MIGRATION_OVERDUE).toBe('migration_overdue');
   });
 
   it('documents EXACTLY the error codes the taxonomy can emit -- no more, no fewer', () => {

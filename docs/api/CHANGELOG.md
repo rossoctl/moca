@@ -49,6 +49,19 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   restarts, for the owner and epoch asked of, and dropped once the record moves (audited
   `build_move_cleared`). `DELETE` cancels it (the worker's drain undone).
 - `moves` and `replicaSets` (with `coLocated`) in `GET /v1/admin/failover`.
+- A declared template's worker migrated to a store build (plan 5 D8, D10): `POST
+/v1/admin/migrations` (`{worker, to?, host?, graceSeconds?}`), `GET /v1/admin/migrations` and
+  `POST /v1/admin/migrations/{worker}/undo`, any admin or the installer bearer; kept in
+  `migrations.json` across restarts, each change a `migration` provenance record (a new record
+  kind) on the old template's stream. Refusals are `409 migration_refused` with a `reason`
+  (`MigrationRefusal`). While one is open, every mint, create and activation on the old worker
+  (and a create on the target) answers `503 host_unavailable` with `migrating: true` and `until`
+  (Retry-After 5; past it `stuck: migration_overdue`), whatever SH_FAILOVER says. The host's
+  inventory says `limits.migrate`; its wanted answer lists `migrate`; its agent reports
+  `migrate_drained`, `migrated` (`worker`, `keys`, `openLeases`, `undo`) and `migrate_failed` on
+  `POST /v1/hosts/{host}/workers/report`, whose `buildId` is no longer required for those. The
+  records that name the old worker are rewritten to the target only after `migrated`; an undo
+  rewrites back exactly the keys it moved.
 
 ## 1.67.0
 

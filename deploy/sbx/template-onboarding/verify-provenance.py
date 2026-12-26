@@ -48,7 +48,7 @@ EXPORT_SCHEMA = "moca-provenance-export/1"
 RECORD_SCHEMA = "moca-provenance-record/1"
 KINDS = {"policy", "create", "gate", "build", "check", "activate", "deactivate", "tag", "visibility",
          "promote", "owner", "retire", "reject", "use", "sandbox", "session", "member", "role",
-         "host"}
+         "host", "migration"}
 MEMBER_KINDS = {"member", "role"}  # the members stream's kinds, and the only ones it holds
 HOSTS_KINDS = {"host"}  # the hosts stream's kinds (an admin's host-limit narrowing), and the only ones it holds
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")

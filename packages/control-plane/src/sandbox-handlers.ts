@@ -84,6 +84,7 @@ import {
   isoOfMs,
   type FailoverState,
 } from './failover.js';
+import { MIGRATE_CLOSE_S, MIGRATE_RETRY_S, MIGRATION_OVERDUE } from './migrations.js';
 import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
@@ -1248,7 +1249,8 @@ export async function chooseForUse(deps: CpDeps, t: ForUse, key: string): Promis
  *    refuses it: that host may be dead, so it never answers before a drain's move;
  * 5. it reads `unavailable`: its worker won't start (goneOf's template_unavailable), its pin does
  *    not hold it, or no room is left for it (template_not_active with no start coming).
- * Task 8 adds an open migration's target that is not done.
+ * An open migration's target (draining, moved or undoing: not done) ranks 2, with a drain (plan 5
+ * Task 8, ruling N1): a create on it answers 503 migrating.
  */
 function replicaRefusal(
   deps: CpDeps,
@@ -1256,6 +1258,9 @@ function replicaRefusal(
   readiness: string,
   facts: ReadinessFacts,
 ): number {
+  // An open migration's target (plan 5 N1): its worker is taking an old worker's keys (or giving
+  // them back), and a create on it answers 503 migrating, as a drain's would: ranked with a drain.
+  if (deps.migrations?.isTarget(b.buildId) === true) return 2;
   const failover = deps.config.failover === true;
   const state = failover ? deps.failover?.state(b.buildId) : undefined;
   if (state?.kind === 'drain') return 2;
@@ -2213,6 +2218,13 @@ async function activate(ctx: RequestCtx, deps: CpDeps) {
       { readiness: 'unavailable' },
     );
   }
+  // Its worker being migrated (plan 5 D8): 503 migrating first, an imported build's included.
+  const migrating = migrationRefusal(deps, {
+    template: d0.id,
+    worker: target.worker,
+    buildId: target.buildId,
+  });
+  if (migrating) throw migrating;
   if (!hostManaged(target)) throw deploymentRun(d0.id);
   // A build orphaned on a lost host takes no lease: it would point placement at the lost pin
   // (orphanRefusal, host failover §6.4). Not a hot path: the record is read whatever presence says.
@@ -3212,6 +3224,46 @@ function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs
 }
 
 /**
+ * `503 host_unavailable` with `migrating: true` (plan 5 D8, D10), or null: a sandbox record (`wsk`
+ * given) on a worker being migrated, or whose key a migration's undo moves back; a build (a create,
+ * an activation) whose worker is being migrated, or an open migration's target. From the migrations
+ * store's memory alone (refusalFor): no Redis read, so it answers before any outage would, and
+ * whatever SH_FAILOVER says (a migration needs worker tokens, not failover). Due by `until`, its
+ * since + grace + MIGRATE_CLOSE_S, Retry-After MIGRATE_RETRY_S; past it, also `stuck:
+ * migration_overdue` and the stuck builds' Retry-After, as drainRefusal does.
+ */
+export function migrationRefusal(
+  deps: CpDeps,
+  x: { template: string; worker: string; wsk?: string; buildId?: string },
+): CpError | null {
+  const m = deps.migrations?.refusalFor(x);
+  if (!m) return null;
+  const until = m.since + m.graceSeconds + MIGRATE_CLOSE_S;
+  const back = m.state === 'undoing';
+  const head = back
+    ? `template '${x.template}': its workspace is being moved back from ${m.to.worker} to ${m.worker}`
+    : x.worker === m.worker
+      ? `template '${x.template}': its worker ${m.worker} is being migrated to ${m.to.template}'s build ${m.to.buildId}`
+      : `template '${x.template}' build ${m.to.buildId} is taking over ${m.worker}'s sandboxes`;
+  const body = { readiness: 'unavailable', reason: 'host_unavailable', migrating: true, until };
+  if (seconds(deps) > until)
+    return new CpError(
+      'host_unavailable',
+      `${head}; the move, due at ${isoOfMs(until * 1000)}, is overdue: retry after the wait`,
+      undefined,
+      { ...body, stuck: MIGRATION_OVERDUE },
+      FIRST_USE_RETRY_S,
+    );
+  return new CpError(
+    'host_unavailable',
+    `${head}; it serves again by ${isoOfMs(until * 1000)}: retry after the wait`,
+    undefined,
+    body,
+    MIGRATE_RETRY_S,
+  );
+}
+
+/**
  * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
  * build is host-managed and whose worker is not attached, or is asked to make room for a
  * system-wide build (unattachedBuild), and which
@@ -3311,6 +3363,15 @@ export async function requireActive(
   activate: boolean,
   mayActivate = true,
 ): Promise<void> {
+  // A build whose worker is being migrated, or an open migration's target: 503 migrating first,
+  // from memory, before any other gate (an imported build's included) and whatever SH_FAILOVER
+  // says (plan 5 D8).
+  const migrating = migrationRefusal(deps, {
+    template: t.doc.id,
+    worker: t.build.worker,
+    buildId: t.build.buildId,
+  });
+  if (migrating) throw migrating;
   if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return;
   // A build imported from SH_SANDBOX_TEMPLATES is the deployment's to run, never a host's: no gate,
   // as on a deployment without host agents.
@@ -4769,6 +4830,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     if (hintOnly && activity)
       throw new CpError('invalid_request', 'a lease-hint token is never activity');
     requireLive(read, now);
+    // The sandbox's worker is being migrated (plan 5 D8), or its key moved back: 503 migrating,
+    // from memory, before any other check and whatever SH_FAILOVER says. Every mint, activity or
+    // not: a token would name a worker that is stopping, or a workspace that is moving.
+    const migrating = migrationRefusal(deps, read);
+    if (migrating) throw migrating;
     // The sandbox's build when its worker is not attached (null: attached, or not gated).
     const t = await unattachedBuild(deps, read);
     // An activity mint on a build orphaned on a lost host: 503 host_unavailable first, attached by

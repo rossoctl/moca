@@ -5,6 +5,8 @@ import {
   type CreateOutcome,
   type DeleteOutcome,
   type DismissResult,
+  type RewriteOutcome,
+  type WorkerTarget,
   type IdempotencyClaimResult,
   type SandboxLimits,
   type SandboxModeName,
@@ -153,6 +155,17 @@ if redis.call('HGET', KEYS[5], 'sealed') ~= '1' then
   if cur and tonumber(cur) < new + ret then redis.call('ZADD', KEYS[6], new + ret, ARGV[4]) end
 end
 return redis.call('HGETALL', KEYS[1])
+`;
+
+// KEYS: rec. ARGV: old worker, template, worker, buildId.
+// A migration's rewrite (host failover plan 5, D8): only while the record names the old worker, so
+// a record some other step moved since is left, and a second run changes nothing. No other field,
+// no TTL and no index is touched.
+const REWRITE_WORKER = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
+if redis.call('HGET', KEYS[1], 'worker') ~= ARGV[1] then return 'skipped' end
+redis.call('HSET', KEYS[1], 'template', ARGV[2], 'worker', ARGV[3], 'buildId', ARGV[4])
+return 'rewritten'
 `;
 
 // KEYS: rec. ARGV: now.
@@ -448,6 +461,16 @@ export class RedisSandboxStore implements SandboxStore {
         arguments: [],
       });
     });
+  }
+
+  rewriteWorker(id: string, from: { worker: string }, to: WorkerTarget): Promise<RewriteOutcome> {
+    return this.guard(
+      async () =>
+        (await this.redis.eval(REWRITE_WORKER, {
+          keys: [this.recKey(id)],
+          arguments: [from.worker, to.template, to.worker, to.buildId],
+        })) as RewriteOutcome,
+    );
   }
 
   markReleased(id: string, nowS: number): Promise<boolean> {

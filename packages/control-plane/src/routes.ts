@@ -749,6 +749,34 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'deleteBuildMove',
   },
+  // A declared worker's migration to a store build (host failover plan 5 D8, D10), its list and its
+  // undo. 'admin' as the move routes, so the installer bearer reads and acts while the identity
+  // provider is down.
+  {
+    method: 'POST',
+    path: '/v1/admin/migrations',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'startMigration',
+  },
+  {
+    method: 'GET',
+    path: '/v1/admin/migrations',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'listMigrations',
+  },
+  {
+    method: 'POST',
+    path: '/v1/admin/migrations/{worker}/undo',
+    auth: 'admin',
+    sessionScoped: false,
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'undoMigration',
+  },
   {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
     // checks inside the handler still bound what any caller may write.

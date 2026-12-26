@@ -87,6 +87,10 @@ describe('the route table', () => {
         // One build's move (host failover plan 5 D7).
         'PUT /v1/admin/builds/{build}/move',
         'DELETE /v1/admin/builds/{build}/move',
+        // A declared worker's migration (host failover plan 5 D8).
+        'POST /v1/admin/migrations',
+        'GET /v1/admin/migrations',
+        'POST /v1/admin/migrations/{worker}/undo',
         'PUT /v1/policy',
         'POST /v1/policy/dry-run',
         'GET /v1/quota',
@@ -209,6 +213,11 @@ describe('the route table', () => {
       // One build's move (plan 5 D7): cancelled while the identity provider is down, too.
       ['PUT /v1/admin/builds/{build}/move', 'admin'],
       ['DELETE /v1/admin/builds/{build}/move', 'admin'],
+      // A declared worker's migration (plan 5 D8): read and undone while the identity provider is
+      // down, too.
+      ['POST /v1/admin/migrations', 'admin'],
+      ['GET /v1/admin/migrations', 'admin'],
+      ['POST /v1/admin/migrations/{worker}/undo', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

@@ -61,6 +61,9 @@ export const RECORD_KINDS = [
   // Host limits the control plane may narrow (#1210), on the `hosts` stream only: one host's
   // narrowing set, changed or cleared ({host, limits, before}).
   'host',
+  // A declared worker's migration to a store build (host failover plan 5, D8), on the old
+  // template's stream: its state and what changed (migrations.ts).
+  'migration',
 ] as const;
 export type RecordKind = (typeof RECORD_KINDS)[number];
 
