@@ -43,7 +43,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   since, and its `released` report (accepted for a moved build where it required a draining host)
   moves the record to `to` when that is a target then, else to the best target; audited
   `build_moved` with `cause: move`. Every drain hold applies; one that applies now, or a `to` that
-  is no target, refuses it `409 move_refused` with its `reason`. Kept in `hosts.json` across
+  is no target, or one that differs from another request on the same worker (`to_conflict`),
+  refuses it `409 move_refused` with its `reason`. Asked again after the agent's `drain_failed`,
+  a request is renewed with a fresh `since`, so the drain is tried again. Kept in `hosts.json` across
   restarts, for the owner and epoch asked of, and dropped once the record moves (audited
   `build_move_cleared`). `DELETE` cancels it (the worker's drain undone).
 - `moves` and `replicaSets` (with `coLocated`) in `GET /v1/admin/failover`.

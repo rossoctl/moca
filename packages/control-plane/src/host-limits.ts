@@ -432,8 +432,10 @@ export class HostLimitsStore {
    * serialized, as changeDrain does: `check` sees the request under the lock and may throw,
    * `applied` gets the stored one once written (the host registry's copy), and an unchanged request
    * writes nothing and answers record null. An edit of a request for the same ownership keeps its
-   * `since`, as a drain's edit does: the worker was asked from then. A record on the `hosts` stream
-   * per change, before the file is replaced.
+   * `since`, as a drain's edit does: the worker was asked from then. `renew`: written even when
+   * unchanged, with a fresh `since` (a request asked again after the agent's drain_failed, so the
+   * agent sees a new drain and tries again; review S1). A record on the `hosts` stream per change,
+   * before the file is replaced.
    */
   changeMove(
     buildId: string,
@@ -442,11 +444,13 @@ export class HostLimitsStore {
     nowS: number,
     check: (before: BuildMoveRecord | undefined) => void = () => undefined,
     applied: (now: BuildMoveRecord | undefined) => void = () => undefined,
+    renew = false,
   ): Promise<{ record: string | null; move: BuildMoveRecord | undefined }> {
     return this.serial(async () => {
       const before = this.move(buildId);
       check(before);
       const same = (b: BuildMoveRecord) =>
+        !renew &&
         move !== undefined &&
         b.host === move.host &&
         b.epoch === move.epoch &&
@@ -455,7 +459,8 @@ export class HostLimitsStore {
         return { record: null, move: before };
       const doc = structuredClone(this.doc);
       const moves = { ...(doc.moves ?? {}) };
-      const kept = before && move && before.host === move.host && before.epoch === move.epoch;
+      const kept =
+        !renew && before && move && before.host === move.host && before.epoch === move.epoch;
       const next: BuildMoveRecord | undefined = move
         ? {
             ...moveOf(move),

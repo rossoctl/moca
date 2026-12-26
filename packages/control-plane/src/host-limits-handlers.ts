@@ -239,8 +239,9 @@ async function moveInputs(deps: CpDeps): Promise<{
  * An admin's move of one build (plan 5 D7): checked as the wanted answer would decide it
  * (moveCheck), then stored (hosts.json, so a restart keeps it) for the owner and epoch it was asked
  * of. The owner's next wanted answer lists the build's worker in `drain`; its `released` moves it.
- * A request asked again for the same ownership keeps its `since`; any request clears the agent's
- * earlier drain failures of the worker's builds, so it is tried afresh.
+ * A request asked again for the same ownership keeps its `since`, unless the agent reported a
+ * drain failure for the worker: then it is written again with a fresh `since`, with every live
+ * request of the worker, and the failures are cleared, so the agent tries afresh (review S1).
  */
 async function putMove(
   ctx: RequestCtx,
@@ -256,23 +257,44 @@ async function putMove(
   const { b } = found;
   const { owners, hosts } = await moveInputs(deps);
   const nowMs = deps.now();
-  const before = s.move(b.buildId);
   const o = owners.get(b.buildId);
-  // An edit of the same ownership's request keeps its since: the worker was asked from then.
-  const since =
-    before && o && before.host === o.host && before.epoch === o.epoch
-      ? before.since
-      : seconds(deps);
+  // The agent reported a drain failure for the worker (any build of it): the request, identical
+  // or not, is renewed with a fresh since, every live request of the worker with it, so the agent
+  // sees a new drain and tries again (review S1).
+  const unitIds = docs.flatMap((d) =>
+    d.builds.filter((x) => x.worker === b.worker).map((x) => x.buildId),
+  );
+  const failedHere = o ? deps.hosts?.get(o.host)?.drainFailed : undefined;
+  const renew = unitIds.some((id) => failedHere?.[id] !== undefined);
   const c = moveCheck(
     deps,
     b,
-    { ...(move.to !== undefined ? { to: move.to } : {}), graceS: move.graceSeconds, since },
+    // The check reads no since (only the release it would list carries one): the store keeps or
+    // renews the stored one (changeMove).
+    {
+      ...(move.to !== undefined ? { to: move.to } : {}),
+      graceS: move.graceSeconds,
+      since: seconds(deps),
+    },
     { owners, hosts, docs, live: hostLives(deps), nowMs },
   );
   if ('refused' in c)
     throw new CpError('move_refused', `build ${b.buildId} not moved: ${c.why}`, undefined, {
       reason: c.refused,
     });
+  // The worker's other live requests (a plain build sharing it): the unit moves to one target, so
+  // a request naming another `to` than theirs is refused rather than left to the order of asking.
+  const others = [...(deps.hosts?.moves(c.host) ?? [])].filter(
+    ([id, m]) => id !== b.buildId && c.unit.includes(id) && owners.get(id)?.epoch === m.epoch,
+  );
+  const clash = others.find(([, m]) => m.to !== move.to);
+  if (clash)
+    throw new CpError(
+      'move_refused',
+      `build ${b.buildId} not moved: ${clash[0]}, which shares its worker, is asked to ${clash[1].to ?? 'the best target'}`,
+      undefined,
+      { reason: 'to_conflict' },
+    );
   const { record, move: stored } = await s.changeMove(
     b.buildId,
     { ...move, host: c.host, epoch: c.epoch },
@@ -280,7 +302,19 @@ async function putMove(
     seconds(deps),
     undefined,
     (next) => deps.hosts?.setMove(b.buildId, next),
+    renew,
   );
+  if (renew)
+    for (const [id, m] of others)
+      await s.changeMove(
+        id,
+        { ...moveOf(m), host: m.host, epoch: m.epoch },
+        p.sub,
+        seconds(deps),
+        undefined,
+        (next) => deps.hosts?.setMove(id, next),
+        true,
+      );
   if (record) {
     // A new request is tried afresh: no earlier drain failure of its worker holds it.
     deps.hosts?.forgetDrainFailed(c.host, c.unit);
@@ -318,6 +352,12 @@ async function deleteMove(
     const unit = docs.flatMap((d) =>
       d.builds.filter((x) => worker !== undefined && x.worker === worker).map((x) => x.buildId),
     );
+    // Another request still moves the worker (a plain build sharing it, review S2): the unit's
+    // state is that request's, and stays. Only the last request's cancel ends it.
+    if ([...(deps.hosts?.moves(before.host).keys() ?? [])].some((id) => unit.includes(id))) {
+      deps.wantedWake?.fire();
+      return { status: 200, body: { move: null, record } };
+    }
     for (const id of new Set([buildId, ...unit])) {
       // Its 503 draining ends now, not at the sweep's next tick; the next answer puts it in `run`.
       const st = deps.failover?.state(id);

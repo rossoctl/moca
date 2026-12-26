@@ -10,6 +10,7 @@ import {
   orphanDecisions,
   orphanPlan,
   siblingsOwned,
+  spentMoves,
   startFailoverSweep,
   sweepFailover,
   targetOf,
@@ -2485,6 +2486,8 @@ describe('drainDecisions: a one-build move on a host that does not drain (plan 5
   const FENCED = workerIdOf('t1', HANDLE);
   const OTHER = `sha256:${'b'.repeat(64)}`;
   const OTHER_HANDLE = `b-${'2'.repeat(26)}`;
+  /** A handle naming BUILD's worker: its first 12 hex agree. */
+  const TWIN = `b-${'1'.repeat(12)}${'2'.repeat(14)}`;
   const MOVE = { graceS: 30, since: NOW_S - 5 };
   /** t1 with BUILD (and OTHER, its own worker), both owned by host-a and held there; b and c copies. */
   function docs(): TemplateDoc[] {
@@ -2585,6 +2588,45 @@ describe('drainDecisions: a one-build move on a host that does not drain (plan 5
     const ds = drainDecisions(mIn(new Map([[BUILD, MOVE]]), { drain: true }));
     expect(ds.map((d) => d.buildId).sort()).toEqual([BUILD, OTHER].sort());
     expect(ds.every((d) => d.kind === 'release' && d.graceS === 120)).toBe(true);
+  });
+
+  it("on a shared worker, the earliest request decides the unit's grace, since and `to`; equal, the first by id (review R10)", () => {
+    const i = mIn(
+      new Map([
+        [BUILD, { graceS: 30, since: NOW_S - 1, to: 'host-c' }],
+        [OTHER, { graceS: 90, since: NOW_S - 9 }],
+      ]),
+    );
+    Object.assign(i.docs[0]!.builds[1]!, { worker: FENCED, handle: TWIN });
+    expect(
+      drainDecisions(i).map((d) => (d.kind === 'release' ? [d.graceS, d.since, d.to] : d.reason)),
+    ).toEqual([
+      [90, NOW_S - 9, 'host-b'],
+      [90, NOW_S - 9, 'host-b'],
+    ]);
+    // Asked at the same second: BUILD (the smaller id) decides.
+    const j = mIn(
+      new Map([
+        [BUILD, { graceS: 30, since: NOW_S - 1, to: 'host-c' }],
+        [OTHER, { graceS: 90, since: NOW_S - 1 }],
+      ]),
+    );
+    Object.assign(j.docs[0]!.builds[1]!, { worker: FENCED, handle: TWIN });
+    expect(BUILD < OTHER).toBe(true);
+    expect(
+      drainDecisions(j).map((d) => (d.kind === 'release' ? [d.graceS, d.to] : d.reason)),
+    ).toEqual([
+      [30, 'host-c'],
+      [30, 'host-c'],
+    ]);
+  });
+
+  it('spentMoves: a request whose record does not parse is not spent (review R6)', () => {
+    const hosts = new HostRegistry();
+    hosts.setMove(BUILD, { graceSeconds: 60, host: 'host-a', epoch: 3, by: 'a', since: NOW_S });
+    const d = makeDeps({ hosts });
+    expect(spentMoves(d, new Map(), [BUILD], docs())).toEqual(new Map());
+    expect(spentMoves(d, new Map(), [], docs())).toEqual(new Map([[BUILD, 'owner_changed']]));
   });
 
   it('two moved replicas of one set on one host go to two hosts (in-pass counting, D4)', () => {

@@ -5136,9 +5136,13 @@ paths:
         takeover), it is spent and dropped, audited `build_move_cleared`. A host drained after the
         request decides the build by its drain. Audited `build_move_set`; the move itself
         `build_moved` with `cause: move`. The same request again writes nothing and answers
-        `record: null`; asked again for the same ownership it keeps its `since`, and any request
-        clears the agent's earlier `drain_failed` for the worker. Restores a replica set's spread
-        (`coLocated`). Any admin, or the installer bearer.
+        `record: null`, and asked again for the same ownership it keeps its `since`, unless the
+        agent reported `drain_failed` for the worker: then the request, identical or not, is
+        written again with a fresh `since` (with every other request on the worker), and the
+        failure is cleared, so the agent tries the drain again. A plain build may share its worker
+        with another; the worker moves as one unit to one target, so a second request on it must
+        name the same `to` (else `to_conflict`), and the earliest request's grace and since apply.
+        Restores a replica set's spread (`coLocated`). Any admin, or the installer bearer.
       security: [{ sessionToken: [] }, { installerToken: [] }]
       requestBody:
         required: false
@@ -5188,8 +5192,10 @@ paths:
           description: |
             `move_refused`, with `reason`: `not_host_managed` (an imported build), `no_owner` (no
             ownership record, or its owner does not hold it), `draining` (its owner drains: the
-            drain moves it), `host_silent` (its owner sent no inventory for 60 s: a crash takeover
-            has it), `to_not_target` (`to` is not a move target of its worker now), or a drain hold
+            drain moves it), `host_silent` (this control plane has heard no inventory from its owner
+            within the last 60 s, or none since it started: a silent owner's builds are left to the
+            crash path), `to_not_target` (`to` is not a move target of its worker now),
+            `to_conflict` (another request on the same worker names another `to`), or a drain hold
             (`failover_off`, `worker_tokens_off`, `static_worker`, `relay_unchecked`, `not_shared`,
             `agent_too_old`, `shared_root_not_ok`, `no_failover_target`,
             `target_shared_root_not_ok`, `worker_shared`, `no_common_target`)

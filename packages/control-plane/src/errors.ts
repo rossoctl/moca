@@ -158,7 +158,8 @@ const STATUS: Record<CpErrorCode, number> = {
   // `stale` and `missing`: the record is not the one the agent was asked to release; it forgets it.
   release_refused: 409,
   // 409: an admin's move of one build (host failover plan 5 D7) not asked; the body's `reason` says
-  // why (MOVE_REFUSALS: not_host_managed, no_owner, draining, host_silent, to_not_target, a hold).
+  // why (MOVE_REFUSALS: not_host_managed, no_owner, draining, host_silent, to_not_target,
+  // to_conflict, a hold).
   move_refused: 409,
   // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
   worker_tokens_off: 403,

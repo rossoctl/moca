@@ -848,6 +848,26 @@ describe('replica sets and one-build moves in the view (plan 5 D7)', () => {
     }
   });
 
+  it('`?host=` keeps the sets with a member that host owns (review R13)', async () => {
+    const { d } = await replicas({ apart: true });
+    expect((await failoverView(d, 'host-d')).replicaSets.map((r) => r.template)).toEqual(['tr']);
+    expect((await failoverView(d, 'host-b')).replicaSets.map((r) => r.template)).toEqual(['tr']);
+    expect((await failoverView(d, 'host-a')).replicaSets).toEqual([]);
+  });
+
+  it('coLocated counts owned members only: two with no record are not co-located (review R14)', async () => {
+    const { d, owners } = await replicas();
+    vi.spyOn(owners, 'all').mockImplementation(async () => {
+      const all = await MemoryBuildOwners.prototype.all.call(owners);
+      all.owners.delete(R0);
+      all.owners.delete(R1);
+      return all;
+    });
+    const v = await failoverView(d);
+    expect(v.replicaSets[0]!.members.map((m) => m.owner)).toEqual([null, null]);
+    expect(v.replicaSets[0]!.coLocated).toBe(false);
+  });
+
   it('lists a move with its hold (no target here: every other host is silent, draining or stale), and a spent one', async () => {
     const { d, hosts } = await replicas();
     hosts.setMove(R0, { host: 'host-b', epoch: 0, graceSeconds: 60, by: 'github:1', since: NOW_S });

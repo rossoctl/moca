@@ -912,7 +912,8 @@ export function drainDecisionsFor(
  * ownership, no failover); no ownership record, or an owner that does not hold it (`no_owner`); an
  * owner that drains (`draining`: its drain moves the build) or that this process has not heard
  * within HOST_SILENT_S (`host_silent`: a silent host's builds follow the crash path); a `to` that is
- * not a target of the build's worker (`to_not_target`); or any drain hold (DRAIN_HOLDS), as a
+ * not a target of the build's worker (`to_not_target`), or that differs from another live request's
+ * on the same worker, which moves as one unit to one target (`to_conflict`); or any drain hold (DRAIN_HOLDS), as a
  * draining host's build would be held now.
  */
 export const MOVE_REFUSALS = [
@@ -921,6 +922,7 @@ export const MOVE_REFUSALS = [
   'draining',
   'host_silent',
   'to_not_target',
+  'to_conflict',
   ...DRAIN_HOLDS,
 ] as const;
 export type MoveRefusal = (typeof MOVE_REFUSALS)[number];
@@ -1074,9 +1076,20 @@ async function dropSpentMoves(
   malformed: readonly string[],
   docs: readonly TemplateDoc[],
 ): Promise<void> {
+  let now: readonly TemplateDoc[] | undefined;
   for (const [id, cause] of spentMoves(deps, owners, malformed, docs)) {
     const m = deps.hosts!.move(id)!;
     try {
+      // Judged again on a fresh read (review S3): the tick's read can predate a request asked of
+      // the record as it is now (a move landed since), which is not spent.
+      if (cause === 'owner_changed') {
+        const o = await deps.buildOwners!.get(id);
+        if (o?.host === m.host && o.epoch === m.epoch) continue;
+      } else {
+        now ??= (await deps.templates?.list()) ?? [];
+        if (now.some((d) => d.builds.some((b) => b.buildId === id && b.status === 'registered')))
+          continue;
+      }
       await clearMove(deps, id, cause, 'control-plane', { host: m.host, epoch: m.epoch });
     } catch (e) {
       console.error(`move: build ${id}'s spent move request not cleared: ${errText(e)}`);
