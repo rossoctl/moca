@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rossoctl/moca/remote-worker/internal/shortdir"
+	"github.com/rossoctl/moca/remote-worker/internal/testwait"
 )
 
 // TestKillAllKillsAJailerMidRestore pins the self-fence's kill on the real launcher: a jailer
@@ -88,6 +89,15 @@ func TestKillAllKillsAJailerMidRestore(t *testing.T) {
 		t.Fatal("could not open the jailer's held FIFO")
 	}
 	defer func() { _ = f.Close() }()
+	// The jailer can write `started` before Restore, back from cmd.Start, records its group:
+	// a KillAll in that gap finds nothing to kill (Restore's add then refuses and kills it
+	// itself). Nothing announces the add, so this waits on the record.
+	live := lc.(*firecrackerLauncher).live
+	testwait.PollUntil(t, "Restore to record the jailer's group for KillAll", func() bool {
+		live.mu.Lock()
+		defer live.mu.Unlock()
+		return len(live.pids) == 1
+	})
 
 	if n := lc.(groupKiller).KillAll(); n != 1 {
 		t.Fatalf("KillAll = %d, want the one jailer mid-restore", n)
