@@ -131,7 +131,10 @@
 # SH_WORKSPACE_ROOT=$SBX_SHARED/workspaces/<id>, with SH_WORKSPACE_SHARED=1 (the worker's shared mode);
 # the jail (SH_CHROOT_BASE) and the snapshots (SH_SNAPSHOT_DIR) stay under the local SBX_SRV, so their
 # hardlinks keep working. It must be an existing directory, else the install is refused before
-# anything is written. Unset, the worker env is exactly as before.
+# anything is written. Unset, the worker env is exactly as before. Only a worker with a worker token
+# (--agent, the host agent's install) takes it: an operator's bundle carries a static SANDBOX_TOKEN,
+# and a worker in shared mode serves only after an epoch-checked attach, which a static token never
+# gets, so that install is refused (plan 5 D12): install it without SBX_SHARED, or as a store build.
 #
 # The shared root's start gate (host failover §6.7, plan 4b D8): a worker in shared mode also gets the
 # drop-in sbx-worker@<id>.service.d/shared.conf, `ExecCondition=/usr/bin/test -e /run/sbx/shared/ok`
@@ -186,7 +189,8 @@
 # sbx-host-agent-wanted.service and .timer) with this host's paths; the shared root's recovery
 # (host failover §6.7): shared-root.sh as $SBX_LIBEXEC_DIR/sbx-shared-root.sh and its two units,
 # sbx-shared-recover.path and .service, and the stopped-worker watch, sbx-shared-watch.service (plan 4c
-# D11); and $SBX_SRV/go and $SBX_SRV/home
+# D11); migrate-workspaces.sh as $SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh (the migration's move, plan
+# 5 D12); and $SBX_SRV/go and $SBX_SRV/home
 # (0700) for the unit's Go caches. It enables both timers and the recovery's path unit (which fires
 # only when a worker files a recovery request), enables and restarts the watch when host-agent.env
 # sets SBX_SHARED (and disables it when it does not), then runs the agent's check
@@ -1138,6 +1142,10 @@ validate_worker() {
   valid_id "$id" || die "SANDBOX_ID in $env is not a valid worker id"
   tok="$(env_value SANDBOX_TOKEN "$env")"
   [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || die "SANDBOX_TOKEN in $env is not 64 hex characters: copy the bundle again"
+  # A static relay token never gets an epoch-checked welcome, and a shared worker serves only after
+  # one (host failover spec §10 item 4; plan 5 D12): this worker would never serve.
+  [[ -z "$SBX_SHARED" ]] ||
+    die "SBX_SHARED is set and $env carries a static SANDBOX_TOKEN: a worker in shared mode serves only after an epoch-checked attach, which a static token never gets, so worker $id would never serve. Install it without SBX_SHARED (its workspaces on this host's own storage), or as a store build the host agent installs with a worker token (install-host.sh --agent)"
   check_worker_settings "$env"
   check_worker_target "$id" "$env"
   W_ID="$id" W_TOK="$tok" W_TOKEN_FILE='' W_DEFAULTS_SHA='' W_CA_SRC="$BUNDLE/relay-ca.crt"
@@ -1797,6 +1805,8 @@ install_host_agent() {
   record "host-agent $SBX_LIBEXEC_DIR/sbx-host-agent.sh"
   install -m 0755 "$SCRIPT_DIR/shared-root.sh" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
   record "host-agent $SBX_LIBEXEC_DIR/sbx-shared-root.sh"
+  install -m 0755 "$SCRIPT_DIR/migrate-workspaces.sh" "$SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh"
+  record "host-agent $SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh"
   # The start gate for the shared workers installed before it (an install without the script wrote
   # none): each worker the manifest lists whose env file's SH_WORKSPACE_SHARED is neither empty nor 0
   # (the agent's and --check's rule, the janitor's fail-safe one). The daemon-reload below loads it;

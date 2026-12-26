@@ -219,6 +219,9 @@ grep -qxF 'systemctl enable --now sbx-shared-recover.path' "$MOCK_LOG" || fail '
 for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
   grep -qxF "host-agent $f" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list $f"
 done
+# The migration's move script (host failover plan 5, D12), beside the agent that runs it.
+cmp -s "$SRC/deploy/sbx/migrate-workspaces.sh" "$SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh" && [[ "$(mode "$SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh")" == 755 ]] &&
+  grep -qxF "host-agent $SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh" "$SBX_ENV_DIR/manifest" || fail 'the move script was not installed 0755 and listed'
 # The stopped-worker watch (plan 4c D11): its unit, in the host's mount namespace, run from the
 # installed script with this host's env file, restarted always, in the manifest; not enabled while
 # host-agent.env sets no SBX_SHARED (this bundle's).
@@ -545,7 +548,7 @@ grep -qxF 'systemctl disable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 
 grep -qxF 'systemctl disable --now sbx-shared-watch.service' "$MOCK_LOG" || fail 'the watch was not disabled'
 for f in "$SBX_UNIT_DIR/sbx-shared-watch.service" "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.service" \
   "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" \
-  "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
+  "$SBX_UNIT_DIR/sbx-shared-recover.service" "$SBX_LIBEXEC_DIR/sbx-migrate-workspaces.sh"; do
   [[ ! -e "$f" ]] || fail "the uninstall left $f"
 done
 ! grep -q '^host-agent ' "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists host-agent files'
