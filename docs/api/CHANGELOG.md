@@ -88,6 +88,22 @@ design §6.5). Additive:
   `lease_ended(host_drained)`); one admitted after the drain began is refused `worker_stopping:`, as
   before, and retried after a fresh mint. A client that does not know `host_drained` shows its
   generic "guest restarted (host_drained, HH:MM)" line, which promises nothing about files.
+- `GET /v1/admin/failover[?host=H]` (an admin, or the installer bearer), the operator view: what
+  the failover sweep would decide now on the answering replica (`replica`), computed with its own
+  decision functions and writing nothing (no record, mark or lease). `failover`, `workerTokens`,
+  `sweep` (`startedAt`, `settled`), `fence` (`{ok, seconds, terms}` with each term's maximum, or
+  `{ok: false, reason}`); per host (`FailoverHost`) its last report and age, shared root, `lost`
+  (`silent`, `stale`, `unreachable`), its fence block with `complete` and the `missing` terms (a
+  host without the stopped-worker watch names `stopWatchS`), its `drain`, `drainCapable`, the
+  builds it `owned`, `orphaned` and `stuck`, and `staticWorkers` (workers with no ownership record,
+  which a drain leaves); per build (`FailoverBuild`) its owner, epoch, live marker, `relayCurrent`,
+  `orphanAt`, `state` (`owned`, `orphaned`, `stuck`, `draining`, `held`, `malformed`), the sweep's
+  `next` write (`mark`, `clear`, `move`), `until` and `waitRemainingS`, the target `to`, `stuck`
+  (`drain_overdue` for an overdue drain, with `overdue`), and a drain's `hold` with its
+  `holdDetail` and the agent's `drainFailed`. Malformed ownership and fence records are listed. A
+  failed Redis read is `503 redis_unavailable`. `mocactl sbx admin failover [--host H] [--json]`
+  prints it as two tables, every reason in words; `mocactl sbx admin drain HOST` (with `--grace S`
+  and `--reason TEXT`) and `mocactl sbx admin undrain HOST` call the drain routes.
 
 ## 1.66.0
 

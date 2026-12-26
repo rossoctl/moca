@@ -200,6 +200,76 @@ export interface SbxRuntimeRead {
 }
 
 /** `GET /v1/admin/settings`: the settings, with the policy's digest and record (null: no store). */
+/** A host's maintenance drain (host failover §6.5), as GET /v1/hosts and the drain routes answer it. */
+export interface SbxHostDrain {
+  graceSeconds: number;
+  reason?: string;
+  by: string;
+  since: number;
+}
+
+/** PUT/DELETE /v1/hosts/{host}/drain's answer: the host, with its drain, and the record written. */
+export interface SbxHostDrainChange {
+  id: string;
+  drain: SbxHostDrain | null;
+  record: string | null;
+}
+
+/** One host of the operator view (GET /v1/admin/failover, plan 4c D10). Times: epoch seconds. */
+export interface SbxFailoverHost {
+  id: string;
+  configured: boolean;
+  malformed: boolean;
+  reportedAt: number | null;
+  ageS: number | null;
+  shared: boolean;
+  sharedRoot: { state: string; since: number; reason?: string } | null;
+  fence: { terms: Record<string, unknown>; complete: boolean; missing: string[] } | null;
+  lost: string | null;
+  drain: SbxHostDrain | null;
+  drainCapable: boolean;
+  owned: number;
+  orphaned: number;
+  stuck: string[];
+  staticWorkers: number;
+}
+
+/** One build of the operator view: its owner, its state and why. */
+export interface SbxFailoverBuild {
+  buildId: string;
+  template: string | null;
+  worker: string | null;
+  owner: string | null;
+  epoch: number | null;
+  liveAt: number | null;
+  liveAgeS: number | null;
+  relayCurrent: boolean | null;
+  orphanAt: number | null;
+  state: string;
+  next: string | null;
+  until: number | null;
+  waitRemainingS: number | null;
+  to: string | null;
+  stuck: string | null;
+  overdue: boolean;
+  hold: string | null;
+  holdDetail: string | null;
+  drainFailed: { reason: string; at: number } | null;
+}
+
+export interface SbxFailoverView {
+  replica: string;
+  now: number;
+  failover: boolean;
+  workerTokens: boolean;
+  sweep: { startedAt: number; settled: boolean } | null;
+  fence:
+    { ok: true; seconds: number; terms: Record<string, unknown> } | { ok: false; reason: string };
+  hosts: SbxFailoverHost[];
+  builds: SbxFailoverBuild[];
+  malformed: { owners: string[]; hosts: string[] };
+}
+
 export interface SbxSettingsView {
   schema: string;
   /**
@@ -834,6 +904,25 @@ export class SandboxApiClient extends ControlPlaneClient {
   /** The settings the control plane runs with, their sources and writers (admins). */
   getAdminSettings(): Promise<SbxSettingsView> {
     return this.json('GET', '/v1/admin/settings');
+  }
+
+  /** The operator view of crash takeover and the drain, of every host or of `host` (admins). */
+  getFailoverView(host?: string): Promise<SbxFailoverView> {
+    const q = host === undefined ? '' : `?host=${encodeURIComponent(host)}`;
+    return this.json('GET', `/v1/admin/failover${q}`);
+  }
+
+  /** Drain a template host for maintenance (any admin). */
+  putHostDrain(
+    host: string,
+    body: { graceSeconds?: number; reason?: string },
+  ): Promise<SbxHostDrainChange> {
+    return this.json('PUT', `/v1/hosts/${encodeURIComponent(host)}/drain`, { body });
+  }
+
+  /** Undrain a template host (an admin named in the settings, or the installer bearer). */
+  deleteHostDrain(host: string): Promise<SbxHostDrainChange> {
+    return this.json('DELETE', `/v1/hosts/${encodeURIComponent(host)}/drain`);
   }
 
   /** Every enrolled subject, with its roles (enrollment and roles spec §4; admins). */

@@ -717,6 +717,17 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'getAdminSettings',
   },
+  // The operator view of crash takeover and the drain (host failover plan 4c D10, failover-view.ts):
+  // a read. 'admin', not 'api', so the installer bearer reads it while the identity provider is
+  // down, which is when an operator needs it.
+  {
+    method: 'GET',
+    path: '/v1/admin/failover',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'getFailoverView',
+  },
   {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
     // checks inside the handler still bound what any caller may write.

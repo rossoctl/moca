@@ -303,6 +303,29 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   { method: 'delete', path: '/v1/subjects/{subject}/roles/admin' },
   // `sbx admin settings`: the effective settings (admins).
   { method: 'get', path: '/v1/admin/settings', reads: ['schema', 'version', 'policy', 'settings'] },
+  // `sbx admin failover` (host failover plan 4c D10): the operator view (admins).
+  {
+    method: 'get',
+    path: '/v1/admin/failover',
+    reads: [
+      'replica',
+      'failover',
+      'workerTokens',
+      'sweep',
+      'fence',
+      'hosts',
+      'builds',
+      'malformed',
+    ],
+  },
+  // `sbx admin drain|undrain`: the host with its drain, and the record written.
+  {
+    method: 'put',
+    path: '/v1/hosts/{host}/drain',
+    reads: ['id', 'drain', 'record'],
+    sends: ['graceSeconds', 'reason'],
+  },
+  { method: 'delete', path: '/v1/hosts/{host}/drain', reads: ['id', 'drain', 'record'] },
 ];
 
 // The fields of each Sandbox and template `mocactl sbx list` / `templates list` print.
@@ -587,7 +610,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 40 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 43 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -649,6 +672,9 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.grantAdmin('SUBJ', 1);
     await c.revokeAdmin('SUBJ');
     await c.getAdminSettings();
+    await c.getFailoverView('HOST');
+    await c.putHostDrain('HOST', { graceSeconds: 1 });
+    await c.deleteHostDrain('HOST');
     const seen = calls.map(
       (k) =>
         `${k.method.toLowerCase()} ${new URL(k.url).pathname
@@ -656,7 +682,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
           .replace('/TID', '/{id}')
           .replace('/BID', '/{build}')
           .replace('/TAG', '/{tag}')
-          .replace('/SUBJ', '/{subject}')}`,
+          .replace('/SUBJ', '/{subject}')
+          .replace('/HOST', '/{host}')}`,
     );
     expect(new Set(seen)).toEqual(new Set(SBX_USED.map((u) => `${u.method} ${u.path}`)));
     // A new method on SandboxApiClient must be called above and listed in SBX_USED.
@@ -704,6 +731,9 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'grantAdmin',
         'revokeAdmin',
         'getAdminSettings',
+        'getFailoverView',
+        'putHostDrain',
+        'deleteHostDrain',
       ]),
     );
   });

@@ -1,0 +1,530 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
+import { FailoverMemory, sweepFailover } from '../src/failover.js';
+import { failoverView, type FailoverView } from '../src/failover-view.js';
+import { HANDLERS } from '../src/handlers.js';
+import {
+  MemoryHostFenceStore,
+  type FenceReport,
+  type HostFenceStore,
+  type HostRecord,
+  type SharedRoot,
+} from '../src/host-fence.js';
+import { HostRegistry, workerIdOf, type HostState } from '../src/host-handlers.js';
+import { TEMPLATE_DOC_SCHEMA, type TemplateDoc } from '../src/template-catalog.js';
+import { admin, alice, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+
+// The operator view (host failover plan 4c D10): GET /v1/admin/failover, computed with the sweep's
+// own decision functions and writing nothing.
+
+const NOW_S = NOW_MS / 1000;
+const id = (c: string) => `sha256:${c.repeat(64)}`;
+/** The defaults: T_fence = max(300 + 6, 40 + 30 + 60 + max(60, 12)) + 30 = 336 s. */
+const FENCE: Required<FenceReport> = {
+  sessionTimeoutS: 60,
+  sessionAutocloseS: 300,
+  blocklistOnTimeout: true,
+  selfFenceS: 60,
+  fsyncS: 30,
+  detectS: 40,
+  flushS: 60,
+  freezeS: 6,
+  stopWatchS: 12,
+};
+const FENCE_S = 336;
+const OK: SharedRoot = { state: 'ok', since: NOW_S - 3600 };
+const STALE: SharedRoot = { state: 'stale', since: NOW_S - 30, reason: 'probe timed out' };
+const DRAIN = { graceSeconds: 120, by: 'github:1', since: NOW_S - 10, reason: 'kernel update' };
+
+/** The builds, by their owner: */
+// host-a is silent (61 s): A orphaned 100 s ago, waiting; G orphaned T_fence ago, its move due; C
+// never attached through a relay of this release (relay_too_old), not marked yet; F attached 10 s
+// ago, its live marker fresh, so not orphaned.
+const A = id('a');
+const C = id('c');
+const F = id('f');
+const G = id('9');
+// host-d drains: D can move (to host-b); E has no epoch-checked attach (relay_unchecked), held.
+const D = id('d');
+const E = id('e');
+// host-s reports its shared root stale: S is lost by its report, not marked yet.
+const S = id('5');
+const ALL = [A, C, D, E, F, G, S];
+
+/** Template t<n>'s one registered build, built by `claim`, a verified copy on host-b. */
+function doc(n: number, buildId: string, claim: string): TemplateDoc {
+  const handle = `b-${String(n).repeat(26)}`;
+  return {
+    schema: TEMPLATE_DOC_SCHEMA,
+    id: `t${n}`,
+    owner: 'github:1',
+    visibility: 'private',
+    description: '',
+    tags: {},
+    createdAt: NOW_S,
+    builds: [
+      {
+        handle,
+        buildId,
+        status: 'registered',
+        profile: 'default',
+        worker: workerIdOf(`t${n}`, handle),
+        spec: { tools: [] },
+        createdAt: NOW_S,
+        claim: { host: claim, at: NOW_S },
+        copies: { 'host-b': { at: NOW_S } },
+      },
+    ],
+  };
+}
+
+const record = (at: number, o: { fence?: FenceReport; root?: SharedRoot } = {}): HostRecord => ({
+  at,
+  shared: true,
+  fence: o.fence ?? FENCE,
+  sharedRoot: o.root ?? OK,
+});
+
+const hostState = (
+  at: number,
+  holds: string[],
+  o: { root?: SharedRoot; drain?: boolean; running?: string[] } = {},
+): HostState => ({
+  at,
+  holds: Object.fromEntries(holds.map((b) => [b, 't'])),
+  running: o.running ?? [],
+  limits: {
+    activeLimit: 4,
+    idleLimitSeconds: 600,
+    buildConcurrency: 1,
+    diskFreeGb: 100,
+    diskFloorGb: 10,
+    agentInstall: false,
+    shared: true,
+    drain: o.drain ?? true,
+  },
+  sharedRoot: o.root ?? OK,
+});
+
+/** A build owned by `host` whose last attach went through a relay of this release, since detached. */
+async function attachedOnce(owners: MemoryBuildOwners, buildId: string, host: string) {
+  await owners.ensure(buildId, host);
+  await owners.live(buildId, host, 0, NOW_MS - 3_600_000);
+  await owners.clearLive(buildId, host, 0);
+}
+
+/**
+ * The world above, on in-memory stores. `restarted`: this process's sweep started now (its
+ * start-up grace); otherwise an hour ago, settled.
+ */
+async function world(o: { restarted?: boolean } = {}) {
+  const owners = new MemoryBuildOwners();
+  const fence = new MemoryHostFenceStore();
+  for (const b of [A, G]) await attachedOnce(owners, b, 'host-a');
+  await owners.markOrphan(A, 0, NOW_MS - 100_000, 90_000);
+  await owners.markOrphan(G, 0, NOW_MS - FENCE_S * 1000, 90_000);
+  await owners.ensure(C, 'host-a');
+  await owners.ensure(F, 'host-a');
+  await owners.live(F, 'host-a', 0, NOW_MS - 10_000);
+  await attachedOnce(owners, D, 'host-d');
+  await owners.ensure(E, 'host-d');
+  await attachedOnce(owners, S, 'host-s');
+  const docs = [
+    doc(1, A, 'host-a'),
+    doc(2, C, 'host-a'),
+    doc(3, F, 'host-a'),
+    doc(4, G, 'host-a'),
+    doc(5, D, 'host-d'),
+    doc(6, E, 'host-d'),
+    doc(7, S, 'host-s'),
+  ];
+  await fence.put('host-a', record(NOW_S - 61));
+  await fence.put('host-b', record(NOW_S));
+  await fence.put('host-d', record(NOW_S));
+  await fence.put('host-s', record(NOW_S, { root: STALE }));
+  const hosts = new HostRegistry([], undefined, [['host-d', DRAIN]]);
+  hosts.set('host-a', hostState(NOW_S - 61, [A, C, F, G]));
+  hosts.set('host-b', hostState(NOW_S, ALL));
+  // host-d runs a declared template's worker beside its two builds: no ownership record.
+  hosts.set('host-d', hostState(NOW_S, [D, E], { running: [D, E, 'sbx_default'] }));
+  hosts.set('host-s', hostState(NOW_S, [S], { root: STALE }));
+  const failover = new FailoverMemory();
+  failover.startedMs = o.restarted ? NOW_MS : NOW_MS - 3_600_000;
+  failover.settled = !o.restarted;
+  const clock = { ms: NOW_MS };
+  const d: TestDeps = makeDeps({
+    config: {
+      routeProfile: 'sandbox',
+      failover: true,
+      workerTokens: true,
+      ownerLiveS: 90,
+      failoverMarginS: 30,
+      templateHosts: ['host-a', 'host-b', 'host-d', 'host-s'].map((h) => ({
+        id: h,
+        token: 'e'.repeat(64),
+      })),
+    },
+    buildOwners: owners,
+    hostFence: fence,
+    failover,
+    templates: { list: async () => docs, get: async () => null },
+    hosts,
+    now: () => clock.ms,
+  });
+  return { d, owners, fence, hosts, failover, clock, docs };
+}
+
+const byId = (v: FailoverView) => new Map(v.builds.map((b) => [b.buildId, b]));
+const hostOf = (v: FailoverView, h: string) => v.hosts.find((x) => x.id === h)!;
+
+describe('the operator view (GET /v1/admin/failover, plan 4c D10)', () => {
+  let errors: MockInstance<typeof console.error>;
+  beforeEach(() => {
+    errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => errors.mockRestore());
+
+  it('per build: owner, epoch, orphanAt, the wait left, the target, stuck and held with why', async () => {
+    const { d } = await world();
+    const v = await failoverView(d);
+    expect(v.builds.map((b) => b.buildId)).toEqual([...ALL].sort());
+    const b = byId(v);
+    expect(b.get(A)).toMatchObject({
+      template: 't1',
+      worker: workerIdOf('t1', `b-${'1'.repeat(26)}`),
+      owner: 'host-a',
+      epoch: 0,
+      relayCurrent: true,
+      liveAt: null,
+      orphanAt: NOW_S - 100,
+      state: 'orphaned',
+      until: NOW_S - 100 + FENCE_S,
+      waitRemainingS: FENCE_S - 100,
+      to: 'host-b',
+      next: null,
+      stuck: null,
+      hold: null,
+    });
+    // Its wait is over: the sweep's next tick moves it.
+    expect(b.get(G)).toMatchObject({
+      state: 'orphaned',
+      until: NOW_S,
+      waitRemainingS: 0,
+      to: 'host-b',
+      next: 'move',
+    });
+    // Not marked yet: the sweep marks it, and it cannot move (no relay of this release attached it).
+    expect(b.get(C)).toMatchObject({
+      state: 'stuck',
+      orphanAt: null,
+      relayCurrent: false,
+      stuck: 'relay_too_old',
+      next: 'mark',
+      until: null,
+      waitRemainingS: null,
+    });
+    // Its live marker is fresh (10 s): not orphaned, whatever its host's silence.
+    expect(b.get(F)).toMatchObject({
+      state: 'owned',
+      liveAt: NOW_S - 10,
+      liveAgeS: 10,
+      next: null,
+      until: null,
+    });
+    // Lost by its own report: marked at the sweep's next tick, and waits T_fence from then.
+    expect(b.get(S)).toMatchObject({
+      state: 'orphaned',
+      orphanAt: null,
+      next: 'mark',
+      until: NOW_S + FENCE_S,
+      waitRemainingS: FENCE_S,
+    });
+  });
+
+  it('a draining host: its released build is draining, due by since + grace + 90; a held one says why', async () => {
+    const { d } = await world();
+    const b = byId(await failoverView(d));
+    expect(b.get(D)).toMatchObject({
+      owner: 'host-d',
+      state: 'draining',
+      to: 'host-b',
+      // No release in this process yet: due from now, as the sweep would set it.
+      until: NOW_S + 120 + 90,
+      waitRemainingS: 210,
+      overdue: false,
+      stuck: null,
+      hold: null,
+    });
+    expect(b.get(E)).toMatchObject({
+      owner: 'host-d',
+      state: 'held',
+      hold: 'relay_unchecked',
+      holdDetail: null,
+      until: null,
+    });
+  });
+
+  it('a draining build past its due time is overdue (drain_overdue), as the sweep would count it', async () => {
+    const { d, hosts, failover } = await world();
+    // Drained 400 s ago, and released by this process then: due at since + 120 + 90.
+    hosts.setDrain('host-d', { ...DRAIN, since: NOW_S - 400 });
+    failover.setDrain(D, 'host-d', { since: NOW_S - 400, graceS: 120 }, NOW_MS - 400_000, true);
+    const b = byId(await failoverView(d)).get(D)!;
+    expect(b).toMatchObject({
+      state: 'draining',
+      until: NOW_S - 400 + 210,
+      waitRemainingS: 0,
+      overdue: true,
+      stuck: 'drain_overdue',
+    });
+  });
+
+  it("a drain_failed hold carries the agent's reason and when", async () => {
+    const { d, hosts } = await world();
+    const st = hosts.get('host-d')!;
+    hosts.set('host-d', {
+      ...st,
+      drainFailed: { [D]: { reason: 'unit_failed: exit-code/76', at: NOW_S - 5 } },
+    });
+    const b = byId(await failoverView(d)).get(D)!;
+    expect(b).toMatchObject({
+      state: 'held',
+      hold: 'drain_failed',
+      holdDetail: 'unit_failed: exit-code/76',
+      drainFailed: { reason: 'unit_failed: exit-code/76', at: NOW_S - 5 },
+    });
+  });
+
+  it('per host: reported, root, lost, the fence terms and whether complete, the drain, owned and static workers', async () => {
+    const { d } = await world();
+    const v = await failoverView(d);
+    expect(v.hosts.map((h) => h.id)).toEqual(['host-a', 'host-b', 'host-d', 'host-s']);
+    expect(hostOf(v, 'host-a')).toMatchObject({
+      configured: true,
+      reportedAt: NOW_S - 61,
+      ageS: 61,
+      shared: true,
+      sharedRoot: OK,
+      lost: 'silent',
+      drain: null,
+      owned: 4,
+      orphaned: 2,
+      stuck: ['relay_too_old'],
+      fence: { terms: FENCE, complete: true, missing: [] },
+    });
+    expect(hostOf(v, 'host-s')).toMatchObject({
+      lost: 'stale',
+      sharedRoot: STALE,
+      owned: 1,
+      orphaned: 1,
+    });
+    expect(hostOf(v, 'host-b')).toMatchObject({ lost: null, owned: 0, staticWorkers: 0 });
+    expect(hostOf(v, 'host-d')).toMatchObject({
+      lost: null,
+      drain: DRAIN,
+      drainCapable: true,
+      owned: 2,
+      // The declared template's worker: a drain leaves it there.
+      staticWorkers: 1,
+      stuck: [],
+    });
+    expect(v.fence).toEqual({ ok: true, seconds: FENCE_S, terms: FENCE });
+    expect(v).toMatchObject({
+      failover: true,
+      workerTokens: true,
+      sweep: { startedAt: NOW_S - 3600, settled: true },
+      now: NOW_S,
+      malformed: { owners: [], hosts: [] },
+    });
+    expect(typeof v.replica).toBe('string');
+  });
+
+  it('a host without the stopped-worker watch: its fence block is incomplete, naming stopWatchS, and so is T_fence', async () => {
+    const { d, fence } = await world();
+    const { stopWatchS: _w, ...noWatch } = FENCE;
+    await fence.put('host-b', record(NOW_S, { fence: noWatch }));
+    const v = await failoverView(d);
+    expect(hostOf(v, 'host-b').fence).toEqual({
+      terms: noWatch,
+      complete: false,
+      missing: ['stopWatchS'],
+    });
+    expect(v.fence).toEqual({ ok: false, reason: 'incomplete' });
+    // The sweep's own refusal: A is stuck, not waiting.
+    expect(byId(v).get(A)).toMatchObject({ state: 'stuck', stuck: 'incomplete', until: null });
+  });
+
+  it('lists a malformed owner record and a malformed host record', async () => {
+    const { d, owners, fence } = await world();
+    const bad = id('7');
+    const ownersBad: BuildOwners = Object.assign(Object.create(owners) as BuildOwners, {
+      all: async () => ({ ...(await owners.all()), malformed: [bad] }),
+    });
+    const fenceBad: HostFenceStore = {
+      put: (h, r) => fence.put(h, r),
+      all: async () => ({ ...(await fence.all()), malformed: ['host-x'] }),
+    };
+    const v = await failoverView({ ...d, buildOwners: ownersBad, hostFence: fenceBad });
+    expect(v.malformed).toEqual({ owners: [bad], hosts: ['host-x'] });
+    expect(byId(v).get(bad)).toMatchObject({ state: 'malformed', owner: null, epoch: null });
+    expect(hostOf(v, 'host-x')).toMatchObject({ malformed: true });
+    // A malformed host record leaves the fence terms unknown: no failover anywhere.
+    expect(v.fence).toEqual({ ok: false, reason: 'incomplete' });
+  });
+
+  it('?host= filters both lists', async () => {
+    const { d } = await world();
+    const v = await failoverView(d, 'host-d');
+    expect(v.hosts.map((h) => h.id)).toEqual(['host-d']);
+    expect(v.builds.map((b) => b.buildId)).toEqual([D, E]);
+    // The fence block stays the deployment's: T_fence is over every host.
+    expect(v.fence).toEqual({ ok: true, seconds: FENCE_S, terms: FENCE });
+  });
+
+  it('with SH_FAILOVER off the sweep decides nothing: no build is orphaned, and a drain holds failover_off', async () => {
+    const { d } = await world();
+    d.config = { ...d.config, failover: false };
+    const v = await failoverView(d);
+    const b = byId(v);
+    expect(v.failover).toBe(false);
+    for (const x of [A, C, F, G, S]) expect(b.get(x)).toMatchObject({ state: 'owned', next: null });
+    expect(b.get(D)).toMatchObject({ state: 'held', hold: 'failover_off' });
+  });
+
+  it('writes nothing: stores, registry and memory that throw on every write still answer the same', async () => {
+    const { d } = await world();
+    const want = await failoverView(d);
+    const ro = <T extends object>(o: T, reads: string[]): T =>
+      new Proxy(o, {
+        get(t, k) {
+          const v = Reflect.get(t, k, t) as unknown;
+          if (typeof v !== 'function') return v;
+          if (reads.includes(String(k))) return (v as (...a: unknown[]) => unknown).bind(t);
+          return () => {
+            throw new Error(`write: ${String(k)}`);
+          };
+        },
+        set(_t, k) {
+          throw new Error(`write: ${String(k)}`);
+        },
+      });
+    const got = await failoverView({
+      ...d,
+      buildOwners: ro(d.buildOwners!, ['get', 'all']),
+      hostFence: ro(d.hostFence!, ['all']),
+      failover: ro(d.failover!, ['state', 'drainUntil']),
+      hosts: ro(d.hosts!, ['get', 'all', 'drain', 'draining', 'reportedLimits', 'narrowing']),
+    });
+    expect(got).toEqual(want);
+  });
+
+  it('a Redis read that fails is 503 redis_unavailable, never a partial view', async () => {
+    const { d } = await world();
+    const down = () => Promise.reject(new Error('connect ECONNREFUSED'));
+    expect(
+      await codeOf(() => failoverView({ ...d, buildOwners: { ...d.buildOwners!, all: down } })),
+    ).toBe('redis_unavailable');
+    expect(
+      await codeOf(() => failoverView({ ...d, hostFence: { ...d.hostFence!, all: down } })),
+    ).toBe('redis_unavailable');
+  });
+
+  it('the route: an admin reads it (?host= too); a non-admin is forbidden; no principal, token_required', async () => {
+    const { d } = await world();
+    const r = await HANDLERS.getFailoverView!(
+      ctx({ principal: admin, query: new URLSearchParams('host=host-d') }),
+      d,
+    );
+    expect(r.status).toBe(200);
+    expect((r.body as FailoverView).builds.map((b) => b.buildId)).toEqual([D, E]);
+    expect(await codeOf(() => HANDLERS.getFailoverView!(ctx({ principal: alice }), d))).toBe(
+      'forbidden',
+    );
+    expect(await codeOf(() => HANDLERS.getFailoverView!(ctx(), d))).toBe('token_required');
+    expect(
+      await codeOf(() =>
+        HANDLERS.getFailoverView!(
+          ctx({ principal: admin, query: new URLSearchParams('host=Not_A_Host') }),
+          d,
+        ),
+      ),
+    ).toBe('invalid_request');
+  });
+});
+
+describe('the view and the sweep agree (plan 4c D10: what the sweep would decide now)', () => {
+  let errors: MockInstance<typeof console.error>;
+  beforeEach(() => {
+    errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => errors.mockRestore());
+
+  /** The view first, then one sweep tick on the same stores and clock: each build as it said. */
+  async function agree(w: Awaited<ReturnType<typeof world>>) {
+    const v = await failoverView(w.d);
+    const before = new Map(
+      await Promise.all(ALL.map(async (b) => [b, await w.owners.get(b)] as const)),
+    );
+    await sweepFailover(w.d);
+    for (const b of v.builds) {
+      const st = w.failover.state(b.buildId);
+      const rec = await w.owners.get(b.buildId);
+      const was = before.get(b.buildId)!;
+      const why = `${b.buildId.slice(7, 8)}: ${JSON.stringify(b)} vs ${JSON.stringify(st)}`;
+      if (b.next === 'move') {
+        expect(rec, why).toEqual({ host: b.to, epoch: was!.epoch + 1 });
+        expect(st, why).toBeUndefined();
+        continue;
+      }
+      switch (b.state) {
+        case 'orphaned':
+          expect(st?.kind, why).toBe('wait');
+          expect(Math.ceil((st as { until: number }).until / 1000), why).toBe(b.until);
+          break;
+        case 'stuck':
+          expect(st, why).toEqual({ kind: 'stuck', reason: b.stuck });
+          break;
+        case 'draining':
+          expect(st, why).toEqual({ kind: 'drain', until: b.until! * 1000, host: b.owner });
+          break;
+        default:
+          expect(st, why).toBeUndefined();
+      }
+      if (b.next === 'mark') expect(rec?.orphanAt, why).toBe(NOW_MS);
+      else if (b.next === 'clear') expect(rec?.orphanAt, why).toBeUndefined();
+      else expect(rec?.orphanAt, why).toBe(was?.orphanAt);
+    }
+  }
+
+  it('past the start-up grace', async () => {
+    await agree(await world());
+  });
+
+  it("in the start-up grace: a silent owner's unmarked builds wait for its report, a marked one waits", async () => {
+    const w = await world({ restarted: true });
+    const b = byId(await failoverView(w.d));
+    expect(b.get(C)).toMatchObject({ state: 'owned', next: null });
+    expect(b.get(G)).toMatchObject({ state: 'orphaned', next: null, until: NOW_S });
+    expect(b.get(S)).toMatchObject({ state: 'orphaned', next: 'mark' });
+    await agree(w);
+  });
+
+  it('the owner reporting again: its marks are cleared, and it holds nothing orphaned', async () => {
+    const w = await world();
+    w.hosts.set('host-a', hostState(NOW_S, [A, C, F, G]));
+    await w.fence.put('host-a', record(NOW_S));
+    const b = byId(await failoverView(w.d));
+    expect(b.get(A)).toMatchObject({ state: 'owned', next: 'clear', orphanAt: NOW_S - 100 });
+    await agree(w);
+  });
+
+  it('a draining host gone silent: its builds follow the crash path, none drains', async () => {
+    const w = await world();
+    w.hosts.set('host-d', hostState(NOW_S - 61, [D, E]));
+    await w.fence.put('host-d', record(NOW_S - 61));
+    const b = byId(await failoverView(w.d));
+    expect(b.get(D)).toMatchObject({ state: 'orphaned', next: 'mark' });
+    expect(b.get(E)).toMatchObject({ state: 'stuck', stuck: 'relay_too_old' });
+    await agree(w);
+  });
+});

@@ -112,7 +112,7 @@ export interface HostLive {
  * report), the record's otherwise (another replica may have heard a later one), read as
  * sharedRootState does.
  */
-function rootOf(
+export function rootOf(
   rec: HostRecord | undefined,
   live: HostLive | undefined,
 ): SharedRootState | undefined {
@@ -121,7 +121,8 @@ function rootOf(
 }
 
 /** A shared root its own host reports it cannot write through: the host is lost (D12). */
-const lostRoot = (s: SharedRootState | undefined): boolean => s === 'stale' || s === 'unreachable';
+export const lostRoot = (s: SharedRootState | undefined): boolean =>
+  s === 'stale' || s === 'unreachable';
 
 /**
  * The sweep's process memory, held in deps.failover: each build's last wait or stuck decision, and
@@ -200,11 +201,20 @@ export class FailoverMemory {
     const first = this.firstReleaseS.get(buildId) ?? Math.floor(nowMs / 1000);
     const changed = this.set(buildId, {
       kind: 'drain',
-      until: (Math.max(r.since, first) + r.graceS + DRAIN_CLOSE_S) * 1000,
+      until: this.drainUntil(buildId, r, nowMs),
       host,
     });
     this.firstReleaseS.set(buildId, first);
     return changed;
+  }
+  /**
+   * The `until` setDrain would set for a released build now, epoch ms, writing nothing (the
+   * operator view's): DRAIN_CLOSE_S past the grace from the later of the drain's since and this
+   * process's first release of the build (now, if none).
+   */
+  drainUntil(buildId: string, r: { since: number; graceS: number }, nowMs: number): number {
+    const first = this.firstReleaseS.get(buildId) ?? Math.floor(nowMs / 1000);
+    return (Math.max(r.since, first) + r.graceS + DRAIN_CLOSE_S) * 1000;
   }
   /** buildId -> when this process first released it, epoch s, while its state is `drain`. */
   private readonly firstReleaseS = new Map<string, number>();
@@ -526,12 +536,12 @@ export function drainDecisions(i: {
 }
 
 /**
- * The releases draining `host` is asked for now (plan 4c D3), from what this process knows: none
- * unless it drains and this process heard its inventory within HOST_SILENT_S (a silent host's
- * builds follow the crash path); else drainDecisions' `release`s. The wanted answer and the sweep
- * decide with it, so both list the same builds.
+ * Draining `host`'s decisions now (plan 4c D3), from what this process knows: none unless it drains
+ * and this process heard its inventory within HOST_SILENT_S (a silent host's builds follow the
+ * crash path); else drainDecisions', each build released or held. The sweep, the wanted answer
+ * (drainReleasesFor) and the operator view decide with it, so all three say the same.
  */
-export function drainReleasesFor(
+export function drainDecisionsFor(
   deps: CpDeps,
   host: string,
   i: {
@@ -541,7 +551,7 @@ export function drainReleasesFor(
     live: ReadonlyMap<string, HostLive>;
     nowMs: number;
   },
-): Extract<DrainDecision, { kind: 'release' }>[] {
+): DrainDecision[] {
   const st = deps.hosts?.get(host);
   if (!st?.drain || !deps.hosts) return [];
   if (i.nowMs - st.at * 1000 > HOST_SILENT_S * 1000) return [];
@@ -555,7 +565,59 @@ export function drainReleasesFor(
     workerTokens: deps.config.workerTokens === true,
     drainCapable: st.limits.drain === true,
     drainFailed: st.drainFailed ?? {},
-  }).filter((d) => d.kind === 'release');
+  });
+}
+
+/**
+ * The releases draining `host` is asked for now: drainDecisionsFor's `release`s. The wanted answer
+ * and the sweep decide with it, so both list the same builds.
+ */
+export function drainReleasesFor(
+  deps: CpDeps,
+  host: string,
+  i: Parameters<typeof drainDecisionsFor>[2],
+): Extract<DrainDecision, { kind: 'release' }>[] {
+  return drainDecisionsFor(deps, host, i).filter((d) => d.kind === 'release');
+}
+
+/**
+ * One tick's decisions, as the sweep makes them and the operator view shows them (plan 4c D10),
+ * pure on what was read: the crash path's (orphanDecisions; none with SH_FAILOVER off, as the
+ * sweep then decides nothing), and every draining host's (drainDecisionsFor), by host. `orphaned`:
+ * the builds the crash path decides (any decision but a clear); its decisions win, so no drain
+ * decision applies to them (plan 4c D7). Unreachable together today (a draining host that is
+ * silent or lost by its report releases nothing), so kept as the rule, not left to that.
+ * `startedMs`: the sweep's start (FailoverMemory.startedMs), from which its start-up grace runs.
+ */
+export function failoverDecisions(
+  deps: CpDeps,
+  i: {
+    owners: Map<string, BuildOwner>;
+    hosts: HostRecords;
+    docs: TemplateDoc[];
+    live: ReadonlyMap<string, HostLive>;
+    nowMs: number;
+    startedMs: number;
+  },
+): { orphans: Decision[]; orphaned: Set<string>; drains: Map<string, DrainDecision[]> } {
+  const orphans =
+    deps.config.failover === true
+      ? orphanDecisions({
+          ...i,
+          silentS: HOST_SILENT_S,
+          liveS: deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S,
+          marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
+          draining: deps.hosts?.draining() ?? new Set(),
+        })
+      : [];
+  const orphaned = new Set(orphans.filter((d) => d.kind !== 'clear').map((d) => d.buildId));
+  const drains = new Map<string, DrainDecision[]>();
+  for (const host of deps.hosts?.draining() ?? [])
+    drains.set(
+      host,
+      drainDecisionsFor(deps, host, i).filter((d) => !orphaned.has(d.buildId)),
+    );
+  return { orphans, orphaned, drains };
 }
 
 /** The fresh-host views the failover rules read (HostLive), from the in-memory host registry. */
@@ -609,26 +671,23 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
       console.error(`failover: host ${h} has no readable report; no decision for its builds`);
     }
   mem.retain(new Set(all.owners.keys()));
-  const decisions = orphanDecisions({
+  // The crash path's decisions win: a build it marks, waits on, finds stuck or moves is not drained
+  // (plan 4c D7, failoverDecisions).
+  const {
+    orphans: decisions,
+    orphaned,
+    drains: byHost,
+  } = failoverDecisions(deps, {
     owners: all.owners,
     hosts,
     docs,
     live,
     nowMs,
-    silentS: HOST_SILENT_S,
-    liveS,
-    marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
     startedMs: mem.startedMs,
-    draining: deps.hosts?.draining() ?? new Set(),
   });
-  // The crash path's decisions win: a build it marks, waits on, finds stuck or moves is not drained
-  // (plan 4c D7). Unreachable together today (a draining host that is silent or lost by its report
-  // releases nothing), so kept as the rule, not left to that.
-  const orphaned = new Set(decisions.filter((d) => d.kind !== 'clear').map((d) => d.buildId));
   const drains = new Map<string, Extract<DrainDecision, { kind: 'release' }> & { host: string }>();
-  for (const host of deps.hosts?.draining() ?? [])
-    for (const r of drainReleasesFor(deps, host, { owners: all.owners, hosts, docs, live, nowMs }))
-      if (!orphaned.has(r.buildId)) drains.set(r.buildId, { ...r, host });
+  for (const [host, ds] of byHost)
+    for (const r of ds) if (r.kind === 'release') drains.set(r.buildId, { ...r, host });
   for (const id of all.owners.keys()) if (!orphaned.has(id) && !drains.has(id)) mem.delete(id);
   // Set before any write below, never deleted and set again: a mint between two awaits of this tick
   // must still find the state.

@@ -1596,6 +1596,260 @@ components:
         drain:
           description: 1.67.0, an admin's maintenance drain of the host; null when it is not draining
           oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
+    FailoverView:
+      type: object
+      additionalProperties: false
+      description: |
+        1.67.0, the operator view (host failover plan 4c D10): what the failover sweep would decide
+        now, on the answering replica, computed with the sweep's own decision functions from one read
+        of the ownership records and the hosts' fence records. Times are epoch seconds (past ones
+        rounded down, `until` rounded up).
+      required: [replica, now, failover, workerTokens, sweep, fence, hosts, builds, malformed]
+      properties:
+        replica: { type: string, description: 'the answering control plane (its hostname)' }
+        now: { type: integer }
+        failover: { type: boolean, description: SH_FAILOVER }
+        workerTokens: { type: boolean }
+        sweep:
+          description: this replica's sweep; null before it started
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [startedAt, settled]
+              properties:
+                startedAt: { type: integer }
+                settled: { type: boolean, description: past its start-up grace }
+            - type: 'null'
+        fence:
+          description: |
+            T_fence over every counted host: `seconds` and each term's maximum, or the refusal
+            that gives no crash takeover anywhere.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [ok, seconds, terms]
+              properties:
+                ok: { const: true }
+                seconds: { type: number }
+                terms: { $ref: '#/components/schemas/FailoverFenceTerms' }
+            - type: object
+              additionalProperties: false
+              required: [ok, reason]
+              properties:
+                ok: { const: false }
+                reason:
+                  {
+                    type: string,
+                    enum: [no_report, incomplete, blocklist_off, fsync_not_below_timeout],
+                  }
+        hosts: { type: array, items: { $ref: '#/components/schemas/FailoverHost' } }
+        builds: { type: array, items: { $ref: '#/components/schemas/FailoverBuild' } }
+        malformed:
+          type: object
+          additionalProperties: false
+          required: [owners, hosts]
+          properties:
+            owners:
+              {
+                type: array,
+                items: { type: string },
+                description: build ids whose ownership record does not parse,
+              }
+            hosts:
+              {
+                type: array,
+                items: { type: string },
+                description: hosts whose fence record does not parse,
+              }
+    FailoverFenceTerms:
+      type: object
+      description: an inventory's fence terms (seconds); in a host's block, only those it reported
+      properties:
+        sessionTimeoutS: { type: number }
+        sessionAutocloseS: { type: number }
+        blocklistOnTimeout: { type: boolean }
+        selfFenceS: { type: number }
+        fsyncS: { type: number }
+        detectS: { type: number }
+        flushS: { type: number }
+        freezeS: { type: number }
+        stopWatchS: { type: number, description: "the host's stopped-worker watch bound" }
+    FailoverHost:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          configured,
+          malformed,
+          reportedAt,
+          ageS,
+          shared,
+          sharedRoot,
+          fence,
+          lost,
+          drain,
+          drainCapable,
+          owned,
+          orphaned,
+          stuck,
+          staticWorkers,
+        ]
+      properties:
+        id: { type: string }
+        configured: { type: boolean, description: in SH_TEMPLATE_HOSTS }
+        malformed: { type: boolean, description: its stored fence record does not parse }
+        reportedAt:
+          {
+            type: [integer, 'null'],
+            description: its last inventory,
+            by the newer of the persisted and in-memory reports,
+          }
+        ageS: { type: [integer, 'null'] }
+        shared: { type: boolean }
+        sharedRoot:
+          description: its shared root by its newer report; null with no report
+          oneOf:
+            - type: object
+              required: [state, since]
+              properties:
+                state: { type: string, enum: [ok, recovering, stale, unreachable, unknown] }
+                since: { type: number }
+                reason: { type: string }
+            - type: 'null'
+        fence:
+          description: |
+            its persisted fence block: the terms it reported, whether they are complete (a counted
+            host missing any is `incomplete`, no crash takeover anywhere), and the missing ones by
+            name (`stopWatchS`: no stopped-worker watch, or its heartbeat stale). Null with none.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [terms, complete, missing]
+              properties:
+                terms: { $ref: '#/components/schemas/FailoverFenceTerms' }
+                complete: { type: boolean }
+                missing: { type: array, items: { type: string } }
+            - type: 'null'
+        lost:
+          description: 'lost as the sweep reads it: `silent` (no inventory for 60 s), or its own report of its shared root'
+          type: [string, 'null']
+          enum: [silent, stale, unreachable, null]
+        drain:
+          oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
+        drainCapable: { type: boolean, description: 'its agent reports `limits.drain`' }
+        owned: { type: integer, description: builds whose ownership record names it }
+        orphaned: { type: integer }
+        stuck:
+          { type: array, items: { type: string }, description: the stuck reasons of its builds }
+        staticWorkers:
+          type: integer
+          description: workers it runs with no ownership record (declared templates); a drain leaves them
+    FailoverBuild:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          buildId,
+          template,
+          worker,
+          owner,
+          epoch,
+          liveAt,
+          liveAgeS,
+          relayCurrent,
+          orphanAt,
+          state,
+          next,
+          until,
+          waitRemainingS,
+          to,
+          stuck,
+          overdue,
+          hold,
+          holdDetail,
+          drainFailed,
+        ]
+      properties:
+        buildId: { type: string }
+        template: { type: [string, 'null'] }
+        worker: { type: [string, 'null'] }
+        owner: { type: [string, 'null'], description: null for a malformed record }
+        epoch: { type: [integer, 'null'] }
+        liveAt: { type: [integer, 'null'], description: a relay's last live write }
+        liveAgeS: { type: [integer, 'null'] }
+        relayCurrent:
+          type: [boolean, 'null']
+          description: its last attach went through a relay of this release (relay_too_old, relay_unchecked otherwise)
+        orphanAt: { type: [integer, 'null'] }
+        state:
+          type: string
+          enum: [owned, orphaned, stuck, draining, held, malformed]
+          description: |
+            `orphaned`: waiting T_fence for its takeover; `stuck`: orphaned and unable to move
+            (`stuck`); `draining`: released by its host's drain, its move due by `until`; `held`:
+            on a draining host, kept running (`hold`); `malformed`: its record does not parse.
+        next:
+          type: [string, 'null']
+          enum: [mark, clear, move, null]
+          description: the sweep's next write for it
+        until:
+          {
+            type: [integer, 'null'],
+            description: the takeover time,
+            or the drained move's due time,
+          }
+        waitRemainingS: { type: [integer, 'null'] }
+        to: { type: [string, 'null'], description: the move target as decided now }
+        stuck:
+          type: [string, 'null']
+          enum:
+            [
+              no_report,
+              incomplete,
+              blocklist_off,
+              fsync_not_below_timeout,
+              relay_too_old,
+              no_failover_target,
+              target_shared_root_not_ok,
+              drain_overdue,
+              null,
+            ]
+        overdue: { type: boolean, description: a draining build past its until }
+        hold:
+          type: [string, 'null']
+          enum:
+            [
+              failover_off,
+              worker_tokens_off,
+              static_worker,
+              relay_unchecked,
+              drain_failed,
+              not_shared,
+              agent_too_old,
+              shared_root_not_ok,
+              no_failover_target,
+              target_shared_root_not_ok,
+              worker_shared,
+              null,
+            ]
+          description: |
+            why a draining host keeps it running. `relay_unchecked`: no relay of this release has
+            epoch-checked an attach of it since its record was made or moved; an idle build that
+            just moved stays held so until its next attach.
+        holdDetail:
+          {
+            type: [string, 'null'],
+            description: "a `drain_failed` hold's reason, as the agent sent it",
+          }
+        drainFailed:
+          oneOf:
+            - type: object
+              required: [reason, at]
+              properties:
+                reason: { type: string }
+                at: { type: integer }
+            - type: 'null'
     HostDrain:
       type: object
       description: |
@@ -4613,6 +4867,47 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
           description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/failover:
+    get:
+      operationId: getFailoverView
+      summary: Crash takeover and drains, per host and per build (an admin)
+      description: |
+        1.67.0, host failover plan 4c D10. Both profiles; any admin, or the installer bearer (so it
+        answers while the identity provider is down). A read only: it writes no record, mark or
+        lease. What the failover sweep would decide now, on the answering replica (`replica`):
+        per host its last report, shared root, whether it is lost, its fence terms and the missing
+        ones, its drain and the builds it owns; per build its owner and epoch, its orphan mark, its
+        state, the wait left (`waitRemainingS`), the target, and why it is stuck or held. `?host=`
+        keeps that host and the builds its records name. A Redis read that fails is `503
+        redis_unavailable`, never a partial view.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      parameters:
+        - name: host
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+      responses:
+        '200':
+          description: the view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FailoverView' }
+        '400':
+          description: '`invalid_request`: a malformed `host`, or no ownership store'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`redis_unavailable`: the ownership or fence records could not be read'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

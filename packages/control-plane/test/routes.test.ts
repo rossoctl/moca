@@ -82,6 +82,8 @@ describe('the route table', () => {
         'POST /v1/templates/{id}/demote',
         'GET /v1/policy',
         'GET /v1/admin/settings',
+        // The operator view (host failover plan 4c D10).
+        'GET /v1/admin/failover',
         'PUT /v1/policy',
         'POST /v1/policy/dry-run',
         'GET /v1/quota',
@@ -199,6 +201,8 @@ describe('the route table', () => {
       ['DELETE /v1/hosts/{host}/limits', 'admin'],
       ['PUT /v1/hosts/{host}/drain', 'admin'],
       ['DELETE /v1/hosts/{host}/drain', 'admin'],
+      // The operator view (plan 4c D10): read while the identity provider is down, too.
+      ['GET /v1/admin/failover', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

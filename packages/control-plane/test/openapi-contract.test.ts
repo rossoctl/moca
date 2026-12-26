@@ -12,8 +12,20 @@ import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
 import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
-import { FAILOVER_REFUSALS, HOST_UNAVAILABLE_STUCK, RELEASE_REFUSALS } from '../src/failover.js';
-import { SHARED_ROOT_REASON_MAX, SHARED_ROOT_STATES } from '../src/host-fence.js';
+import {
+  DRAIN_HOLDS,
+  FAILOVER_REFUSALS,
+  FailoverMemory,
+  HOST_UNAVAILABLE_STUCK,
+  RELEASE_REFUSALS,
+} from '../src/failover.js';
+import {
+  FENCE_REFUSALS,
+  MemoryHostFenceStore,
+  SHARED_ROOT_REASON_MAX,
+  SHARED_ROOT_STATES,
+} from '../src/host-fence.js';
+import { MemoryBuildOwners } from '../src/build-owner.js';
 import { DRAIN_FAILED_MAX } from '../src/host-handlers.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -452,6 +464,46 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(param.name).toBe('since');
     expect(param.schema.pattern).toBe(CURSOR_RE.source);
     expect(ev.properties.cursor.pattern).toBe(CURSOR_RE.source);
+  });
+});
+
+describe('the operator view (GET /v1/admin/failover, 1.67.0)', () => {
+  it('documents every field the view answers, its states, holds, stuck and fence reasons', async () => {
+    const d = doc();
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(`sha256:${'a'.repeat(64)}`, 'host-a');
+    const fence = new MemoryHostFenceStore();
+    await fence.put('host-a', { at: 1, shared: true, fence: {} });
+    const r = await HANDLERS.getFailoverView!(
+      ctx({ principal: admin }),
+      makeDeps({ buildOwners: owners, hostFence: fence, failover: new FailoverMemory() }),
+    );
+    const body = r.body as { hosts: object[]; builds: object[] } & Record<string, unknown>;
+    const s = d.components.schemas;
+    expect(Object.keys(body).sort()).toEqual([...s.FailoverView.required].sort());
+    expect(Object.keys(s.FailoverView.properties).sort()).toEqual(
+      [...s.FailoverView.required].sort(),
+    );
+    expect(Object.keys(body.hosts[0]!).sort()).toEqual([...s.FailoverHost.required].sort());
+    expect(Object.keys(s.FailoverHost.properties).sort()).toEqual(
+      [...s.FailoverHost.required].sort(),
+    );
+    expect(Object.keys(body.builds[0]!).sort()).toEqual([...s.FailoverBuild.required].sort());
+    expect(Object.keys(s.FailoverBuild.properties).sort()).toEqual(
+      [...s.FailoverBuild.required].sort(),
+    );
+    const b = s.FailoverBuild.properties;
+    expect(b.hold.enum).toEqual([...DRAIN_HOLDS, null]);
+    expect(b.stuck.enum).toEqual([...HOST_UNAVAILABLE_STUCK, null]);
+    expect(s.FailoverView.properties.fence.oneOf[1].properties.reason.enum).toEqual([
+      ...FENCE_REFUSALS,
+    ]);
+    expect(s.FailoverHost.properties.sharedRoot.oneOf[0].properties.state.enum).toEqual([
+      ...SHARED_ROOT_STATES,
+    ]);
+    const op = d.paths['/v1/admin/failover'].get;
+    expect(op.parameters.map((p: { name: string }) => p.name)).toEqual(['host']);
+    expect(Object.keys(op.responses)).toContain('503');
   });
 });
 
