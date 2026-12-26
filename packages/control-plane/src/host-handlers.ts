@@ -1130,10 +1130,13 @@ async function releaseOwnership(
       `build ${r.buildId}, which shares its worker ${d.worker}, answered ${r.result}`,
     );
   }
+  // Read again, as the `detached` path does (review 5060982375): an inventory or a drain change
+  // during the awaits above replaced the registry's entry, and `st` is the old one.
+  const cur = deps.hosts!.get(host) ?? st;
   const w = target.worker;
   if (w) {
-    if (st.memory?.running?.includes(w))
-      st.memory = { ...st.memory, running: st.memory.running.filter((x) => x !== w) };
+    if (cur.memory?.running?.includes(w))
+      cur.memory = { ...cur.memory, running: cur.memory.running.filter((x) => x !== w) };
     deps.hosts!.forget(w);
   }
   const epochOf = (id: string, x: { epoch: number }) => (id === buildId ? ownerEpoch : x.epoch) + 1;
@@ -1148,8 +1151,8 @@ async function releaseOwnership(
     deps.failover?.released(id, epochOf(id, x) - 1);
     deps.hosts!.forgetRelease(host, id);
     // It no longer runs here, as after `detached`, in both views placement reads.
-    st.running = st.running.filter((y) => y !== id);
-    if (st.refused) delete st.refused[id];
+    cur.running = cur.running.filter((y) => y !== id);
+    if (cur.refused) delete cur.refused[id];
   }
   for (const x of unit) {
     const id = x.buildId;

@@ -2718,6 +2718,21 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
         subject: 'host:host-1',
         body: { buildId: HASH, event: 'released', to: 'host-2' },
       });
+    });
+
+    it("edits the host's entry as it is after the release, not as it was read before it (review 5060982375)", async () => {
+      const { d, owners } = await draining();
+      d.hosts!.get('host-1')!.running = [HASH];
+      const release = owners.releaseMany.bind(owners);
+      // A drain edit lands during the release's awaits: it replaces the registry's entry.
+      vi.spyOn(owners, 'releaseMany').mockImplementation(async (...a) => {
+        const before = d.hosts!.get('host-1')!;
+        d.hosts!.setDrain('host-1', { ...DRAIN, reason: 'edited' });
+        expect(d.hosts!.get('host-1')).not.toBe(before);
+        return release(...a);
+      });
+      expect(await released(d)).toEqual({ status: 200, body: { moved: 'host-2', ownerEpoch: 3 } });
+      expect(d.hosts!.get('host-1')!.running).not.toContain(HASH);
       // The new owner runs it (its lease stands); the drained host is asked for nothing of it.
       expect(ids((await wanted(d, 'host-2')).run)).toEqual([HASH]);
       const w1 = await wanted(d, 'host-1');
