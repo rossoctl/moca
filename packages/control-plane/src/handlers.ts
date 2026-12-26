@@ -1397,8 +1397,10 @@ export const HANDLERS: Record<string, Handler> = {
     // refuse the create.
     let resolved: { id: string; buildId: string; build: TemplateBuild } | undefined;
     let forUse: Awaited<ReturnType<typeof resolveForUse>> | undefined;
+    // Drawn before the resolution: a replica set's member is chosen by it (plan 5, D6).
+    const sessionId = deps.newId();
     if (requestedTemplate !== undefined && deps.templates && deps.provenance) {
-      forUse = await resolveForUse(deps, p, requestedTemplate);
+      forUse = await resolveForUse(deps, p, requestedTemplate, sessionId);
       resolved = { id: forUse.id, buildId: forUse.buildId, build: forUse.build };
     }
     const templates = deps.config.sessionTemplates;
@@ -1465,7 +1467,6 @@ export const HANDLERS: Record<string, Handler> = {
       );
     }
 
-    const sessionId = deps.newId();
     const rec: SessionRecord = {
       sessionId,
       owner: p.sub,

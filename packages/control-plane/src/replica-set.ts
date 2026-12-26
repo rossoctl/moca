@@ -144,3 +144,38 @@ export function setOwners(
   }
   return out;
 }
+
+/** FNV-1a, 32 bits, over `s`'s UTF-16 code units: create's spread over a set (plan 5, D6). */
+export function fnv1a(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
+  return h;
+}
+
+/**
+ * The member of a replica set a new sandbox goes to (plan 5, D6): of `members` (replicaSet's),
+ * those `refused` would not refuse, the `active` ones among them when there are any, picked by
+ * fnv1a(`key`, the new sandbox's id) over them by index, then build id. So the same id gives the
+ * same member while the set and its states are unchanged. With every member refused, or a set of
+ * one, `named`: the build the reference names, whose own answer the create then gives.
+ */
+export function chooseReplica(
+  members: TemplateBuild[],
+  named: TemplateBuild,
+  key: string,
+  refused: (b: TemplateBuild) => boolean,
+  active: (b: TemplateBuild) => boolean,
+): TemplateBuild {
+  if (members.length < 2) return named;
+  const open = members
+    .filter((b) => !refused(b))
+    .sort(
+      (x, y) =>
+        (x.replica ?? 0) - (y.replica ?? 0) ||
+        (x.buildId < y.buildId ? -1 : x.buildId > y.buildId ? 1 : 0),
+    );
+  if (open.length === 0) return named;
+  const live = open.filter(active);
+  const pool = live.length > 0 ? live : open;
+  return pool[fnv1a(key) % pool.length]!;
+}

@@ -65,6 +65,7 @@ import {
 } from './host-handlers.js';
 import {
   buildReuseKey,
+  chooseReplica,
   idHex,
   inputsKey,
   REPLICA_HANDLE_TRIES,
@@ -73,6 +74,7 @@ import {
   templateWorkers,
   workerOwnHandle,
 } from './replica-set.js';
+export { chooseReplica } from './replica-set.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import {
   DEFAULT_FAILOVER_MARGIN_S,
@@ -1125,11 +1127,16 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
  * or build, one the caller cannot see, or a build not registered is `400 unknown_template`, as an
  * unknown id always was; a retired build, or a template whose every build is retired, is `410
  * template_retired` (§5.1). Whether the build is active is requireActive's question (§6.4).
+ *
+ * `key`, the new sandbox's id (a session's, for its create): a bare id or a tag that names a
+ * replica resolves to the member of its set chooseMember picks for it (host failover plan 5, D6).
+ * Without it (no create), or with `id@build`, the build the reference names.
  */
 export async function resolveForUse(
   deps: CpDeps,
   p: TokenClaims,
   ref: string,
+  key?: string,
 ): Promise<{
   id: string;
   worker: string;
@@ -1164,7 +1171,66 @@ export async function resolveForUse(
   if (!d || !b || b.status !== 'registered' || !b.worker) {
     throw new CpError('unknown_template', 'no such template (GET /v1/templates lists them)');
   }
-  return { id: d.id, worker: b.worker, buildId: b.buildId, doc: d, build: b };
+  const c = key !== undefined && !('build' in r) ? await chooseMember(deps, d, b, key) : b;
+  return { id: d.id, worker: c.worker, buildId: c.buildId, doc: d, build: c };
+}
+
+/**
+ * The member of `named`'s replica set a create with id `key` goes to (plan 5, D6, chooseReplica):
+ * not one replicaRefused refuses, `active` first, by the id's hash. A build with no set, a set of
+ * one, or a set whose every member is refused: `named`, whose answer (its 503 or 409) the create
+ * gives as a single build's. Reads the readiness facts once, and no record: the refusals are the
+ * failover sweep's memory and the host registry's, as the 503s' own fast paths read them.
+ */
+async function chooseMember(
+  deps: CpDeps,
+  d: TemplateDoc,
+  named: TemplateBuild,
+  key: string,
+): Promise<TemplateBuild> {
+  if (named.replica === undefined) return named;
+  const members = replicaSet(d, named);
+  if (members.length < 2) return named;
+  const facts = await readinessFacts(deps);
+  const kept = keptActive(d);
+  const ready = new Map(
+    members.map((m) => [
+      m.buildId,
+      readinessOf(m, facts.nowS, facts.placement, facts.attached, kept.has(m.buildId)),
+    ]),
+  );
+  return chooseReplica(
+    members,
+    named,
+    key,
+    (m) => replicaRefused(deps, m, ready.get(m.buildId)!, facts),
+    (m) => ready.get(m.buildId) === 'active',
+  );
+}
+
+/**
+ * Whether a create on member `b` would be refused now, or soon, while another member may serve
+ * (plan 5, D6):
+ * - the failover sweep holds a state for it (a drain's move, a takeover's wait, or stuck), with
+ *   failover on: orphanRefusal's `503 host_unavailable`;
+ * - its pin (its owner, else its builder) is not a fresh host (lost: silent past HOST_STALE_S),
+ *   or is draining, though its worker may still be listed: a takeover or a drain's move follows;
+ * - it reads `unavailable`: its worker won't start (goneOf's `template_unavailable`), its pin does
+ *   not hold it, or no room is left for it (`template_not_active` with no start coming).
+ */
+function replicaRefused(
+  deps: CpDeps,
+  b: TemplateBuild,
+  readiness: string,
+  facts: ReadinessFacts,
+): boolean {
+  if (deps.config.failover === true && deps.failover?.state(b.buildId) !== undefined) return true;
+  const pin = facts.pins?.get(b.buildId);
+  if (pin !== undefined) {
+    const host = facts.hosts.find((h) => h.id === pin);
+    if (!host || host.draining === true) return true;
+  }
+  return readiness === 'unavailable';
 }
 
 /**
@@ -4345,7 +4411,9 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         throw new CpError('invalid_request', 'template is required');
       if (b.activate !== undefined && typeof b.activate !== 'boolean')
         throw new CpError('invalid_request', 'activate must be true or false');
-      const template = await resolveForUse(deps, p, b.template);
+      // Drawn before the resolution: a replica set's member is chosen by it (plan 5, D6).
+      const id = sandboxId(deps.newId());
+      const template = await resolveForUse(deps, p, b.template, id);
       if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
         throw new CpError('invalid_request', `name must match ${NAME_RE}`);
       }
@@ -4434,7 +4502,6 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         await requireActive(deps, p, template, activate);
         // The record's clock reads after activation, as it did before the claim moved ahead of it.
         now = seconds(deps);
-        const id = sandboxId(deps.newId());
         // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
         // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
         const rec: SandboxRecord = {
