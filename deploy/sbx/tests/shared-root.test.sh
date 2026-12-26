@@ -835,3 +835,239 @@ setup
 (unset SBX_SHARED; "$BASH" "$SCRIPT" recover) >"$TMP/out" 2>&1 || fail 'recover without SBX_SHARED failed'
 ! grep -q '^umount\|^mount\|^systemctl' "$MOCK_LOG" && [[ "$(requests_left)" == 0 ]] || fail 'recover without SBX_SHARED acted or kept the requests'
 pass 'without SBX_SHARED, recover acts on nothing'
+
+# --- watch: the stopped-worker watch (host failover §6.4, plan 4c D11) -----------------------------
+# A shared worker whose unit cgroup holds a process in state T or t (/proc/<pid>/stat), or whose unit
+# cgroup or slice says `frozen 1`, at every tick for SBX_SHARED_STOPPED_S seconds (the fake clock,
+# moved only by the fake sleep: one tick a second): on an armed host, ok unlinked, every pool-N and
+# the unit cgroup killed (cgroup.kill), the mount cut in the background (umount -f) and
+# recover-watch-<id> filed, in that order, once per stop. Every acting test holds the cut in the
+# umount mock (cut-hang) and ends it, so no cut outlives its test. wbin wraps rm, umount and sleep:
+# rm notes whether the gate went before any kill; umount, which kills were written at the cut (the
+# cut runs in the background, so the request may already be there: the order of the start of the cut
+# and the request is the order of the watch's lines, and a request filed while the cut is held); sleep runs $MOCK_STATE/on-sleep-<n> at its n-th call (a stop that
+# changes between ticks).
+mkdir -p "$TMP/wbin"
+cat >"$TMP/wbin/rm" <<'MOCK'
+#!/usr/bin/env bash
+for a in "$@"; do
+  [[ "$a" != "$SBX_SHARED_STATE/ok" ]] && continue
+  n=0
+  for k in "$CG"/sbx.slice/*/*/cgroup.kill; do [[ "$(cat "$k" 2>/dev/null)" != 1 ]] || n=$((n + 1)); done
+  echo "gate unlinked after $n kills" >>"$MOCK_LOG"
+done
+exec /bin/rm "$@"
+MOCK
+cat >"$TMP/wbin/umount" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$1" == -f ]]; then
+  k=''
+  for f in "$CG"/sbx.slice/*/*/cgroup.kill; do [[ "$(cat "$f" 2>/dev/null)" != 1 ]] || k="$k ${f#"$CG"/sbx.slice/}"; done
+  echo "killed at cut:$k" >>"$MOCK_LOG"
+fi
+exec "$MOCK_BIN/umount" "$@"
+MOCK
+cat >"$TMP/wbin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+n=$(($(cat "$MOCK_STATE/sleeps" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$MOCK_STATE/sleeps"
+"$MOCK_BIN/sleep" "$@"
+[[ ! -f "$MOCK_STATE/on-sleep-$n" ]] || bash "$MOCK_STATE/on-sleep-$n"
+MOCK
+chmod +x "$TMP/wbin"/*
+export MOCK_BIN="$TMP/bin"
+
+# wsetup: setup, then the watch's host: no SBX_SHARED directory at all (the watch reads no mount),
+# no request, the gate open and armed; each of w1, w2 (shared) and w3 (not) has a unit cgroup with
+# one process (pid 41, 42, 43) in state S, and two pool-N VM cgroups beside it, each with a
+# cgroup.kill. The mock's own mount point stays in mountinfo.
+wsetup() {
+  setup
+  rm -rf "$MP"
+  rm -f "$SBX_SHARED_STATE"/recover-* "$MOCK_STATE/sleeps"
+  echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"
+  echo '{"since":5}' >"$SBX_SHARED_STATE/armed"
+  local id n=40 d
+  for id in w1 w2 w3; do
+    n=$((n + 1))
+    for d in "sbx-worker@$id.service" pool-1 pool-2; do
+      mkdir -p "$CG/sbx.slice/sbx-$id.slice/$d"
+      : >"$CG/sbx.slice/sbx-$id.slice/$d/cgroup.kill"
+      echo 'populated 1' >"$CG/sbx.slice/sbx-$id.slice/$d/cgroup.events"
+    done
+    echo "$n" >"$CG/sbx.slice/sbx-$id.slice/sbx-worker@$id.service/cgroup.procs"
+    pstate "$n" S
+  done
+  unset SBX_SHARED_STOPPED_S
+  mkfifo "$MOCK_STATE/cut-hang"
+}
+pstate() { # pstate PID STATE: the process's /proc/<pid>/stat, its command name with a space and a paren
+  mkdir -p "$SBX_SYS_ROOT/proc/$1"
+  echo "$1 (microvm-worker (x) y) $2 1 $1 $1 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 12 0 300 1000000 500" >"$SBX_SYS_ROOT/proc/$1/stat"
+}
+UNIT1="$CG/sbx.slice/sbx-w1.slice/sbx-worker@w1.service"
+# watch N: N ticks of the watch, its output in $TMP/out.
+watch() { (PATH="$TMP/wbin:$PATH" SBX_SHARED_WATCH_TICKS="$1" "$BASH" "$SCRIPT" watch) >"$TMP/out" 2>&1; }
+# cut_ended: the cut the watch started is held in the umount mock: end it (blocks until it is there,
+# so each caller first checks the request, which is filed only after the cut started).
+cut_ended() { local pid; read -r pid <"$MOCK_STATE/cut-hang" && kill "$pid"; }
+wlines() { jq -r 'select(.sharedWatch != null) | .sharedWatch' "$TMP/out" | tr '\n' ' '; }
+kills() { local f k=''; for f in "$CG"/sbx.slice/*/*/cgroup.kill; do [[ "$(cat "$f")" != 1 ]] || k="$k ${f#"$CG"/sbx.slice/}"; done; printf '%s' "${k# }"; }
+W1_KILLS='sbx-w1.slice/pool-1/cgroup.kill sbx-w1.slice/pool-2/cgroup.kill sbx-w1.slice/sbx-worker@w1.service/cgroup.kill'
+acted_w1() { # the full fence for w1, by its reason
+  [[ ! -e "$SBX_SHARED_STATE/ok" ]] || fail "the gate is still open: $(cat "$TMP/out")"
+  [[ "$(kills)" == "$W1_KILLS" ]] || fail "not every pool-N and the unit cgroup of w1 (and nothing else) was killed: $(kills)"
+  [[ -f "$SBX_SHARED_STATE/recover-watch-w1" ]] || fail "no request: $(ls "$SBX_SHARED_STATE")"
+  jq -e --arg r "$1" '.worker == "w1" and .reason == $r and (.at | numbers)' "$SBX_SHARED_STATE/recover-watch-w1" >/dev/null ||
+    fail "the request is not {worker, reason: $1, at}: $(cat "$SBX_SHARED_STATE/recover-watch-w1")"
+}
+quiet() { # nothing done: the gate open, nothing killed, no request, no cut
+  [[ -e "$SBX_SHARED_STATE/ok" && -z "$(kills)" && "$(requests_left)" == 0 ]] && ! grep -q '^umount' "$MOCK_LOG" ||
+    fail "$1: the watch acted (ok $([[ -e "$SBX_SHARED_STATE/ok" ]] && echo there || echo gone), kills '$(kills)', $(requests_left) requests): $(cat "$TMP/out")"
+}
+
+# A stopped worker (T) at the default bound: the 11th tick (10 s stopped) acts, in the fence's order.
+wsetup
+pstate 41 T
+watch 11 || fail "watch exited $?"
+[[ -f "$SBX_SHARED_STATE/recover-watch-w1" ]] || fail "no request while the cut is still held: $(cat "$TMP/out")"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+grep -qxF 'gate unlinked after 0 kills' "$MOCK_LOG" || fail "the gate was not unlinked before the kills: $(cat "$MOCK_LOG")"
+grep -qxF "killed at cut: $W1_KILLS" "$MOCK_LOG" || fail "the cut came before the kills: $(cat "$MOCK_LOG")"
+grep -qxF "umount -f $MP" "$MOCK_LOG" || fail "no umount -f of the mount that holds SBX_SHARED: $(cat "$MOCK_LOG")"
+[[ "$(wlines)" == 'start stopped gate_closed killed cut request ' ]] || fail "the watch's lines are not one per step, in order: $(wlines)"
+jq -e 'select(.sharedWatch == "stopped") | .worker == "w1" and .how == "T" and .forS == "10"' "$TMP/out" >/dev/null || fail "the stopped line: $(cat "$TMP/out")"
+while IFS= read -r l; do jq -e . >/dev/null 2>&1 <<<"$l" || fail "an output line is not JSON: $l"; done <"$TMP/out"
+[[ -z "$(find "$SBX_SHARED_STATE" -name '.recover-*')" ]] || fail "the request's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
+! grep -q '^mount \|^umount -l\|^systemctl\|^dd ' "$MOCK_LOG" || fail "the watch did more than its four steps: $(cat "$MOCK_LOG")"
+[[ ! -e "$MP" ]] || fail 'the watch created the mount point'
+pass 'watch: a shared worker stopped (T) for SBX_SHARED_STOPPED_S: the gate unlinked, its VMs and the worker killed, the mount cut in the background and a recovery requested, in that order; no mount read'
+
+# One tick short of the bound: nothing.
+wsetup
+pstate 41 T
+watch 10 || fail "watch exited $?"
+quiet 'stopped one tick short of the bound'
+pass 'watch: a stop one tick short of the bound is left alone'
+
+# A stop that ends before the bound: the count starts again at the next stop. SBX_SHARED_STOPPED_S=3:
+# T at ticks 1-3 (2 s), S at tick 4, T again from tick 5: by tick 7 it has been stopped 2 s.
+wsetup
+export SBX_SHARED_STOPPED_S=3
+pstate 41 T
+printf 'echo "41 (w) S 1" >%q\n' "$SBX_SYS_ROOT/proc/41/stat" >"$MOCK_STATE/on-sleep-3"
+printf 'echo "41 (w) T 1" >%q\n' "$SBX_SYS_ROOT/proc/41/stat" >"$MOCK_STATE/on-sleep-4"
+watch 7 || fail "watch exited $?"
+quiet 'a stop that ended and began again'
+rm -f "$MOCK_STATE/sleeps" "$MOCK_STATE"/on-sleep-*
+watch 4 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 3 s'
+cut_ended
+pass 'watch: a stop that ends before the bound starts the count again; SBX_SHARED_STOPPED_S sets the bound'
+
+# A debugger (t), a frozen unit cgroup, a frozen slice: each acts. The frozen worker's process is S.
+for c in t unit slice; do
+  wsetup
+  case "$c" in
+  t) pstate 41 t; want='worker_stopped: w1 (t) for 10 s' ;;
+  unit) printf 'populated 1\nfrozen 1\n' >"$UNIT1/cgroup.events"; want='worker_stopped: w1 (frozen) for 10 s' ;;
+  slice) printf 'populated 1\nfrozen 1\n' >"$CG/sbx.slice/sbx-w1.slice/cgroup.events"; want='worker_stopped: w1 (frozen) for 10 s' ;;
+  esac
+  watch 11 || fail "watch ($c) exited $?"
+  acted_w1 "$want"
+  cut_ended
+done
+pass 'watch: a traced worker (t), a frozen unit cgroup and a frozen slice each act'
+
+# An unshared worker stopped, and a shared one whose unit cgroup is empty in a frozen slice: never.
+wsetup
+pstate 43 T
+printf 'populated 1\nfrozen 1\n' >"$CG/sbx.slice/sbx-w2.slice/cgroup.events"
+: >"$CG/sbx.slice/sbx-w2.slice/sbx-worker@w2.service/cgroup.procs"
+watch 25 || fail "watch exited $?"
+quiet 'an unshared worker stopped, a shared one with no process'
+pass 'watch: an unshared worker, and a shared one with an empty unit cgroup, are never acted on'
+
+# A worker stopping (systemd's stop is SIGTERM: its process runs on, may wait in D, and ends a
+# zombie) or draining (no signal at all): never acted on.
+wsetup
+pstate 41 Z
+pstate 42 D
+watch 25 || fail "watch exited $?"
+quiet 'a worker stopping'
+pass 'watch: a worker stopping (D, a zombie) is never acted on'
+
+# An unarmed host (no recovery marker): one line, nothing written or killed, the gate left. Armed
+# later with the worker still stopped, it acts.
+wsetup
+rm -f "$SBX_SHARED_STATE/armed"
+pstate 41 T
+watch 25 || fail "watch exited $?"
+quiet 'an unarmed host'
+[[ "$(wlines)" == 'start unarmed ' ]] || fail "an unarmed host is not one unarmed line: $(wlines)"
+[[ ! -e "$SBX_SHARED_STATE/armed" ]] || fail 'the watch wrote the recovery marker'
+echo '{"since":5}' >"$SBX_SHARED_STATE/armed"
+rm -f "$MOCK_STATE/sleeps"
+watch 11 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+pass 'watch: on an unarmed host a stop is logged once and nothing is touched; armed, it acts'
+
+# Once per stop: a second bound's worth of ticks files no second request and cuts no second time
+# while the slice holds a process; once it is empty, the marker goes, and a new stop acts again.
+wsetup
+pstate 41 T
+watch 31 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+[[ "$(grep -c '^umount -f' "$MOCK_LOG")" == 1 && "$(jq -r 'select(.sharedWatch == "request") | .worker' "$TMP/out" | wc -l | tr -d ' ')" == 1 ]] ||
+  fail "a stop was acted on more than once: $(cat "$TMP/out")"
+rm -f "$SBX_SHARED_STATE/recover-watch-w1"
+echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"
+for f in "$CG"/sbx.slice/*/*/cgroup.kill; do : >"$f"; done
+: >"$MOCK_LOG"
+watch 11 || fail "watch exited $?"
+quiet 'a restarted watch, the slice still populated'
+echo 'populated 0' >"$CG/sbx.slice/sbx-w1.slice/cgroup.events"
+watch 1 || fail "watch exited $?"
+[[ -z "$(find "$SBX_SHARED_STATE" -name '.watch-*')" ]] || fail "the once-per-stop marker outlived the empty slice: $(ls -a "$SBX_SHARED_STATE")"
+echo 'populated 1' >"$CG/sbx.slice/sbx-w1.slice/cgroup.events"
+rm -f "$MOCK_STATE/sleeps"
+watch 11 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+pass 'watch: one action per stop, also across a restart of the watch, until the slice is empty; a new stop acts again'
+
+# A kill that cannot be written (no cgroup.kill): said, and the cut and the request follow. No
+# network mount holds SBX_SHARED: no cut, the request all the same.
+wsetup
+rm -f "$CG/sbx.slice/sbx-w1.slice/pool-2/cgroup.kill" "$MOCK_STATE/cut-hang"
+awk -v p="$MP" '$5 != p' "$MI" >"$MI.tmp" && mv "$MI.tmp" "$MI"
+pstate 41 T
+watch 11 || fail "watch exited $?"
+jq -e 'select(.sharedWatch == "killed") | .failed == "pool-2"' "$TMP/out" >/dev/null || fail "a failed kill is not said: $(cat "$TMP/out")"
+jq -e 'select(.sharedWatch == "cut") | .why | startswith("no network mount")' "$TMP/out" >/dev/null || fail "no mount is not said: $(cat "$TMP/out")"
+! grep -q '^umount' "$MOCK_LOG" || fail 'cut with nothing mounted'
+[[ -f "$SBX_SHARED_STATE/recover-watch-w1" && ! -e "$SBX_SHARED_STATE/ok" ]] || fail "no request or gate left open: $(ls "$SBX_SHARED_STATE")"
+pass 'watch: a kill that fails is said and the fence goes on; with nothing mounted no cut, a request all the same'
+
+# watch --times: SBX_SHARED_STOPPED_S + 2 (12 at the default); a bad setting is exit 2.
+for c in ':12' '2:4' '30:32'; do
+  v="${c%%:*}"
+  (if [[ -n "$v" ]]; then export SBX_SHARED_STOPPED_S="$v"; else unset SBX_SHARED_STOPPED_S; fi; "$BASH" "$SCRIPT" watch --times) >"$TMP/out" 2>&1 ||
+    fail "watch --times (SBX_SHARED_STOPPED_S=$v) exited $?"
+  [[ "$(cat "$TMP/out")" == "{\"stopWatchS\":${c#*:}}" ]] || fail "watch --times at SBX_SHARED_STOPPED_S=$v: $(cat "$TMP/out")"
+done
+for v in 1 31 0 010 x ''; do
+  rc=0; SBX_SHARED_STOPPED_S="$v" "$BASH" "$SCRIPT" watch --times >"$TMP/out" 2>&1 || rc=$?
+  if [[ -z "$v" ]]; then [[ "$rc" == 0 ]] || fail "an empty SBX_SHARED_STOPPED_S is not the default"; continue; fi
+  [[ "$rc" == 2 ]] && grep -q 'SBX_SHARED_STOPPED_S must be whole seconds, 2 to 30' "$TMP/out" || fail "watch --times took SBX_SHARED_STOPPED_S=$v (rc $rc)"
+  rc=0; SBX_SHARED_STOPPED_S="$v" SBX_SHARED_WATCH_TICKS=1 "$BASH" "$SCRIPT" watch >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 2 ]] || fail "watch took SBX_SHARED_STOPPED_S=$v (rc $rc)"
+done
+rc=0; "$BASH" "$SCRIPT" watch --now >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 2 ]] || fail "watch --now was taken (rc $rc)"
+(unset SBX_SHARED; SBX_SHARED_WATCH_TICKS=1 "$BASH" "$SCRIPT" watch) >"$TMP/out" 2>&1 || fail 'watch without SBX_SHARED failed'
+jq -e 'select(.sharedRoot == "off")' "$TMP/out" >/dev/null || fail "watch without SBX_SHARED does not say off: $(cat "$TMP/out")"
+pass 'watch --times prints SBX_SHARED_STOPPED_S + 2 (12 at the default); 1, 31 and malformed values are exit 2; without SBX_SHARED the watch is off'

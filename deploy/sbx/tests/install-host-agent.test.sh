@@ -203,7 +203,19 @@ grep -qxF 'systemctl enable --now sbx-shared-recover.path' "$MOCK_LOG" || fail '
 for f in "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
   grep -qxF "host-agent $f" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list $f"
 done
-pass 'the install writes the bundle with its modes, the scripts, six units and the manifest, enables both timers and the recovery path unit, and checks'
+# The stopped-worker watch (plan 4c D11): its unit, in the host's mount namespace, run from the
+# installed script with this host's env file, restarted always, in the manifest; not enabled while
+# host-agent.env sets no SBX_SHARED (this bundle's).
+grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-shared-root.sh watch" "$SBX_UNIT_DIR/sbx-shared-watch.service" &&
+  grep -qxF "EnvironmentFile=$SBX_ENV_DIR/host-agent.env" "$SBX_UNIT_DIR/sbx-shared-watch.service" &&
+  grep -qxF 'Type=simple' "$SBX_UNIT_DIR/sbx-shared-watch.service" && grep -qxF 'Restart=always' "$SBX_UNIT_DIR/sbx-shared-watch.service" ||
+  fail "the watch's unit does not run the installed script from this host's env file, restarted always: $(cat "$SBX_UNIT_DIR/sbx-shared-watch.service")"
+! grep -qE '^(PrivateTmp|PrivateDevices|PrivateNetwork|PrivateUsers|PrivateMounts|ProtectHome|ProtectSystem|ProtectKernel[A-Za-z]*|ProtectControlGroups|ProtectProc|ProtectHostname|ProtectClock|MountFlags|RootDirectory|RootImage|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|TemporaryFileSystem|BindPaths|BindReadOnlyPaths)=' \
+  "$SBX_UNIT_DIR/sbx-shared-watch.service" || fail "the watch's unit has a mount namespace option: its cut would not reach the host"
+grep -qxF "host-agent $SBX_UNIT_DIR/sbx-shared-watch.service" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list the watch's unit"
+! grep -q 'systemctl enable sbx-shared-watch\|systemctl restart sbx-shared-watch' "$MOCK_LOG" || fail 'the watch was enabled on a host without SBX_SHARED'
+grep -qxF 'systemctl disable --now sbx-shared-watch.service' "$MOCK_LOG" || fail 'the watch was not disabled on a host without SBX_SHARED'
+pass 'the install writes the bundle with its modes, the scripts, seven units and the manifest, enables both timers and the recovery path unit, and checks'
 
 # --- a re-run --------------------------------------------------------------------------------------
 printf 'SBX_DISK_FLOOR_GB=100\nGOFLAGS=-buildvcs=false\nSBX_AGENT_REPORT_REGISTRY=0\n' >>"$E"
@@ -220,6 +232,24 @@ grep -qxF BUILD_VM_MEMORY_BOUND=auto "$E" && [[ "$(grep -c '^BUILD_VM_MEMORY_BOU
 [[ ! -e "$SBX_ENV_DIR/host-agent/worker-defaults.env" ]] || fail 'a bundle without worker-defaults.env kept the old copy'
 ! grep -q "host-agent $SBX_ENV_DIR/host-agent/worker-defaults.env" "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists a removed file'
 pass "a re-run keeps the operator's own lines and SBX_KERNEL, takes the bundle's values, and drops files the bundle no longer has"
+
+# With an SBX_SHARED line in host-agent.env, the watch is enabled and restarted (its script may be
+# new); the line gone, a re-run disables it.
+cp "$E" "$TMP/env.saved"
+mkdir -p "$TMP/shared" "$TMP/shared-state"
+printf 'SBX_SHARED=%s\nSBX_SHARED_STATE=%s\nSBX_MOUNT_SCRIPT=%s\n' "$TMP/shared" "$TMP/shared-state" "$TMP/no-mount-script" >>"$E"
+: >"$MOCK_LOG"
+install_agent "$b" --src "$CHECKOUT" || fail "a re-run with SBX_SHARED failed: $(cat "$TMP/out")"
+en="$({ grep -n '^systemctl enable sbx-shared-watch.service$' "$MOCK_LOG" || true; } | cut -d: -f1)"
+re="$({ grep -n '^systemctl restart sbx-shared-watch.service$' "$MOCK_LOG" || true; } | cut -d: -f1)"
+[[ -n "$en" && -n "$re" && "$en" -lt "$re" ]] || fail "the watch was not enabled, then restarted: $(grep shared-watch "$MOCK_LOG")"
+grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active' "$TMP/out" || fail "the install's check does not report the watch: $(cat "$TMP/out")"
+cp "$TMP/env.saved" "$E"
+: >"$MOCK_LOG"
+install_agent "$b" --src "$CHECKOUT" || fail "a re-run without SBX_SHARED failed: $(cat "$TMP/out")"
+grep -qxF 'systemctl disable --now sbx-shared-watch.service' "$MOCK_LOG" && ! grep -q 'systemctl restart sbx-shared-watch' "$MOCK_LOG" ||
+  fail "a re-run without SBX_SHARED did not disable the watch: $(grep shared-watch "$MOCK_LOG")"
+pass 'the watch is enabled and restarted with SBX_SHARED in host-agent.env, and disabled without it'
 
 # --- --check ---------------------------------------------------------------------------------------
 # As the install runs it: with the unit's PATH, so a tool only on this shell's PATH does not count.
@@ -315,6 +345,12 @@ grep -q '^ok    shared root: ok since 5: the gate is open' "$TMP/out" || fail "o
 (cd "$TMP" && bash -c "PATH='$SBX_UNIT_PATH' SBX_ENV_DIR='$SBX_ENV_DIR' SBX_SRV='$SBX_SRV' '$SBX_LIBEXEC_DIR/sbx-host-agent.sh' --check") >"$TMP/out" 2>&1 ||
   fail "the installed agent's check failed: $(cat "$TMP/out")"
 grep -q '^ok    shared root: ok since 5' "$TMP/out" || fail "the installed agent did not read the installed script: $(cat "$TMP/out")"
+# The stopped-worker watch: its unit active, ok; not active, a FAIL (no stopWatchS: failover off).
+check || fail "an active watch failed the check: $(cat "$TMP/out")"
+grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active' "$TMP/out" || fail "an active watch is not reported: $(cat "$TMP/out")"
+rc=0; MOCK_TIMERS_INACTIVE=1 check || rc=$?
+[[ "$rc" == 1 ]] && grep -q '^FAIL  stopped-worker watch: sbx-shared-watch.service is not active: .*stopWatchS' "$TMP/out" ||
+  fail "a watch not active is not a FAIL (rc $rc): $(cat "$TMP/out")"
 rm -f "$TMP/shared-state/ok"; printf '{"since":6,"reason":"not_mounted: no network mount holds /srv/cx"}\n' >"$TMP/shared-state/unreachable"
 check || fail "an unreachable shared root failed the check (a warning): $(cat "$TMP/out")"
 grep -q '^warn  shared root: unreachable since 6 (not_mounted: no network mount holds /srv/cx): shared workers stay stopped' "$TMP/out" || fail "unreachable is not a warning: $(cat "$TMP/out")"
@@ -469,11 +505,12 @@ pass 'the check reports each item, fails on a refused token, an unreachable cont
 bash "$INSTALL" --uninstall-host-agent >"$TMP/out" 2>&1 || fail "the uninstall failed: $(cat "$TMP/out")"
 grep -q 'systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer' "$MOCK_LOG" || fail 'the timers were not disabled'
 grep -qxF 'systemctl disable --now sbx-shared-recover.path' "$MOCK_LOG" || fail 'the recovery path unit was not disabled'
-for f in "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.service" \
+grep -qxF 'systemctl disable --now sbx-shared-watch.service' "$MOCK_LOG" || fail 'the watch was not disabled'
+for f in "$SBX_UNIT_DIR/sbx-shared-watch.service" "$E" "$SBX_ENV_DIR/host-agent.token" "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" "$SBX_UNIT_DIR/sbx-host-agent.service" \
   "$SBX_UNIT_DIR/sbx-host-agent-wanted.timer" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" \
   "$SBX_UNIT_DIR/sbx-shared-recover.service"; do
   [[ ! -e "$f" ]] || fail "the uninstall left $f"
 done
 ! grep -q '^host-agent ' "$SBX_ENV_DIR/manifest" || fail 'the manifest still lists host-agent files'
 [[ -d "$SBX_SRV/go" ]] || fail "the uninstall removed the agent's Go cache (state, kept like workspace data)"
-pass 'the uninstall disables the timers and the recovery path unit and removes exactly the files the manifest lists'
+pass 'the uninstall disables the timers, the recovery path unit and the watch, and removes exactly the files the manifest lists'

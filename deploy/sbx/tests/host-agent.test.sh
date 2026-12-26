@@ -329,7 +329,8 @@ cp "$TMP/bin/template-build" "$TMP/template-build.orig" # later sections replace
 # $MOCK_STATE/shared-check-rc (default 0); with the fifo $MOCK_STATE/shared-check-stuck it first leaves
 # a child that holds its output and blocks on that fifo until the test opens it (a probe stuck in D
 # state on a dead mount). status prints $MOCK_STATE/shared-status (default ok since 1), or with
-# shared-status-rc fails with it.
+# shared-status-rc fails with it. watch --times prints $MOCK_STATE/watch-times (default
+# {"stopWatchS":12}), or with watch-times-rc fails with it.
 cat >"$TMP/bin/sbx-shared-root" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$MOCK_STATE/shared-calls"
@@ -342,6 +343,10 @@ check)
 status)
   [[ ! -f "$MOCK_STATE/shared-status-rc" ]] || { echo 'sbx-shared-root: status failed' >&2; exit "$(cat "$MOCK_STATE/shared-status-rc")"; }
   if [[ -f "$MOCK_STATE/shared-status" ]]; then cat "$MOCK_STATE/shared-status"; else echo '{"state":"ok","since":1}'; fi ;;
+watch)
+  [[ "$*" == 'watch --times' ]] || exit 2
+  [[ ! -f "$MOCK_STATE/watch-times-rc" ]] || { echo 'sbx-shared-root: SBX_SHARED_STOPPED_S must be whole seconds, 2 to 30' >&2; exit "$(cat "$MOCK_STATE/watch-times-rc")"; }
+  if [[ -f "$MOCK_STATE/watch-times" ]]; then cat "$MOCK_STATE/watch-times"; else echo '{"stopWatchS":12}'; fi ;;
 *) exit 2 ;;
 esac
 MOCK
@@ -1042,14 +1047,17 @@ start)
 # ... UNIT (the drain's check): KEY=VALUE lines, in systemd's order, not the asked one: ActiveState
 # from state-<unit> (default active with active-<unit>, else inactive), Result from result-<unit>
 # (default success), ExecMainStatus from status-<unit> (0), NRestarts from nrestarts-<unit> (0),
-# InvocationID from inv-<unit> (inv1). show --timestamp=unix -p InactiveEnterTimestamp: @<exit-at-<unit>>.
+# InvocationID from inv-<unit> (inv1). show --timestamp=unix -p InactiveEnterTimestamp: @<exit-at-<unit>>
+# (without --timestamp=unix, systemd's default form, which is not seconds).
 show)
   u="${!#}"
   if [[ "$*" == *ConditionResult* && -f "$MOCK_STATE/start-skipped-$u" ]]; then echo no
   elif [[ "$*" == *ConditionResult* ]]; then echo yes
-  elif [[ "$*" == *InactiveEnterTimestamp* ]]; then
+  elif [[ "$*" == *InactiveEnterTimestamp* && " $* " == *' --timestamp=unix '* ]]; then
     # --timestamp=unix: @<exit-at-<unit>>, or empty when it never went inactive.
     [[ ! -f "$MOCK_STATE/exit-at-$u" ]] || printf '@%s\n' "$(<"$MOCK_STATE/exit-at-$u")"
+  elif [[ "$*" == *InactiveEnterTimestamp* ]]; then
+    [[ ! -f "$MOCK_STATE/exit-at-$u" ]] || echo 'Sat 2026-12-26 10:00:00 UTC'
   elif [[ "$*" == *ActiveState* ]]; then
     a=inactive; [[ ! -f "$MOCK_STATE/active-$u" ]] || a=active; [[ ! -f "$MOCK_STATE/state-$u" ]] || a="$(<"$MOCK_STATE/state-$u")"
     printf 'NRestarts=%s\nExecMainStatus=%s\nResult=%s\nInvocationID=%s\nActiveState=%s\n' \
@@ -2229,6 +2237,36 @@ grep -q '"agent":"error".*no worker binary' "$TMP/out" || fail 'no worker binary
 # None of the settings and no worker: an empty fence.
 FWO_T='' FWO_A='' FWO_B='' FWO_BIN="$TMP/no-such-worker" SBX_SHARED="$SH" fwo || fail 'the bare fence run failed'
 fence_is '{}' 'a host with no settings and no worker does not send an empty fence'
+# The stopped-worker watch's bound (plan 4c D11): stopWatchS, from sbx-shared-root.sh watch --times,
+# only while sbx-shared-watch.service is active; not active, left out with no error line (the
+# control plane reads the fence incomplete: failover off). Active but unable to say (a failure, a line
+# that is not one object with a whole number of seconds): left out, with an error line.
+FULL='"sessionTimeoutS":60,"sessionAutocloseS":300,"blocklistOnTimeout":true,'"$WT"
+touch "$TMP/state/active-sbx-shared-watch.service"
+SBX_SHARED="$SH" fwo || fail 'the fence run with the watch active failed'
+fence_is "{$FULL,\"stopWatchS\":12}" "the watch's bound is not reported while its unit is active"
+grep -qx 'watch --times' "$TMP/state/shared-calls" || fail "the bound was not read from watch --times: $(cat "$TMP/state/shared-calls")"
+! grep -q '"agent":"error"' "$TMP/out" || fail "the watch's bound is an error line: $(cat "$TMP/out")"
+echo '{"stopWatchS":32}' >"$TMP/state/watch-times"
+SBX_SHARED="$SH" fwo || fail 'the fence run with a longer watch bound failed'
+fence_is "{$FULL,\"stopWatchS\":32}" "the watch's own bound is not the one reported"
+for bad in '' 'x' '{"stopWatchS":0}' '{"stopWatchS":"12"}' '{"stopWatchS":1.5}' '{}' '{"stopWatchS":12}{"stopWatchS":12}'; do
+  printf '%s\n' "$bad" >"$TMP/state/watch-times"
+  SBX_SHARED="$SH" fwo || fail "the fence run with watch --times printing '$bad' failed"
+  fence_is "{$FULL}" "a watch --times line '$bad' is not left out"
+  errs | grep -qF "watch --times printed '$bad'" || fail "a watch --times line '$bad' is not an error line: $(cat "$TMP/out")"
+done
+rm -f "$TMP/state/watch-times"
+echo 2 >"$TMP/state/watch-times-rc"
+SBX_SHARED="$SH" fwo || fail 'the fence run with a failing watch --times failed'
+fence_is "{$FULL}" 'a failing watch --times is not left out'
+errs | grep -q 'watch --times exited 2 (.*SBX_SHARED_STOPPED_S' || fail "a failing watch --times is not an error line naming why: $(cat "$TMP/out")"
+rm -f "$TMP/state/watch-times-rc" "$TMP/state/active-sbx-shared-watch.service" "$TMP/state/shared-calls"
+SBX_SHARED="$SH" fwo || fail 'the fence run with the watch not active failed'
+fence_is "{$FULL}" "the watch's bound is reported while its unit is not active"
+! grep -q '"agent":"error"' "$TMP/out" || fail "a watch not active is an error line: $(cat "$TMP/out")"
+! grep -qx 'watch --times' "$TMP/state/shared-calls" || fail 'watch --times was asked while the unit is not active'
+grep -q 'systemctl is-active --quiet sbx-shared-watch.service' "$MOCK_LOG" || fail "the watch's unit was not asked: $(grep systemctl "$MOCK_LOG")"
 # Bad settings refused (exit 2) before any call, naming the variable.
 for kv in SBX_CEPH_SESSION_TIMEOUT_S=0 SBX_CEPH_SESSION_TIMEOUT_S=060 SBX_CEPH_SESSION_TIMEOUT_S=60.0 SBX_CEPH_SESSION_AUTOCLOSE_S=300.0 SBX_CEPH_SESSION_TIMEOUT_S=1.5 SBX_CEPH_SESSION_TIMEOUT_S='60 ' \
   SBX_CEPH_SESSION_AUTOCLOSE_S=0 SBX_CEPH_SESSION_AUTOCLOSE_S=-300 SBX_CEPH_SESSION_AUTOCLOSE_S=5m \
@@ -2239,7 +2277,7 @@ for kv in SBX_CEPH_SESSION_TIMEOUT_S=0 SBX_CEPH_SESSION_TIMEOUT_S=060 SBX_CEPH_S
   [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $kv"
 done
 rm -rf "$SH"
-pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an unset one left out, blocklist 1/0 as true/false) and the worker'"'"'s -fence-times terms, each the largest over the worker defaults and every installed worker'"'"'s env, never the agent'"'"'s own (a failure, no binary or output other than one JSON object of five whole numbers, an older worker'"'"'s four included, leaves them out, with an error line naming the env file or the output); none without SBX_SHARED; a bad setting is refused before any call'
+pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an unset one left out, blocklist 1/0 as true/false) and the worker'"'"'s -fence-times terms, each the largest over the worker defaults and every installed worker'"'"'s env, never the agent'"'"'s own (a failure, no binary or output other than one JSON object of five whole numbers, an older worker'"'"'s four included, leaves them out, with an error line naming the env file or the output); stopWatchS from watch --times only while sbx-shared-watch.service is active (not active: left out, no error line; active but unable to say: left out, an error line); none without SBX_SHARED; a bad setting is refused before any call'
 
 # 27e. The shared root's gate and report (host failover §6.7, plan 4b D8, D11): with SBX_SHARED, each
 #      inventory first runs sbx-shared-root.sh check, in a scope of its own (systemd-run --scope), its
@@ -2413,8 +2451,9 @@ FS="$TMP/shared.fstab"
 printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER,noauto 0 0\n' "$SH" >"$FS"; chmod 600 "$FS"
 SBX_SHARED_FSTAB="$FS" SBX_SHARED_STALE_S=600 SBX_SHARED_PROBE_S=30 SBX_SHARED_CUT_S=30 SBX_SHARED_MOUNT_S=120 SBX_SHARED_RETRY_S=0 swo ||
   fail "good shared root settings were refused: $(cat "$TMP/out")"
-SBX_SHARED_STALE_S=45 SBX_SHARED_PROBE_S=1 SBX_SHARED_CUT_S=1 SBX_SHARED_MOUNT_S=1 SBX_SHARED_RETRY_S=3600 swo || fail "the lowest bounds were refused: $(cat "$TMP/out")"
-for kv in SBX_SHARED_STALE_S=0 SBX_SHARED_STALE_S=44 SBX_SHARED_STALE_S=601 SBX_SHARED_STALE_S=060 SBX_SHARED_STALE_S=1.5 SBX_SHARED_STALE_S=x \
+SBX_SHARED_STALE_S=45 SBX_SHARED_PROBE_S=1 SBX_SHARED_CUT_S=1 SBX_SHARED_MOUNT_S=1 SBX_SHARED_RETRY_S=3600 SBX_SHARED_STOPPED_S=2 swo || fail "the lowest bounds were refused: $(cat "$TMP/out")"
+SBX_SHARED_STOPPED_S=30 swo || fail "the watch's highest bound was refused: $(cat "$TMP/out")"
+for kv in SBX_SHARED_STOPPED_S=0 SBX_SHARED_STOPPED_S=1 SBX_SHARED_STOPPED_S=31 SBX_SHARED_STOPPED_S=010 SBX_SHARED_STOPPED_S=x SBX_SHARED_STALE_S=0 SBX_SHARED_STALE_S=44 SBX_SHARED_STALE_S=601 SBX_SHARED_STALE_S=060 SBX_SHARED_STALE_S=1.5 SBX_SHARED_STALE_S=x \
   SBX_SHARED_PROBE_S=0 SBX_SHARED_PROBE_S=31 SBX_SHARED_PROBE_S=05 SBX_SHARED_CUT_S=0 SBX_SHARED_CUT_S=31 \
   SBX_SHARED_MOUNT_S=0 SBX_SHARED_MOUNT_S=121 SBX_SHARED_RETRY_S=3601 SBX_SHARED_RETRY_S=01 SBX_SHARED_RETRY_S=-1; do
   : >"$MOCK_LOG"
@@ -2423,6 +2462,7 @@ for kv in SBX_SHARED_STALE_S=0 SBX_SHARED_STALE_S=44 SBX_SHARED_STALE_S=601 SBX_
   [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $kv"
 done
 grep -q '0 is shared-root.sh.s test seam' <(env SBX_SHARED_PROBE_S=0 SBX_SHARED="$SH" bash "$A" --wanted-only 2>&1) || fail 'a 0 bound is refused without saying why'
+! grep -q 'test seam' <(env SBX_SHARED_STOPPED_S=0 SBX_SHARED="$SH" bash "$A" --wanted-only 2>&1) || fail "the watch's 0 is refused as a test seam (it is not one)"
 printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER 0 0\nmon1:/x /mnt/y ceph name=sbx 0 0\n' "$SH" >"$TMP/two.fstab"
 printf 'nfs1:/export %s nfs4 rw 0 0\n' "$SH" >"$TMP/nfs.fstab"
 printf 'mon1:6789:/volumes/cx %s/elsewhere ceph name=sbx,secret=KEYMARKER 0 0\n' "$TMP" >"$TMP/away.fstab"
@@ -3613,7 +3653,20 @@ for c in 'armed 1000 released' 'armed 400 failed' 'unarmed 1000 failed'; do
   else want="[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: success/0\"}]"; fi
   [[ "$(dreports)" == "$want" ]] || fail "an asked unit stopped outside the drain ($c): $(dreports)"
 done
-pass 'a worker that dies mid-drain or is restarted (NRestarts, invocation) is drain_failed unit_failed, the new process never asked; one stopped outside the drain is released idle only after a cut since its exit on an armed host'
+# The same release-worthy stop (an armed host, a cut since the exit) with a cgroup still populated
+# (a pool-N VM, or the unit's own): drain_failed cgroup_left, never released.
+for cg in pool-1 "$UD"; do
+  dr_setup
+  printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+  dr_run || fail "the ask before the outside stop with $cg left failed"
+  rm -f "$TMP/state/active-$UD"; echo 500 >"$TMP/state/exit-at-$UD"
+  printf '{"state":"ok","since":1000}\n' >"$TMP/state/shared-status"
+  echo 'populated 1' >"$DCG/$cg/cgroup.events"
+  dr_run || fail "the run after the outside stop with $cg left failed"
+  [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"cgroup_left\"}]" ]] ||
+    fail "an asked unit stopped outside the drain, $cg still populated: $(dreports)"
+done
+pass 'a worker that dies mid-drain or is restarted (NRestarts, invocation) is drain_failed unit_failed, the new process never asked; one stopped outside the drain is released idle only after a cut since its exit on an armed host, and never with a cgroup left'
 
 # 68. a cgroup left populated (a pool-N VM, or the unit's own) is drain_failed cgroup_left
 for cg in pool-1 "$UD"; do

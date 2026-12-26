@@ -362,6 +362,12 @@
 #                            end every recovery stale. This agent's tests mock the script, so it
 #                            refuses 0 for all three, as --check (and so install-host.sh --host-agent)
 #                            does
+#   SBX_SHARED_STOPPED_S     2 to 30, default 10 (empty is the default): how long a shared worker
+#                            stays stopped (SIGSTOP, a debugger, a frozen cgroup) before the
+#                            stopped-worker watch (sbx-shared-watch.service, plan 4c D11) cuts the
+#                            shared root under it; its bound, this plus 2, is the inventory's
+#                            fence.stopWatchS, sent only while that unit is active (fence_report).
+#                            --check fails while it is not: without it no build moves anywhere
 #
 # The inventory's memory, sent on every run, so the control plane places workers by memory as well
 # as by SBX_ACTIVE_LIMIT: `memory: {memTotalMib, memAvailableMib, memPressureFull10, memFloorMib,
@@ -476,6 +482,7 @@ AGENT_MODE='' # main's: --once, --wanted-only or --check (check_settings stats S
 # its held line last said) and .agent-no-scope (the no-systemd-run warning said, once per boot).
 # SBX_SHARED_STATE is the script's own seam; SBX_SYSTEMD_RUN a test seam (a name not on PATH: none).
 SHARED_STATE_DIR="${SBX_SHARED_STATE:-/run/sbx/shared}" SYSTEMD_RUN="${SBX_SYSTEMD_RUN:-systemd-run}"
+SHARED_WATCH_UNIT=sbx-shared-watch.service # the stopped-worker watch (plan 4c D11): fence_watch
 BUILD_ID_RE='^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$'
 EGRESS=off EG_READ=0 EG_ACCEPTED=0 EG_REFUSED=0 EG_SKIPPED=0 EG_REJECTED=0 EG_NOT_OURS=0 EG_CODE=''
 EGRESS_BATCH=1000 EGRESS_BATCHES=10 EGRESS_BUDGET_S=120
@@ -538,11 +545,11 @@ check_settings() {
   # sbx-shared-root.sh's settings (it reads host-agent.env too), with its ranges but 0 for its probe,
   # cut and mount bounds (see the header). Empty is the default.
   local b lo hi
-  for b in SBX_SHARED_STALE_S:45:600 SBX_SHARED_PROBE_S:1:30 SBX_SHARED_CUT_S:1:30 SBX_SHARED_MOUNT_S:1:120 SBX_SHARED_RETRY_S:0:3600; do
+  for b in SBX_SHARED_STALE_S:45:600 SBX_SHARED_PROBE_S:1:30 SBX_SHARED_CUT_S:1:30 SBX_SHARED_MOUNT_S:1:120 SBX_SHARED_RETRY_S:0:3600 SBX_SHARED_STOPPED_S:2:30; do
     v="${b%%:*}" lo="${b#*:}" hi="${b##*:}"
     lo="${lo%:*}"
     [[ -z "${!v:-}" ]] || { [[ "${!v}" =~ ^(0|[1-9][0-9]{0,3})$ ]] && ((${!v} >= lo && ${!v} <= hi)); } ||
-      refuse "$v must be whole seconds, $lo to $hi, without a leading zero (sbx-shared-root.sh's bound)$([[ "${!v}" != 0 ]] || echo ": 0 is shared-root.sh's test seam, and would abandon every step at once")"
+      refuse "$v must be whole seconds, $lo to $hi, without a leading zero (sbx-shared-root.sh's bound)$([[ "${!v}" != 0 || ! "$v" =~ _(PROBE|CUT|MOUNT)_S$ ]] || echo ": 0 is shared-root.sh's test seam, and would abandon every step at once")"
   done
   # The operator's fstab for the remount (plan 4b D10): its mode, owner, entry count, type and mount
   # point, as sbx-shared-root.sh checks them; only the mount point and type fields are read.
@@ -852,7 +859,11 @@ memory_report() {
 # agent's host-agent.env is not a worker's). Any run that cannot say (no binary, an older build without the
 # flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the five
 # whole numbers, such as an older worker's four without freezeS) leaves all five out, with an error
-# line naming its env file: no worker terms is no failover of this host.
+# line naming its env file: no worker terms is no failover of this host. stopWatchS is the
+# stopped-worker watch's bound (plan 4c D11), from sbx-shared-root.sh watch --times, sent only while
+# sbx-shared-watch.service is active: a watch that is not running is left out with no error line (the
+# control plane then reads the fence incomplete, failover off); one that runs but cannot say, with
+# an error line.
 fence_report() {
   local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
   local -a envs
@@ -886,6 +897,24 @@ fence_report() {
     + (if $a == "" then {} else {sessionAutocloseS: ($a | tonumber)} end)
     + (if $b == "" then {} else {blocklistOnTimeout: ($b == "1")} end)
     + $w')"
+  fence_watch
+}
+
+# fence_watch: stopWatchS into FENCE (see fence_report).
+fence_watch() {
+  local sc="$SBX_SHARED_ROOT_SCRIPT" out rc=0 t
+  systemctl is-active --quiet "$SHARED_WATCH_UNIT" 2>/dev/null || return 0
+  out="$(env SBX_SHARED="$SBX_SHARED" "$sc" watch --times </dev/null 2>"$WORK/watch-times.err")" || rc=$?
+  if ((rc != 0)); then
+    error "fence terms: sbx-shared-root.sh watch --times exited $rc ($(tail -n 1 "$WORK/watch-times.err" | cut -c 1-300)): the inventory's fence leaves stopWatchS out"
+    return 0
+  fi
+  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | .stopWatchS
+      | select(type == "number" and . >= 1 and . == floor) | floor' <<<"$out" 2>/dev/null)"; then
+    error "fence terms: sbx-shared-root.sh watch --times printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one object with stopWatchS in whole seconds: the inventory's fence leaves stopWatchS out"
+    return 0
+  fi
+  FENCE="$(jq -c --argjson s "$t" '. + {stopWatchS: $s}' <<<"$FENCE")"
 }
 
 # fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs: the two
@@ -3102,6 +3131,12 @@ check_shared_root() {
     check_ok "shared root mount: SBX_SHARED_FSTAB $SBX_SHARED_FSTAB (mode 0600, owner uid $(id -u), mount point $mp, ceph): a recovery mounts it with noshare"
   else
     check_warn "shared root mount: no mount script ($ms) and no SBX_SHARED_FSTAB: a recovery cuts and waits, then reports unreachable (no_mount_config); remount it by hand, then run $sc check"
+  fi
+  # The stopped-worker watch (plan 4c D11): without it the inventory's fence has no stopWatchS.
+  if systemctl is-active --quiet "$SHARED_WATCH_UNIT" 2>/dev/null; then
+    check_ok "stopped-worker watch: $SHARED_WATCH_UNIT is active: the inventory's fence reports stopWatchS"
+  else
+    check_fail "stopped-worker watch: $SHARED_WATCH_UNIT is not active: the inventory's fence leaves stopWatchS out, so the control plane reads the fence incomplete and moves no build anywhere (failover off); install-host.sh --host-agent starts it (journalctl -u sbx-shared-watch -o cat says why it stopped)"
   fi
   # Every shared worker behind its start gate (install-host.sh's drop-in; an install before plan 4b
   # wrote none, and install-host.sh --host-agent adds it).
