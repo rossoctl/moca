@@ -1802,6 +1802,18 @@ function replicasAsk(deps: CpDeps, v: unknown): ReplicasAsk {
       'invalid_request',
       `replicas.hosts must name ${n} distinct template hosts of this deployment, one per replica`,
     );
+  // A build host must be one that can build a replica (controller ruling, plan 5 Task 2): heard by
+  // this process installing workers itself, so it names the snapshot by the handle, on the shared
+  // filesystem. Heard at any time: one silent since is the claim's to hand over (D3), as limits
+  // that change after the create are.
+  for (const h of hosts as string[]) {
+    const lim = deps.hosts?.get(h)?.limits;
+    if (lim?.agentInstall !== true || lim.shared !== true)
+      throw new CpError(
+        'invalid_request',
+        `replicas.hosts: host ${h} has not been heard installing workers itself (limits.agentInstall) on the shared filesystem (limits.shared)`,
+      );
+  }
   return { n, hosts: hosts as string[] };
 }
 

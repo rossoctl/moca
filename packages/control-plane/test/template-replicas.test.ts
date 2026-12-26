@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
 import { HOST_SILENT_S, unitsOf } from '../src/failover.js';
-import { HostRegistry, workerIdOf } from '../src/host-handlers.js';
+import { HOST_STALE_S, HostRegistry, workerIdOf } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import { REPLICAS_MAX, replicaSet } from '../src/sandbox-handlers.js';
 import { FileTemplateCatalog, type TemplateBuild } from '../src/template-catalog.js';
@@ -68,6 +68,10 @@ function world(
     },
   });
   void d.policy!.set(policy, admin.sub);
+  // Every host heard able to build a replica (a create's `hosts` asks for that), long enough ago to
+  // count for nothing else: not fresh for reuse (HOST_STALE_S), nor for the automatic build hosts.
+  for (const id of HOSTS)
+    hosts.set(id, { at: NOW_S - HOST_STALE_S - 1, holds: {}, running: [], limits: LIMITS });
   return { d, hosts };
 }
 
@@ -242,7 +246,7 @@ describe('replica builds (host failover plan 5, D2)', () => {
   });
 
   it('refuses replicas from a non-admin (403), on a personal template, and a bad n or hosts (400)', async () => {
-    const { d } = world();
+    const { d, hosts } = world();
     // A non-admin is refused before the body is judged further (an invalid n is still 403).
     expect(await codeOf(() => build(d, { replicas: { n: 0 } }, alice))).toBe('forbidden');
     // A personal template: alice's own, then an admin asking for replicas of it.
@@ -273,6 +277,8 @@ describe('replica builds (host failover plan 5, D2)', () => {
         ),
       ),
     ).toBe('invalid_request');
+    // host-z reports, able to build replicas, but is no configured template host.
+    hosts.set('host-z', { at: NOW_S, holds: {}, running: [], limits: LIMITS });
     for (const bad of [
       0,
       REPLICAS_MAX + 1,

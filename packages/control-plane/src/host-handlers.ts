@@ -366,9 +366,17 @@ export class HostRegistry {
    * never its integrity: the agent compares the dist copy's manifest after copying, and the probe
    * restore hashes every file.
    */
+  /**
+   * When this control plane started (epoch s): `startedAtS`, else the first call's time (no
+   * earlier, so a window measured from it only grows). A replica's build host unheard since is
+   * still its build host for HOST_SILENT_S from it (replicaClaimable).
+   */
+  startTime(nowS: number): number {
+    return (this.startedAtS ??= nowS);
+  }
   mayBeCopying(host: string, buildId: string, nowS: number): boolean {
     const st = this.hosts.get(host);
-    if (st === undefined) return nowS - (this.startedAtS ??= nowS) < HOST_STALE_S;
+    if (st === undefined) return nowS - this.startTime(nowS) < HOST_STALE_S;
     return nowS - st.at <= HOST_STALE_S && (st.copying ?? []).includes(buildId);
   }
   /**
@@ -1268,10 +1276,16 @@ async function requeuedBuild(
  * index: any host, as before. A replica only to a host that installs workers itself
  * (`agentInstall`: it names the snapshot by the handle, so a second replica of one image on the
  * host is not found "already built"), and then:
- *   - while its build host (`claimHost`) is heard within HOST_SILENT_S and installs workers itself,
- *     to that host alone;
+ *   - while its build host (`claimHost`) is heard, to that host alone. Heard: within HOST_SILENT_S
+ *     by the later of this process's inventory time and the host's fence record (`fence`, which
+ *     outlives a restart), as releaseOwnership judges a host; and installing workers itself, when
+ *     this process has its inventory. One this process has not heard since it started is its build
+ *     host for HOST_SILENT_S from the start, as mayBeCopying waits for an unseen host: after a
+ *     restart every host's state is empty until its next inventory, and the first host to ask
+ *     must not take every replica;
  *   - else to a heard, shared host that owns no build of the set (setOwners);
- *   - else, once no configured template host is such a host, to any of them.
+ *   - else, once no configured template host is such a host (nor, within HOST_SILENT_S of the
+ *     start, one not heard yet, which may be), to any of them.
  * The builder becomes the owner at its first token (`ensure`) and placement pins the build to it,
  * so replicas claimed by distinct hosts run on distinct hosts.
  */
@@ -1281,6 +1295,7 @@ function replicaClaimable(
   b: TemplateBuild,
   host: string,
   pins: ReadonlyMap<string, string>,
+  fence: ReadonlyMap<string, { at: number }>,
   nowS: number,
 ): boolean {
   if (b.replica === undefined) return true;
@@ -1290,11 +1305,24 @@ function replicaClaimable(
     const st = stateOf(h);
     return st !== undefined && nowS - st.at <= HOST_SILENT_S && st.limits.agentInstall;
   };
-  if (b.claimHost !== undefined && builds(b.claimHost)) return host === b.claimHost;
+  // Within HOST_SILENT_S of this process's start, a host it has not heard yet may still report.
+  const starting = nowS - (deps.hosts?.startTime(nowS) ?? nowS) <= HOST_SILENT_S;
+  if (b.claimHost !== undefined) {
+    const st = stateOf(b.claimHost);
+    const lastS = Math.max(st?.at ?? -Infinity, fence.get(b.claimHost)?.at ?? -Infinity);
+    const bound =
+      st === undefined
+        ? nowS - lastS <= HOST_SILENT_S || starting
+        : nowS - lastS <= HOST_SILENT_S && st.limits.agentInstall;
+    if (bound) return host === b.claimHost;
+  }
   const owners = setOwners(doc, b, pins);
   const free = (h: string) => builds(h) && stateOf(h)!.limits.shared === true && !owners.has(h);
   if (free(host)) return true;
-  return !(deps.config.templateHosts ?? []).some((h) => free(h.id));
+  // Any host, once no configured template host is free, nor (while starting) yet unheard.
+  return !(deps.config.templateHosts ?? []).some(
+    (h) => free(h.id) || (starting && stateOf(h.id) === undefined),
+  );
 }
 
 export const HOST_HANDLERS: Record<string, Handler> = {
@@ -1965,7 +1993,23 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const want = Math.min(nonNeg(b.max) ?? 1, CLAIM_MAX);
     const now = seconds(deps);
     // Oldest first, one subject's at a time in turn (§6.1 step 2), so one batch holds no host.
-    const queued = (await cat.list())
+    const listed = await cat.list();
+    // The hosts' fence records, for a replica's build host (replicaClaimable): read once per claim,
+    // and only when a replica is queued. Unreadable: judged by this process's inventories alone.
+    let fence: ReadonlyMap<string, { at: number }> = new Map();
+    if (
+      deps.hostFence &&
+      listed.some((d) => d.builds.some((x) => x.status === 'queued' && x.replica !== undefined))
+    ) {
+      try {
+        fence = (await deps.hostFence.all({ quiet: true })).records;
+      } catch (e) {
+        console.error(
+          `host fence read failed: ${e instanceof Error ? e.message : String(e)}; replica build hosts judged by inventories`,
+        );
+      }
+    }
+    const queued = listed
       .flatMap((d) =>
         d.builds.filter((x) => x.status === 'queued' && x.request).map((x) => ({ d, x })),
       )
@@ -2002,7 +2046,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
             : new Map<string, string>();
         // Judged on the build as it is now, in its template's update queue: two hosts claiming at
         // once each see the other's claim of a sibling (D3).
-        if (!replicaClaimable(deps, doc, build, host, pins, now)) return doc;
+        if (!replicaClaimable(deps, doc, build, host, pins, fence, now)) return doc;
         got = true;
         // A rebuild claimed by a host that already holds the snapshot it rebuilds: the host will
         // find it already built, so this is no rebuild, and its report supersedes nothing. Held as
@@ -2356,7 +2400,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         ? patched(c, y, {
             status: 'rejected',
             reason: {
-              message: `${failed.message ?? failed.rule}${again ? `; queued once more as build ${again}` : ''}`,
+              message: `${failed.message ?? failed.rule}${
+                again
+                  ? `; queued once more as build ${again}`
+                  : failed.rule === 'T.unique' && twin !== undefined && y.requeueOf !== undefined
+                    ? `; not queued again: it re-queues build ${y.requeueOf}`
+                    : ''
+              }`,
               rule: failed.rule,
             },
           })
@@ -2413,8 +2463,9 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       };
     });
     if (requeued)
+      // By the policy, as the `create` record of the build it queued: no person asked for it.
       await auditBestEffort(deps, 'template_build_requeued', doc.id, {
-        subject: `host:${host}`,
+        subject: 'policy',
         decision: 'template_build_requeued',
         templateId: doc.id,
         buildId: requeued,

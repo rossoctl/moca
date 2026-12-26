@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { MemoryBuildOwners } from '../src/build-owner.js';
 import { HANDLERS } from '../src/handlers.js';
 import { HOST_SILENT_S } from '../src/failover.js';
+import { MemoryHostFenceStore } from '../src/host-fence.js';
 import { HostRegistry, pinsOf, workerIdOf, type HostState } from '../src/host-handlers.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import { FileTemplateCatalog, type TemplateBuild } from '../src/template-catalog.js';
@@ -251,6 +252,22 @@ describe("the claim's spread (host failover plan 5, D3)", () => {
     expect(await claim(d, 'host-c')).toEqual([r0!.handle]);
   });
 
+  it('a free host is one heard within HOST_SILENT_S that installs workers itself', async () => {
+    const { d, hosts } = world();
+    for (const h of HOSTS) heard(hosts, h);
+    await createSet(d, { n: 2, hosts: ['host-a', 'host-b'] });
+    const [r0, r1] = await replicas(d);
+    expect(await claim(d, 'host-b')).toEqual([r1!.handle]);
+    heard(hosts, 'host-a', { at: SILENT_AT });
+    heard(hosts, 'host-d', { at: SILENT_AT });
+    // host-c heard exactly HOST_SILENT_S ago: still free, so host-b waits.
+    heard(hosts, 'host-c', { at: NOW_S - HOST_SILENT_S });
+    expect(await claim(d, 'host-b')).toEqual([]);
+    // host-c heard but not installing workers: it cannot build it, so host-b may.
+    heard(hosts, 'host-c', { limits: { agentInstall: false } });
+    expect(await claim(d, 'host-b')).toEqual([r0!.handle]);
+  });
+
   it('...and then the host that owns a sibling, when it asks first', async () => {
     const { d, hosts } = world();
     for (const h of HOSTS) heard(hosts, h);
@@ -350,6 +367,103 @@ describe("the claim's spread (host failover plan 5, D3)", () => {
     expect(await claim(d, 'host-b')).toEqual([r0!.handle]);
   });
 
+  it('after a restart, a build host not heard yet keeps its replica for HOST_SILENT_S', async () => {
+    const { d, hosts } = world();
+    heard(hosts, 'host-a');
+    heard(hosts, 'host-b');
+    await createSet(d, { n: 2 });
+    const [r0, r1] = await replicas(d);
+    expect([r0!.claimHost, r1!.claimHost]).toEqual(['host-a', 'host-b']);
+    // The restart: host state is in memory, so this process has heard host-b only.
+    const restarted = new HostRegistry([], NOW_S);
+    d.hosts = restarted;
+    // A host free of the set takes neither: each is its build host's while that host may report.
+    heard(restarted, 'host-c');
+    expect(await claim(d, 'host-c')).toEqual([]);
+    heard(restarted, 'host-b');
+    expect(await claim(d, 'host-b')).toEqual([r1!.handle]);
+    heard(restarted, 'host-a');
+    expect(await claim(d, 'host-a')).toEqual([r0!.handle]);
+  });
+
+  it('after a restart, a build host unheard for HOST_SILENT_S since the start is bound no more', async () => {
+    const { d, hosts } = world();
+    heard(hosts, 'host-a');
+    heard(hosts, 'host-b');
+    await createSet(d, { n: 2 });
+    const [r0, r1] = await replicas(d);
+    // Started HOST_SILENT_S ago (at the bound: still bound), then one second more.
+    d.hosts = new HostRegistry([], NOW_S - HOST_SILENT_S);
+    heard(d.hosts, 'host-b');
+    expect(await claim(d, 'host-b')).toEqual([r1!.handle]);
+    d.hosts = new HostRegistry([], SILENT_AT);
+    heard(d.hosts, 'host-b');
+    expect(await claim(d, 'host-b')).toEqual([r0!.handle]);
+  });
+
+  it("after a restart, a build host's fence record keeps it heard past the start's window", async () => {
+    const { d, hosts } = world();
+    heard(hosts, 'host-a');
+    heard(hosts, 'host-b');
+    await createSet(d, { n: 2 });
+    const [r0, r1] = await replicas(d);
+    d.hostFence = new MemoryHostFenceStore();
+    await d.hostFence.put('host-a', { at: NOW_S - HOST_SILENT_S, shared: true });
+    d.hosts = new HostRegistry([], SILENT_AT);
+    heard(d.hosts, 'host-b');
+    expect(await claim(d, 'host-b')).toEqual([r1!.handle]);
+    // Heard by the fence record a second too long ago: no longer bound.
+    await d.hostFence.put('host-a', { at: SILENT_AT, shared: true });
+    expect(await claim(d, 'host-b')).toEqual([r0!.handle]);
+  });
+
+  it('the later of the in-memory time and the fence record judges a heard build host', async () => {
+    const { d, hosts } = world();
+    for (const h of HOSTS) heard(hosts, h);
+    await createSet(d, { n: 2, hosts: ['host-a', 'host-b'] });
+    const [r0, r1] = await replicas(d);
+    expect(await claim(d, 'host-b')).toEqual([r1!.handle]);
+    for (const h of ['host-c', 'host-d']) heard(hosts, h, { at: SILENT_AT });
+    // Silent in memory, heard by another control plane's write of its fence record.
+    heard(hosts, 'host-a', { at: SILENT_AT });
+    d.hostFence = new MemoryHostFenceStore();
+    await d.hostFence.put('host-a', { at: NOW_S, shared: true });
+    expect(await claim(d, 'host-b')).toEqual([]);
+    await d.hostFence.put('host-a', { at: SILENT_AT, shared: true });
+    expect(await claim(d, 'host-b')).toEqual([r0!.handle]);
+  });
+
+  it('after a restart, a replica with no build host waits for the unheard hosts for HOST_SILENT_S', async () => {
+    // No host heard at the create: no build hosts. host-b claims one replica, then the restart.
+    const { d, hosts } = world();
+    await createSet(d, { n: 2 });
+    heard(hosts, 'host-b');
+    const [mine] = await claim(d, 'host-b', 1);
+    const other = (await replicas(d)).find((b) => b.handle !== mine)!;
+    d.hosts = new HostRegistry([], NOW_S - HOST_SILENT_S);
+    heard(d.hosts, 'host-b');
+    expect(await claim(d, 'host-b')).toEqual([]);
+    d.hosts = new HostRegistry([], SILENT_AT);
+    heard(d.hosts, 'host-b');
+    expect(await claim(d, 'host-b')).toEqual([other.handle]);
+  });
+
+  it('a rejected member owns nothing of the set', async () => {
+    const { d, hosts } = world();
+    for (const h of HOSTS) heard(hosts, h);
+    await createSet(d, { n: 2, hosts: ['host-a', 'host-b'] });
+    const [r0, r1] = await replicas(d);
+    expect(await claim(d, 'host-b')).toEqual([r1!.handle]);
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) =>
+        b.handle === r1!.handle ? { ...b, status: 'rejected' as const } : b,
+      ),
+    }));
+    heard(hosts, 'host-a', { at: SILENT_AT });
+    expect(await claim(d, 'host-b')).toEqual([r0!.handle]);
+  });
+
   it("the builder's first worker token writes {builder, 0}: each replica is owned and pinned on its own host", async () => {
     const { d, hosts } = world();
     for (const h of HOSTS) heard(hosts, h);
@@ -429,6 +543,7 @@ describe('T.unique for a replica (host failover plan 5, D2)', () => {
       .filter((e) => e.decision === 'template_build_requeued');
     expect(audited).toHaveLength(1);
     expect(audited[0]).toMatchObject({
+      subject: 'policy',
       buildId: next.handle,
       requeueOf: r1.handle,
       rules: 'T.unique',
@@ -444,6 +559,7 @@ describe('T.unique for a replica (host failover plan 5, D2)', () => {
     const last = await byHandle(d, next.handle!);
     expect(last.reason).toMatchObject({ rule: 'T.unique' });
     expect(last.reason!.message).not.toContain('queued once more');
+    expect(last.reason!.message).toContain(`; not queued again: it re-queues build ${r1.handle}`);
     expect((await replicas(d)).filter((b) => b.replica === 1)).toHaveLength(2);
     expect((await replicas(d)).some((b) => b.status === 'queued')).toBe(false);
   });
@@ -471,6 +587,74 @@ describe('T.unique for a replica (host failover plan 5, D2)', () => {
     expect((await byHandle(d, plain!)).reason!.message).not.toContain('queued once more');
   });
 
+  it("draws again a handle naming a plain build's worker", async () => {
+    const { d, r1, draws, hosts } = await clashWorld();
+    heard(hosts, 'host-c');
+    await createPlain(d, { ...SPEC, description: 'plain' });
+    const plain = (await doc(d)).builds.find((b) => b.request && b.replica === undefined)!;
+    draws.push(`${plain.handle!.slice(2, 14)}${'f'.repeat(20)}`);
+    await reportBuilt(d, 'host-b', r1.handle!, hashOf(1));
+    expect(draws).toHaveLength(0);
+    const next = (await replicas(d)).find((b) => b.status === 'queued')!;
+    expect(workerIdOf('default', next.handle!)).not.toBe(workerIdOf('default', plain.handle!));
+  });
+
+  it("carries the build's facts over: attestation, gate floor, rebuild link, build host, a time of its own", async () => {
+    const { d, hosts, r1 } = await clashWorld();
+    // Built by host-c, which took it while its build host host-b was silent.
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) =>
+        b.handle === r1.handle
+          ? {
+              ...b,
+              claim: { host: 'host-c', at: NOW_S },
+              selfAttested: true,
+              selfAttestProfile: true,
+              gateFloor: { checkedOffline: true, metOffline: true },
+              rebuildOf: 'b-0000000000000000000000dead',
+            }
+          : b,
+      ),
+    }));
+    heard(hosts, 'host-c');
+    const later = NOW_MS + 5000;
+    d.now = () => later;
+    expect(await reportBuilt(d, 'host-c', r1.handle!, hashOf(1))).toMatchObject({
+      rule: 'T.unique',
+    });
+    const next = (await replicas(d)).find((b) => b.status === 'queued')!;
+    expect(next).toMatchObject({
+      claimHost: 'host-b',
+      selfAttested: true,
+      selfAttestProfile: true,
+      gateFloor: { checkedOffline: true, metOffline: true },
+      rebuildOf: 'b-0000000000000000000000dead',
+      queuedAtMs: later,
+      createdAt: later / 1000,
+      status: 'queued',
+      worker: '',
+    });
+    expect(next).not.toHaveProperty('claim');
+  });
+
+  it('a rebuild rejected T.unique because its old build is still held is not queued again', async () => {
+    const { d, hosts, r0, r1 } = await clashWorld();
+    // Replica 1 rebuilds replica 0, which host-a still holds: the rejection is no hash clash.
+    heard(hosts, 'host-a');
+    hosts.set('host-a', { ...hosts.get('host-a')!, holds: { [hashOf(1)]: 'default' } });
+    await d.templates!.update!('default', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => (b.handle === r1.handle ? { ...b, rebuildOf: r0.handle } : b)),
+    }));
+    expect(await reportBuilt(d, 'host-b', r1.handle!, hashOf(5))).toEqual({
+      status: 'rejected',
+      rule: 'T.unique',
+    });
+    expect((await byHandle(d, r1.handle!)).reason!.message).toContain('still held by a fresh host');
+    expect((await replicas(d)).some((b) => b.status === 'queued')).toBe(false);
+  });
+
   it('a replica rejected by another rule is not queued again', async () => {
     const { d, r1 } = await clashWorld();
     const r = await HANDLERS.hostBuildReport!(
@@ -493,5 +677,31 @@ describe('T.unique for a replica (host failover plan 5, D2)', () => {
     );
     expect(r.body).toEqual({ status: 'rejected', rule: 'S.vcpus' });
     expect((await replicas(d)).some((b) => b.status === 'queued')).toBe(false);
+  });
+});
+
+describe("a replica set's build hosts must be heard building (plan 5, D2; controller ruling)", () => {
+  it('refuses a host not heard, or heard without agentInstall or shared; takes one heard with both', async () => {
+    const { d, hosts } = world();
+    heard(hosts, 'host-a');
+    const refused = async (h: string) => {
+      const err = (await createSet(d, { n: 2, hosts: ['host-a', h] }).catch((e) => e)) as {
+        code: string;
+        message: string;
+      };
+      expect(err.code).toBe('invalid_request');
+      expect(err.message).toBe(
+        `replicas.hosts: host ${h} has not been heard installing workers itself (limits.agentInstall) on the shared filesystem (limits.shared)`,
+      );
+    };
+    await refused('host-b');
+    heard(hosts, 'host-b', { limits: { agentInstall: false } });
+    await refused('host-b');
+    heard(hosts, 'host-b', { limits: { shared: false } });
+    await refused('host-b');
+    expect((await doc(d)).builds.filter((b) => b.replica !== undefined)).toHaveLength(0);
+    // Heard with both, silent since: taken (the claim's fallback covers a host that left).
+    heard(hosts, 'host-b', { at: SILENT_AT });
+    expect((await createSet(d, { n: 2, hosts: ['host-a', 'host-b'] })).status).toBe(202);
   });
 });

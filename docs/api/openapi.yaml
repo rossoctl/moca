@@ -1252,7 +1252,11 @@ components:
               items: { type: string }
               description: |
                 the template host to build each replica on, by index: `n` distinct configured
-                template hosts. Absent: the template hosts heard from within 60 s (the control
+                template hosts, each heard by the control plane (its last inventory, at any time)
+                installing workers itself (`limits.agentInstall`) on the shared filesystem
+                (`limits.shared`); any other is `400 invalid_request`. A host that stops building
+                after the create (silent past 60 s, or limits changed) hands its replica to another
+                host at the claim. Absent: the template hosts heard from within 60 s (the control
                 plane's HOST_SILENT_S) whose agents install workers
                 themselves and that mount the shared filesystem, fewest builds of the template
                 first, then by id, repeated in that order when fewer than `n`

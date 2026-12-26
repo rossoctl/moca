@@ -26,7 +26,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
 
 - `replicas: {n, hosts?}` on `POST /v1/templates/{id}/builds`: an admin makes a built-in or
   system-wide template's build as a replica set of `n` (1 to 8) builds of the same inputs, each
-  with its own handle and worker, and with `hosts` the template host to build each on.
+  with its own handle and worker, and with `hosts` the template host to build each on: each one
+  heard by the control plane installing workers itself on the shared filesystem
+  (`limits.agentInstall` and `limits.shared` in its last inventory), else `400 invalid_request`.
   `POST /v1/templates` takes it only for an id the caller owns or is creating (a system-wide
   template of the admin's); a built-in template such as `default` uses `/{id}/builds`. Anyone but
   an admin is refused `403 forbidden`; a personal template (a new id included), or a deployment
