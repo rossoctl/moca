@@ -82,6 +82,12 @@ export interface TemplateBuild {
    */
   claimHost?: string;
   /**
+   * The replica build whose T.unique clash at registration queued this one once more, with a new
+   * handle for the same index and build host (plan 5, D2). Such a build is queued again no more.
+   * Internal: never on the wire.
+   */
+  requeueOf?: string;
+  /**
    * The host that claimed it, and when (epoch seconds). `held`: for a rebuild (rebuildOf), that
    * host's last inventory already held the snapshot of the build it rebuilds when it claimed it
    * (the "already built" short cut), so its report is not a rebuild and supersedes nothing.

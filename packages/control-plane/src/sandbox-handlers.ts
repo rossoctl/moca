@@ -62,6 +62,16 @@ import {
   pinsOf,
   workerIdOf,
 } from './host-handlers.js';
+import {
+  buildReuseKey,
+  idHex,
+  inputsKey,
+  REPLICA_HANDLE_TRIES,
+  replicaKey,
+  reuseKey,
+  templateWorkers,
+  workerOwnHandle,
+} from './replica-set.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import {
   DEFAULT_FAILOVER_MARGIN_S,
@@ -156,10 +166,8 @@ import {
 
 /** `sbx-` plus 26 random lowercase hex characters (spec §5.1); also the workspace key. */
 export const SANDBOX_ID_RE = /^sbx-[0-9a-f]{26}$/;
-const ID_HEX = 26;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export { LABEL_KEY_RE };
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function service(deps: CpDeps): { cfg: SandboxConfig; store: SandboxStore } {
   // The sandbox profile always has both (configFromEnv, depsFromEnv); a harness one never mounts
@@ -170,21 +178,8 @@ function service(deps: CpDeps): { cfg: SandboxConfig; store: SandboxStore } {
   return { cfg: deps.config.sandbox, store: deps.sandboxes };
 }
 
-/**
- * The id, from `deps.newId()`: its first 26 RANDOM hex characters. In production newId is
- * randomUUID, whose version nibble is fixed and whose variant nibble is half fixed, so both are
- * dropped (30 random hex remain). Fewer than 26 would make ids collide, so that is refused.
- */
-function sandboxId(raw: string): string {
-  let hex = raw.toLowerCase();
-  if (UUID_RE.test(hex)) {
-    const h = hex.replace(/-/g, '');
-    hex = h.slice(0, 12) + h.slice(13, 16) + h.slice(17);
-  }
-  hex = hex.replace(/[^0-9a-f]/g, '');
-  if (hex.length < ID_HEX) throw new CpError('internal_error', 'id source is too short');
-  return `sbx-${hex.slice(0, ID_HEX)}`;
-}
+/** The id, from `deps.newId()`: `sbx-` and its first 26 RANDOM hex characters (idHex). */
+const sandboxId = (raw: string): string => `sbx-${idHex(raw)}`;
 
 const requireEnrolled = (ctx: RequestCtx, deps: CpDeps): TokenClaims =>
   requireEnrolledPrincipal(ctx, deps.config);
@@ -1219,9 +1214,6 @@ async function refuseInMaintenance(deps: CpDeps, what: string): Promise<void> {
   );
 }
 
-/** `b-` and the same 26 random hex characters a sandbox id takes (sandboxId: a UUID's fixed nibbles dropped). */
-const buildHandle = (raw: string): string => `b-${sandboxId(raw).slice('sbx-'.length)}`;
-
 /**
  * The quota counters for one subject (§6.2). `templates`: the templates it owns with a build
  * registered or on its way there (a template whose builds all failed, were cancelled or were
@@ -1646,7 +1638,7 @@ async function admitBuild(
           // crash and drain unit. Drawn before anything is written: running out of draws writes
           // nothing.
           const taken = templateWorkers(id, cur, replicas === undefined);
-          const handles = missing.map(() => workerOwnHandle(deps, id, taken));
+          const handles = missing.map(() => workerOwnHandle(() => deps.newId(), id, taken));
           const claimHosts = replicas
             ? replicaHosts(
                 deps,
@@ -1778,8 +1770,7 @@ async function admitBuild(
 
 /** A replica set's size bound (plan 5, D2). */
 export const REPLICAS_MAX = 8;
-/** Draws of a build handle before a create gives up on one naming a worker of its own (plan 5, D2). */
-export const REPLICA_HANDLE_TRIES = 8;
+export { REPLICA_HANDLE_TRIES };
 
 /** A create's `replicas` (plan 5, D2): N builds of the inputs, optionally one host to build each on. */
 export interface ReplicasAsk {
@@ -1820,43 +1811,6 @@ const replicable = (d: TemplateDoc | null | undefined): boolean =>
 
 const notReplicable = () =>
   new CpError('invalid_request', 'replicas are for a built-in or system-wide template');
-
-/**
- * The workers a template's builds have or will have, any status: each build's, and its handle's.
- * `replicasOnly`: of its replicas alone (a build without an index may share a worker with another
- * such build, as before plan 5; host failover's `worker_shared` holds them).
- */
-function templateWorkers(
-  id: string,
-  d: TemplateDoc | null | undefined,
-  replicasOnly: boolean,
-): Set<string> {
-  const out = new Set<string>();
-  for (const x of d?.builds ?? []) {
-    if (replicasOnly && x.replica === undefined) continue;
-    if (x.worker) out.add(x.worker);
-    if (x.handle) out.add(workerIdOf(id, x.handle));
-  }
-  return out;
-}
-
-/**
- * A new build handle whose worker is in no build of the template (`taken`, which it joins): drawn
- * again up to REPLICA_HANDLE_TRIES times (plan 5, D2), then a 500, before anything is written.
- */
-function workerOwnHandle(deps: CpDeps, id: string, taken: Set<string>): string {
-  for (let i = 0; i < REPLICA_HANDLE_TRIES; i++) {
-    const handle = buildHandle(deps.newId());
-    const worker = workerIdOf(id, handle);
-    if (taken.has(worker)) continue;
-    taken.add(worker);
-    return handle;
-  }
-  throw new CpError(
-    'internal_error',
-    `no build handle naming a worker of its own in ${REPLICA_HANDLE_TRIES} draws; retry the create`,
-  );
-}
 
 /**
  * The host each missing replica index is to be built on (plan 5, D2): the asked `hosts[k]`; else
@@ -1928,25 +1882,6 @@ const REUSABLE = new Set<TemplateBuild['status']>([
 ]);
 
 /**
- * What makes two creates the same build (§3.2): the image, the spec as sent, the profile and the
- * gate record's sha256. The builder (Moca commit, kernel) is the host's, unknown at create, so it
- * is not part of it: one deployment's hosts build with one builder.
- */
-function reuseKey(
-  image: string,
-  spec: Record<string, unknown>,
-  profile: string,
-  gateRecordSha256: string | undefined,
-): string {
-  return canonicalJson({
-    image,
-    spec: JSON.parse(JSON.stringify(spec)),
-    profile,
-    gate: gateRecordSha256 ?? null,
-  });
-}
-
-/**
  * Whether a registered build's snapshot still exists somewhere (lifecycle spec §4, Reuse): on a
  * deployment with host agents, when fresh hosts report (freshHosts: the hosts placement and a
  * sandbox create read, so a host silent past HOST_STALE_S does not count), one of them must hold
@@ -1965,22 +1900,6 @@ function stillHeld(deps: CpDeps, x: TemplateBuild, pins: ReadonlyMap<string, str
   // hold nothing of it say it is gone.
   if (freshHosts(deps).length === 0) return true;
   return heldFresh(deps, x.buildId, pins.get(x.buildId));
-}
-
-/** A replica's reuse key: its index after the inputs' (plan 5, D2); the inputs' alone without one. */
-const replicaKey = (inputs: string, k: number | undefined): string =>
-  k === undefined ? inputs : `${inputs}#r${k}`;
-
-/** A stored build's inputs, its index aside; none for an imported build (it has no request). */
-function inputsKey(x: TemplateBuild): string | undefined {
-  if (!x.request) return undefined;
-  return reuseKey(x.request.image, x.request.spec, x.profile, x.request.gateRecordSha256);
-}
-
-/** A stored build's reuse key; none for an imported build (it has no request). */
-function buildReuseKey(x: TemplateBuild): string | undefined {
-  const inputs = inputsKey(x);
-  return inputs === undefined ? undefined : replicaKey(inputs, x.replica);
 }
 
 /** What a build keeps of its spec: the fields a client reads back (§4). */

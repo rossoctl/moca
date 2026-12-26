@@ -18,7 +18,13 @@ import {
   type ReleaseRefusal,
 } from './failover.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
-import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
+import {
+  buildRecordOf,
+  canonicalJson,
+  recordDigest,
+  sha256Hex,
+  type ProvenanceStore,
+} from './provenance.js';
 import { limitsOf, narrowLimits, type HostDrainRecord, type HostLimits } from './host-limits.js';
 import {
   buildById,
@@ -28,6 +34,7 @@ import {
   type TemplateDoc,
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
+import { setOwners, templateWorkers, workerIdOf, workerOwnHandle } from './replica-set.js';
 import {
   copiesFor,
   copyRelisted,
@@ -784,10 +791,11 @@ const heldFreshElsewhere = (deps: CpDeps, buildId: string, host: string, pin?: s
     pin,
   ).length > 0;
 
-/** sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag (§3.3). */
-export function workerIdOf(templateId: string, handle: string): string {
-  return `sbx_${templateId.replace(/-/g, '_')}_${handle.slice('b-'.length, 'b-'.length + 12)}`;
-}
+/**
+ * sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag
+ * (§3.3). Defined in replica-set.ts beside the handle it is named from; exported here as before.
+ */
+export { workerIdOf };
 
 /** The workers of declared templates: imported builds (not hostManaged) and SH_SANDBOX_TEMPLATES. */
 export function declaredWorkers(deps: CpDeps, docs: TemplateDoc[]): Set<string> {
@@ -1189,6 +1197,104 @@ async function releaseOwnership(
     });
   }
   return { status: 200, body: { moved: d.to, ownerEpoch: ownerEpoch + 1 } };
+}
+
+/**
+ * A handle for a replica queued once more after a T.unique clash (plan 5, D2), naming a worker no
+ * build of the template has, as the create draws one; none when every draw collides (logged), and
+ * the replica is then left rejected as any other build.
+ */
+function requeueHandle(deps: CpDeps, doc: TemplateDoc): string | undefined {
+  try {
+    return workerOwnHandle(() => deps.newId(), doc.id, templateWorkers(doc.id, doc, false));
+  } catch (e) {
+    console.error(
+      `replica of ${doc.id} not queued again: ${e instanceof Error ? e.message : String(e)}`,
+    );
+    return undefined;
+  }
+}
+
+/**
+ * The build a replica's T.unique clash queues once more (plan 5, D2): the same inputs, index and
+ * build host under a new handle, with `requeueOf` naming the rejected build, and its own `create`
+ * record by the policy (no person asked for it), which names that build too.
+ */
+async function requeuedBuild(
+  deps: CpDeps,
+  prov: ProvenanceStore,
+  stream: string,
+  y: TemplateBuild,
+  handle: string,
+): Promise<TemplateBuild> {
+  const req = y.request!;
+  const created = await prov.append({
+    stream,
+    kind: 'create',
+    subject: 'policy',
+    body: {
+      image: req.image,
+      spec: req.spec,
+      profile: y.profile,
+      handle,
+      replica: y.replica!,
+      requeueOf: y.handle!,
+      ...(req.gateRecordSha256 ? { gate_record_sha256: req.gateRecordSha256 } : {}),
+    },
+  });
+  return {
+    buildId: handle,
+    handle,
+    status: 'queued',
+    profile: y.profile,
+    worker: '',
+    spec: y.spec,
+    createdAt: seconds(deps),
+    queuedAtMs: deps.now(),
+    provenance: created.digest,
+    request: req,
+    ...(y.selfAttested ? { selfAttested: true } : {}),
+    ...(y.selfAttestProfile ? { selfAttestProfile: true } : {}),
+    ...(y.gateFloor ? { gateFloor: y.gateFloor } : {}),
+    ...(y.rebuildOf ? { rebuildOf: y.rebuildOf } : {}),
+    replica: y.replica!,
+    ...(y.claimHost !== undefined ? { claimHost: y.claimHost } : {}),
+    requeueOf: y.handle!,
+  };
+}
+
+/**
+ * Whether `host` may claim queued build `b` now (host failover plan 5, D3). A build with no replica
+ * index: any host, as before. A replica only to a host that installs workers itself
+ * (`agentInstall`: it names the snapshot by the handle, so a second replica of one image on the
+ * host is not found "already built"), and then:
+ *   - while its build host (`claimHost`) is heard within HOST_SILENT_S and installs workers itself,
+ *     to that host alone;
+ *   - else to a heard, shared host that owns no build of the set (setOwners);
+ *   - else, once no configured template host is such a host, to any of them.
+ * The builder becomes the owner at its first token (`ensure`) and placement pins the build to it,
+ * so replicas claimed by distinct hosts run on distinct hosts.
+ */
+function replicaClaimable(
+  deps: CpDeps,
+  doc: TemplateDoc,
+  b: TemplateBuild,
+  host: string,
+  pins: ReadonlyMap<string, string>,
+  nowS: number,
+): boolean {
+  if (b.replica === undefined) return true;
+  const stateOf = (h: string) => deps.hosts?.get(h);
+  if (stateOf(host)?.limits.agentInstall !== true) return false;
+  const builds = (h: string) => {
+    const st = stateOf(h);
+    return st !== undefined && nowS - st.at <= HOST_SILENT_S && st.limits.agentInstall;
+  };
+  if (b.claimHost !== undefined && builds(b.claimHost)) return host === b.claimHost;
+  const owners = setOwners(doc, b, pins);
+  const free = (h: string) => builds(h) && stateOf(h)!.limits.shared === true && !owners.has(h);
+  if (free(host)) return true;
+  return !(deps.config.templateHosts ?? []).some((h) => free(h.id));
 }
 
 export const HOST_HANDLERS: Record<string, Handler> = {
@@ -1886,20 +1992,27 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         const doc = cur!;
         const build = doc.builds.find((y) => y.handle === x.handle);
         if (!build || build.status !== 'queued') return doc; // another host took it
+        const of = build.rebuildOf
+          ? doc.builds.find((z) => (z.handle ?? z.buildId) === build.rebuildOf)
+          : undefined;
+        // Read only when a rule below needs them: a replica's siblings, a rebuild's old build.
+        const pins =
+          build.replica !== undefined || of !== undefined
+            ? await pinsOf(deps, [doc])
+            : new Map<string, string>();
+        // Judged on the build as it is now, in its template's update queue: two hosts claiming at
+        // once each see the other's claim of a sibling (D3).
+        if (!replicaClaimable(deps, doc, build, host, pins, now)) return doc;
         got = true;
         // A rebuild claimed by a host that already holds the snapshot it rebuilds: the host will
         // find it already built, so this is no rebuild, and its report supersedes nothing. Held as
         // placement judges it (heldBy): by the old build's pin when it has one, so a host holding
         // only a copy of a build pinned elsewhere is no holder, and its report supersedes the
         // build and moves the pin to it, the host with the bytes.
-        const of = build.rebuildOf
-          ? doc.builds.find((z) => (z.handle ?? z.buildId) === build.rebuildOf)
-          : undefined;
         const holds = deps.hosts?.get(host)?.holds ?? {};
         const held =
           of !== undefined &&
-          heldBy([{ id: host, holds }], of.buildId, (await pinsOf(deps, [doc])).get(of.buildId))
-            .length > 0;
+          heldBy([{ id: host, holds }], of.buildId, pins.get(of.buildId)).length > 0;
         return {
           ...doc,
           builds: doc.builds.map((y) =>
@@ -2032,6 +2145,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // Set inside the update (a closure TypeScript's narrowing does not follow).
     const verdict: { failed?: { rule: string; message?: string } } = {};
     let retook = false;
+    // The replica build this report's T.unique clash queued once more (plan 5, D2), for the audit.
+    let requeued: string | undefined;
     // For W.declared: the declared templates' workers (read once, outside the update queue).
     const others = deps.config.workerTokens === true ? await cat.list() : [];
     // The status re-check, the registration check and both records happen inside the update, so
@@ -2040,6 +2155,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     await withBuild(async (y, c) => {
       // Reset per run: a re-run of the update must not keep an earlier run's move.
       retook = false;
+      requeued = undefined;
       const buildRec = await prov.append({
         stream,
         kind: 'build',
@@ -2141,6 +2257,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       );
       const failed = results.find((r) => !r.passed);
       verdict.failed = failed;
+      // A replica whose snapshot clashes with another build's manifest hash (T.unique, by `twin`)
+      // is queued once more with a new handle, so a new worker name and so a new manifest hash, for
+      // the same build host (plan 5, D2). Once: the build it queues carries `requeueOf`, and a
+      // clash of that one is left rejected (a snapshot build that is byte-reproducible would clash
+      // every time). Its reason names the build queued, so the rejection says what follows it.
+      const again =
+        failed?.rule === 'T.unique' &&
+        twin !== undefined &&
+        y.replica !== undefined &&
+        y.requeueOf === undefined
+          ? requeueHandle(deps, c)
+          : undefined;
       await prov.append({
         stream,
         kind: 'check',
@@ -2227,7 +2355,10 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       const next = failed
         ? patched(c, y, {
             status: 'rejected',
-            reason: { message: failed.message ?? failed.rule, rule: failed.rule },
+            reason: {
+              message: `${failed.message ?? failed.rule}${again ? `; queued once more as build ${again}` : ''}`,
+              rule: failed.rule,
+            },
           })
         : {
             ...c,
@@ -2252,6 +2383,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // rejected, or none at all), so a bare id resolves again (#909): a `tag` record, as a retire's
       // move writes. A superseding rebuild keeps the twin's id, so its tags already follow; one by
       // the link has moved them above (`tags`).
+      if (failed && again) {
+        requeued = again;
+        return {
+          ...next,
+          builds: [await requeuedBuild(deps, prov, stream, y, again), ...next.builds],
+        };
+      }
       if (failed) return next;
       const def = Object.hasOwn(tags, 'default') ? tags.default : undefined;
       if (def === undefined) return { ...next, tags: { ...tags, default: manifestHash } };
@@ -2274,6 +2412,15 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         tagsMeta: { ...(tagsMeta ?? {}), default: { at: seconds(deps), by: null } },
       };
     });
+    if (requeued)
+      await auditBestEffort(deps, 'template_build_requeued', doc.id, {
+        subject: `host:${host}`,
+        decision: 'template_build_requeued',
+        templateId: doc.id,
+        buildId: requeued,
+        requeueOf: build.handle!,
+        rules: 'T.unique',
+      });
     if (retook)
       await auditBestEffort(deps, 'template_tags_moved', doc.id, {
         subject: `host:${host}`,

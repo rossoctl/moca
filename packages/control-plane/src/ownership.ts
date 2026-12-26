@@ -483,6 +483,11 @@ export class OwnershipIndex {
      * chose, not secrets (spec §3.1).
      */
     scope?: string;
+    /**
+     * On a `template_build_requeued` (host failover plan 5, D2): the replica build whose T.unique
+     * clash at registration queued `buildId` once more.
+     */
+    requeueOf?: string;
   }): Promise<void> {
     await this.guard(() =>
       this.redis.xAdd(
@@ -519,6 +524,7 @@ export class OwnershipIndex {
           ...(entry.toMode ? { toMode: entry.toMode } : {}),
           ...(entry.modeEpoch !== undefined ? { modeEpoch: String(entry.modeEpoch) } : {}),
           ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
+          ...(entry.requeueOf ? { requeueOf: entry.requeueOf } : {}),
         },
         { TRIM: { strategy: 'MAXLEN', strategyModifier: '~', threshold: AUDIT_MAXLEN } },
       ),
