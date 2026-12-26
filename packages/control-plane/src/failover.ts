@@ -320,6 +320,25 @@ export function targetsOf(
 }
 
 /**
+ * The crash path's unit of a build: its owner and the worker a registered build of it names (the
+ * first such), so the builds one worker carries on one owner share it; a build with no registered
+ * entry is its own.
+ */
+export function unitsOf(
+  docs: readonly TemplateDoc[],
+  owners: Map<string, BuildOwner>,
+): (buildId: string) => string {
+  const workerOf = new Map<string, string>();
+  for (const d of docs)
+    for (const b of d.builds)
+      if (b.status === 'registered' && !workerOf.has(b.buildId)) workerOf.set(b.buildId, b.worker);
+  return (buildId) => {
+    const w = workerOf.get(buildId);
+    return w === undefined ? `build ${buildId}` : `${owners.get(buildId)?.host} ${w}`;
+  };
+}
+
+/**
  * Each build's decision this tick, from its ownership record (owners), every host's persisted
  * record (hosts), the catalog (docs) and the fresh-host views (live). Times: nowMs and the
  * records' orphanAt and liveAt are epoch ms; HostRecord.at and HostLive.at are epoch s.
@@ -349,6 +368,9 @@ export function targetsOf(
  *   target, `stuck` `no_failover_target` with none, or `target_shared_root_not_ok` when the only
  *   candidates' shared roots are not ok; then `wait` until orphanAt + T_fence, or
  *   `move` once nowMs has reached it.
+ * - The builds one worker carries on one owner are decided as one (final review I1): stuck together,
+ *   waiting together until each one's wait is over, and moving together to one target they all
+ *   have (`no_failover_target` when there is none), which the sweep moves in one step (moveMany).
  */
 export function orphanDecisions(i: {
   owners: Map<string, BuildOwner>;
@@ -366,6 +388,21 @@ export function orphanDecisions(i: {
   const out: Decision[] = [];
   const unknown = unknownHosts(i.owners, i.hosts);
   const fence = fenceOf(i.hosts, i.marginS);
+  // The builds whose target was found: their wait or move is decided per worker, below.
+  const pending: {
+    at: number;
+    buildId: string;
+    epoch: number;
+    orphanAt?: number;
+    until: number;
+    targets: string[];
+  }[] = [];
+  // A build's stuck reason in the orphaned branch, for its worker's other builds.
+  const stuckOf = new Map<string, FailoverRefusal>();
+  const stuck = (buildId: string, reason: FailoverRefusal) => {
+    out.push({ kind: 'stuck', buildId, reason });
+    stuckOf.set(buildId, reason);
+  };
   for (const [buildId, o] of i.owners) {
     if (unknown.has(o.host)) continue;
     const rec = i.hosts.records.get(o.host)!;
@@ -383,12 +420,12 @@ export function orphanDecisions(i: {
       out.push({ kind: 'mark', buildId, epoch: o.epoch, ...(silent ? {} : { root }) });
     const orphanAt = o.orphanAt ?? i.nowMs;
     if (!fence.ok) {
-      out.push({ kind: 'stuck', buildId, reason: fence.reason });
+      stuck(buildId, fence.reason);
       continue;
     }
     // A lapsed marker means the old worker was dropped only if its relay has the live-lost drop.
     if (!relayCurrent(o)) {
-      out.push({ kind: 'stuck', buildId, reason: 'relay_too_old' });
+      stuck(buildId, 'relay_too_old');
       continue;
     }
     const until = orphanAt + fence.fenceS * 1000;
@@ -396,7 +433,7 @@ export function orphanDecisions(i: {
       out.push({ kind: 'wait', buildId, until });
       continue;
     }
-    const target = targetOf(
+    const target = targetsOf(
       buildId,
       o.host,
       i.docs,
@@ -407,12 +444,60 @@ export function orphanDecisions(i: {
       i.draining,
     );
     if ('stuck' in target) {
-      out.push({ kind: 'stuck', buildId, reason: target.stuck });
+      stuck(buildId, target.stuck);
       continue;
     }
-    const { to } = target;
-    if (o.orphanAt === undefined || i.nowMs < until) out.push({ kind: 'wait', buildId, until });
-    else out.push({ kind: 'move', buildId, epoch: o.epoch, to, orphanAt: o.orphanAt });
+    // A placeholder, replaced below.
+    pending.push({
+      at: out.push({ kind: 'wait', buildId, until }) - 1,
+      buildId,
+      epoch: o.epoch,
+      ...(o.orphanAt !== undefined ? { orphanAt: o.orphanAt } : {}),
+      until,
+      targets: target.to,
+    });
+  }
+  // One worker can carry two builds (drainDecisions): they move together, to one host, in one step
+  // (the sweep's moveMany), or the worker could run on two hosts with no epoch between them. So the
+  // builds one worker carries on one owner: any stuck, all stuck with its reason; no target they all
+  // have, all `no_failover_target`; any not ready (its own T_fence wait not over, just marked, or not
+  // orphaned at all: its worker may still be attached), all wait, to the latest wait among them;
+  // else all move to the best common target, each against its own epoch and orphanAt.
+  const unitOf = unitsOf(i.docs, i.owners);
+  const members = new Map<string, string[]>();
+  for (const [buildId, o] of i.owners)
+    if (!unknown.has(o.host)) {
+      const u = unitOf(buildId);
+      members.set(u, [...(members.get(u) ?? []), buildId]);
+    }
+  const byUnit = new Map<string, typeof pending>();
+  for (const p of pending) {
+    const u = unitOf(p.buildId);
+    byUnit.set(u, [...(byUnit.get(u) ?? []), p]);
+  }
+  for (const [u, ps] of byUnit) {
+    const all = members.get(u)!;
+    const held = all.map((id) => stuckOf.get(id)).find((r) => r !== undefined);
+    let common = ps[0]!.targets;
+    for (const p of ps) common = common.filter((h) => p.targets.includes(h));
+    const ready =
+      all.length === ps.length && ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until);
+    const until = Math.max(...ps.map((p) => p.until));
+    for (const p of ps)
+      out[p.at] =
+        held !== undefined
+          ? { kind: 'stuck', buildId: p.buildId, reason: held }
+          : common.length === 0
+            ? { kind: 'stuck', buildId: p.buildId, reason: 'no_failover_target' }
+            : ready
+              ? {
+                  kind: 'move',
+                  buildId: p.buildId,
+                  epoch: p.epoch,
+                  to: common[0]!,
+                  orphanAt: p.orphanAt!,
+                }
+              : { kind: 'wait', buildId: p.buildId, until };
   }
   return out;
 }
@@ -769,9 +854,18 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
   }
   // A build whose mark this tick did not land (owner live again, record moved) keeps no state.
   const unmarked = new Set<string>();
+  // A worker's moves are one step (orphanDecisions decides them together, to one target).
+  const unitOf = unitsOf(docs, all.owners);
+  const moves = new Map<string, Extract<Decision, { kind: 'move' }>[]>();
+  for (const d of decisions)
+    if (d.kind === 'move')
+      moves.set(unitOf(d.buildId), [...(moves.get(unitOf(d.buildId)) ?? []), d]);
   for (const d of decisions) {
+    const group = d.kind === 'move' ? moves.get(unitOf(d.buildId)) : undefined;
+    if (group && group[0] !== d) continue;
     try {
-      await apply(deps, mem, d, all.owners.get(d.buildId)!, nowMs, liveMs, unmarked);
+      if (group) await moveUnit(deps, mem, group, all.owners.get(d.buildId)!.host, nowMs, liveMs);
+      else await apply(deps, mem, d, all.owners.get(d.buildId)!, nowMs, liveMs, unmarked);
     } catch (e) {
       console.error(`failover: build ${d.buildId}: ${d.kind} failed: ${errText(e)}`);
       if (d.kind === 'mark') unmarked.add(d.buildId);
@@ -821,36 +915,54 @@ async function apply(
         console.error(`failover: build ${d.buildId} cannot fail over: ${s.reason}`);
       return;
     }
-    case 'move': {
-      // Against the orphanAt the wait ran from: a re-attach and a clean detach since this tick's read
-      // leave no marker but no orphanAt either, and the store answers 'reset' (nothing moves).
-      const r = await owners.move(d.buildId, d.epoch, d.to, nowMs, liveMs, d.orphanAt);
-      if (r !== 'moved') {
-        // Every other answer means the record is not the one decided on: the next tick recomputes
-        // its state from the record as it is, so none is kept (no imminent wait for a moved build).
-        mem.delete(d.buildId);
-        console.error(
-          r === 'reset'
-            ? `failover: build ${d.buildId} not moved: its orphan mark was cleared since it was read; the wait starts again`
-            : `failover: build ${d.buildId} move to ${d.to} answered ${r}; retrying next tick`,
-        );
-        return;
-      }
-      mem.delete(d.buildId);
-      const afterS = Math.floor((nowMs - d.orphanAt) / 1000);
-      console.error(
-        `failover: build ${d.buildId} moved from ${o.host} to ${d.to} at epoch ${d.epoch + 1} after ${afterS} s`,
-      );
-      await auditBestEffort(deps, 'failover', d.buildId, {
-        subject: 'control-plane',
-        decision: 'build_moved',
-        buildId: d.buildId,
-        host: d.to,
-        fromHost: o.host,
-        ownerEpoch: d.epoch + 1,
-      });
-      return;
-    }
+  }
+}
+
+/**
+ * One worker's crash moves (orphanDecisions: all ready, one target), in one moveMany: each record
+ * against its own epoch and the orphanAt its wait ran from, all moved or none. A re-attach and a
+ * clean detach since this tick's read leave no marker but no orphanAt either, and the store answers
+ * 'reset' (nothing moves). Any answer but 'moved' means a record is not the one decided on: the next
+ * tick recomputes every state from the records as they are, so none is kept.
+ */
+async function moveUnit(
+  deps: CpDeps,
+  mem: FailoverMemory,
+  ds: Extract<Decision, { kind: 'move' }>[],
+  fromHost: string,
+  nowMs: number,
+  liveMs: number,
+): Promise<void> {
+  const to = ds[0]!.to;
+  const r = await deps.buildOwners!.moveMany(
+    ds.map((d) => ({ buildId: d.buildId, fromEpoch: d.epoch, expectOrphanAt: d.orphanAt })),
+    to,
+    nowMs,
+    liveMs,
+  );
+  for (const d of ds) mem.delete(d.buildId);
+  if (r.result !== 'moved') {
+    const also = ds.length > 1 ? ` (with ${ds.length - 1} other build(s) of its worker)` : '';
+    console.error(
+      r.result === 'reset'
+        ? `failover: build ${r.buildId} not moved${also}: its orphan mark was cleared since it was read; the wait starts again`
+        : `failover: build ${r.buildId} move to ${to}${also} answered ${r.result}; retrying next tick`,
+    );
+    return;
+  }
+  for (const d of ds) {
+    const afterS = Math.floor((nowMs - d.orphanAt) / 1000);
+    console.error(
+      `failover: build ${d.buildId} moved from ${fromHost} to ${to} at epoch ${d.epoch + 1} after ${afterS} s`,
+    );
+    await auditBestEffort(deps, 'failover', d.buildId, {
+      subject: 'control-plane',
+      decision: 'build_moved',
+      buildId: d.buildId,
+      host: to,
+      fromHost,
+      ownerEpoch: d.epoch + 1,
+    });
   }
 }
 

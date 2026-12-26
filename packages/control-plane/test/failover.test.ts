@@ -906,8 +906,8 @@ describe('the failover sweep', () => {
     await s.owners.markOrphan(BUILD, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
     const { d, clock, inventoryB } = plane(s);
     await inventoryB();
-    const move = s.owners.move.bind(s.owners);
-    s.owners.move = async (...a) => {
+    const move = s.owners.moveMany.bind(s.owners);
+    s.owners.moveMany = async (...a) => {
       await s.owners.live(BUILD, 'host-a', 0, clock.ms);
       return move(...a);
     };
@@ -917,6 +917,56 @@ describe('the failover sweep', () => {
     expect(lines()).toContain(
       `failover: build ${BUILD} not moved: its orphan mark was cleared since it was read; the wait starts again`,
     );
+  });
+
+  it('moves the two builds of one worker in one step, or neither (final review I1)', async () => {
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    const twin = async (raceOther: boolean) => {
+      const s = stores();
+      const a = s.docs[0]!;
+      s.docs = [
+        {
+          ...a,
+          builds: [
+            a.builds[0]!,
+            { ...a.builds[0]!, buildId: OTHER, copies: { 'host-b': { at: NOW_S } } },
+          ],
+        },
+      ];
+      await crashed(s);
+      await s.owners.ensure(OTHER, 'host-a');
+      await s.owners.live(OTHER, 'host-a', 0, NOW_MS - 3_600_000);
+      await s.owners.clearLive(OTHER, 'host-a', 0);
+      for (const id of [BUILD, OTHER])
+        await s.owners.markOrphan(id, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
+      const { d, hosts } = plane(s);
+      hosts.set('host-b', hostState(NOW_S, { [BUILD]: 't1', [OTHER]: 't1' }));
+      await s.fence.put('host-b', shared(NOW_S));
+      if (raceOther) {
+        // OTHER re-attached and detached cleanly after the read: its orphanAt is gone.
+        const moveMany = s.owners.moveMany.bind(s.owners);
+        s.owners.moveMany = async (...m) => {
+          await s.owners.live(OTHER, 'host-a', 0, NOW_MS);
+          await s.owners.clearLive(OTHER, 'host-a', 0);
+          return moveMany(...m);
+        };
+      }
+      await sweepFailover(d);
+      return { s, d };
+    };
+    {
+      const { s, d } = await twin(false);
+      expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
+      expect(await s.owners.get(OTHER)).toEqual({ host: 'host-b', epoch: 1 });
+      expect(audits(d).map((l) => l.buildId)).toEqual([BUILD, OTHER]);
+    }
+    {
+      const { s, d } = await twin(true);
+      expect((await s.owners.get(BUILD))!.host).toBe('host-a');
+      expect((await s.owners.get(OTHER))!.host).toBe('host-a');
+      expect(audits(d)).toEqual([]);
+      expect(d.failover!.state(BUILD)).toBeUndefined();
+    }
   });
 
   it("a won move refuses the old owner's live write (stale)", async () => {
@@ -1117,8 +1167,8 @@ describe('the failover sweep', () => {
     await s.owners.markOrphan(BUILD, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
     const { d, clock, inventoryB } = plane(s);
     await inventoryB();
-    const move = s.owners.move.bind(s.owners);
-    s.owners.move = async (...a) => {
+    const move = s.owners.moveMany.bind(s.owners);
+    s.owners.moveMany = async (...a) => {
       // The tick's snapshot is already read: the owner's worker re-attaches, serves, detaches cleanly.
       await s.owners.live(BUILD, 'host-a', 0, clock.ms);
       await s.owners.clearLive(BUILD, 'host-a', 0);
@@ -1137,7 +1187,7 @@ describe('the failover sweep', () => {
       lines().filter((l) => l.includes('not moved: its orphan mark was cleared since it was read')),
     ).toHaveLength(1);
     // The next tick marks it anew: the wait runs from now, not from the first detach.
-    s.owners.move = move;
+    s.owners.moveMany = move;
     clock.ms = NOW_MS + 15_000;
     await inventoryB();
     await sweepFailover(d);
@@ -1361,6 +1411,85 @@ describe('the failover sweep', () => {
     vi.advanceTimersByTime(FAILOVER_SWEEP_MS);
     await nextTurn();
     expect(calls).toBe(2);
+  });
+});
+
+describe('orphanDecisions: one worker, two builds (final review I1)', () => {
+  // BUILD and OTHER, one template, one worker (t1_b1), both owned by the silent host-a and marked.
+  const OTHER = `sha256:${'e'.repeat(64)}`;
+  const orphanAt = NOW_MS - FENCE_MS;
+  const both = { [BUILD]: 't1', [OTHER]: 't1' };
+  type Copies = TemplateBuild['copies'];
+  function twins(
+    o: {
+      copiesA?: Copies;
+      copiesB?: Copies;
+      live?: Record<string, HostLive>;
+      other?: Partial<BuildOwner>;
+    } = {},
+  ) {
+    const base = input({
+      owner: { orphanAt },
+      records: { 'host-a': shared(NOW_S - 400), 'host-b': shared(NOW_S), 'host-c': shared(NOW_S) },
+      live: o.live ?? {
+        'host-b': view({ holds: both }),
+        'host-c': view({ holds: both, running: 3 }),
+      },
+    });
+    const a = docOf({ copies: o.copiesA ?? { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S } } });
+    base.docs = [
+      {
+        ...a,
+        builds: [
+          a.builds[0]!,
+          { ...a.builds[0]!, buildId: OTHER, copies: o.copiesB ?? { 'host-c': { at: NOW_S } } },
+        ],
+      },
+    ];
+    base.owners.set(OTHER, { host: 'host-a', epoch: 4, liveV: 2, orphanAt, ...o.other });
+    return orphanDecisions(base);
+  }
+  const at = { at: NOW_S };
+
+  it('moves both to a host that has both, not to the best host for one of them', () => {
+    // host-b runs nothing and has BUILD's copy, but not OTHER's: both go to host-c.
+    expect(twins()).toEqual([
+      { kind: 'move', buildId: BUILD, epoch: 0, to: 'host-c', orphanAt },
+      { kind: 'move', buildId: OTHER, epoch: 4, to: 'host-c', orphanAt },
+    ]);
+  });
+
+  it('holds both stuck when no host has both (no_failover_target)', () => {
+    expect(twins({ copiesA: { 'host-b': at }, copiesB: { 'host-c': at } })).toEqual([
+      { kind: 'stuck', buildId: BUILD, reason: 'no_failover_target' },
+      { kind: 'stuck', buildId: OTHER, reason: 'no_failover_target' },
+    ]);
+  });
+
+  it("moves neither while one's own T_fence wait is not over: both wait for the later one", () => {
+    const later = orphanAt + 5_000;
+    expect(twins({ other: { orphanAt: later } })).toEqual([
+      { kind: 'wait', buildId: BUILD, until: later + FENCE_MS },
+      { kind: 'wait', buildId: OTHER, until: later + FENCE_MS },
+    ]);
+    // Just marked this tick (no orphanAt yet): the same.
+    expect(twins({ other: { orphanAt: undefined } }).filter((d) => d.kind !== 'mark')).toEqual([
+      { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+      { kind: 'wait', buildId: OTHER, until: NOW_MS + FENCE_MS },
+    ]);
+  });
+
+  it('moves neither while the other is stuck (its reason for both), or not orphaned at all', () => {
+    expect(twins({ other: { liveV: undefined } })).toEqual([
+      { kind: 'stuck', buildId: BUILD, reason: 'relay_too_old' },
+      { kind: 'stuck', buildId: OTHER, reason: 'relay_too_old' },
+    ]);
+    // OTHER's marker is fresh: its worker, which BUILD's is, may still be attached.
+    expect(
+      twins({
+        other: { orphanAt: undefined, liveAt: NOW_MS - 1, liveVAt: NOW_MS - 1, liveEpoch: 4 },
+      }),
+    ).toEqual([{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }]);
   });
 });
 

@@ -598,6 +598,59 @@ function ownersContract(name: string, make: MakeOwners): void {
       await done();
     });
 
+    // Final review I1: the crash path moves the builds one worker carries as one unit.
+    const MA = { buildId: 'sha256:a', fromEpoch: 3, expectOrphanAt: T - 1 };
+    const MB = { buildId: 'sha256:b', fromEpoch: 0, expectOrphanAt: T - 2 };
+    const ORPH_A: BuildOwner = { host: 'hA', epoch: 3, orphanAt: T - 1, liveV: 2 };
+    const ORPH_B: BuildOwner = { host: 'hA', epoch: 0, orphanAt: T - 2 };
+
+    it('moveMany moves every build at its own epoch + 1, each against its own orphanAt', async () => {
+      const { owners, seed, done } = await make();
+      await seed('sha256:a', ORPH_A);
+      await seed('sha256:b', ORPH_B);
+      expect(await owners.moveMany([MA, MB], 'hB', T, LIVE_MS)).toEqual({ result: 'moved' });
+      expect(await owners.get('sha256:a')).toEqual({ host: 'hB', epoch: 4 });
+      expect(await owners.get('sha256:b')).toEqual({ host: 'hB', epoch: 1 });
+      await done();
+    });
+
+    it("moveMany moves none when one build's record is reset, live, stale or missing", async () => {
+      for (const [b, want] of [
+        [{ ...ORPH_B, orphanAt: T - 3 }, 'reset'],
+        [{ host: 'hA', epoch: 0 }, 'reset'],
+        [{ ...ORPH_B, liveAt: T - 1, liveEpoch: 0 }, 'live'],
+        [{ ...ORPH_B, epoch: 1 }, 'stale'],
+        [undefined, 'missing'],
+      ] as const) {
+        const { owners, seed, done } = await make();
+        await seed('sha256:a', ORPH_A);
+        if (b) await seed('sha256:b', b);
+        expect(await owners.moveMany([MA, MB], 'hB', T, LIVE_MS)).toEqual({
+          result: want,
+          buildId: 'sha256:b',
+        });
+        expect(await owners.get('sha256:a')).toEqual(ORPH_A);
+        expect(await owners.get('sha256:b')).toEqual(b);
+        await done();
+      }
+    });
+
+    it('moveMany refuses an empty list, a build listed twice, a time not finite and toHost an owner', async () => {
+      const { owners, seed, done } = await make();
+      await seed('sha256:a', ORPH_A);
+      await seed('sha256:b', ORPH_B);
+      await expect(owners.moveMany([], 'hB', T, LIVE_MS)).rejects.toThrow(RangeError);
+      await expect(owners.moveMany([MA, MA], 'hB', T, LIVE_MS)).rejects.toThrow(RangeError);
+      await expect(owners.moveMany([MA, MB], 'hB', NaN, LIVE_MS)).rejects.toThrow(RangeError);
+      await expect(
+        owners.moveMany([MA, { ...MB, expectOrphanAt: NaN }], 'hB', T, LIVE_MS),
+      ).rejects.toThrow(RangeError);
+      await expect(owners.moveMany([MA, MB], 'hA', T, LIVE_MS)).rejects.toThrow(RangeError);
+      expect(await owners.get('sha256:a')).toEqual(ORPH_A);
+      expect(await owners.get('sha256:b')).toEqual(ORPH_B);
+      await done();
+    });
+
     it('releaseMany refuses an empty list, a build listed twice, a time not finite and toHost an owner, writing nothing', async () => {
       const { owners, seed, done } = await make();
       await seed('sha256:a', OWNED);
@@ -690,7 +743,7 @@ describe('RedisBuildOwners', () => {
     await client.hSet(key, 'sha256:bad', JSON.stringify({ host: 'h1', epoch: -1 }));
     await client.hSet(key, 'sha256:junk', 'not json');
     await client.hSet(key, 'sha256:late', JSON.stringify({ host: 'h1', epoch: 0, liveAt: 'x' }));
-    await client.hSet(key, 'sha256:ok', JSON.stringify({ host: 'h1', epoch: 0 }));
+    await client.hSet(key, 'sha256:ok', JSON.stringify({ host: 'h1', epoch: 0, orphanAt: 1 }));
     await client.hSet(
       key,
       'sha256:lep',
@@ -737,7 +790,18 @@ describe('RedisBuildOwners', () => {
         90_000,
       ),
     ).rejects.toThrow('build owner record for sha256:junk is malformed');
-    expect(await owners.get('sha256:ok')).toEqual({ host: 'h1', epoch: 0 });
+    expect(await owners.get('sha256:ok')).toEqual({ host: 'h1', epoch: 0, orphanAt: 1 });
+    await expect(
+      owners.moveMany(
+        [
+          { buildId: 'sha256:ok', fromEpoch: 0, expectOrphanAt: 1 },
+          { buildId: 'sha256:junk', fromEpoch: 0, expectOrphanAt: 1 },
+        ],
+        'h2',
+        1,
+        90_000,
+      ),
+    ).rejects.toThrow('build owner record for sha256:junk is malformed');
     await expect(owners.markOrphan('sha256:junk', 0, 1, 90_000)).rejects.toThrow(
       'build owner record for sha256:junk is malformed',
     );

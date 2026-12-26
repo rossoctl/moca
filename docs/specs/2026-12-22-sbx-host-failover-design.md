@@ -493,7 +493,12 @@ another value `reset`; a fresh marker `live`; else it writes `{host: new, epoch 
 marker and no `orphanAt`. `reset` covers a worker that re-attached (clearing the mark) and then
 detached cleanly (clearing its marker) between the sweep's read and the move: the record then
 looks orphaned again, but the wait it carries is not the one that ran, so nothing moves and the
-next sweep marks it afresh. Nothing is written on any answer but `moved`. A record that does not
+next sweep marks it afresh. Nothing is written on any answer but `moved`. As built (plan 4c
+final review): the builds one worker carries on one owner are decided and moved as one, as the
+drain's release is: stuck together (one's reason for all), waiting until each one's own `T_fence`
+wait is over (and while any of them is not orphaned), and moved in one script, each record against
+its own epoch and `orphanAt`, to one target that holds all of them (`no_failover_target` when none
+does), or none moves. A record that does not
 parse costs only its own build: the read of all records names it as malformed, and it is pinned to
 its builder and never marked.
 
