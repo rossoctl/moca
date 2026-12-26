@@ -155,7 +155,8 @@ MOCK
 # sleep: the recovery's poll between two looks at the cgroups. Returns at once, after moving the fake
 # clock (date +%s, $MOCK_STATE/now-ds in tenths of a second) on by its argument (by 10 s with
 # $MOCK_STATE/slow-sleep: a loaded host, where a poll takes far longer than asked); with
-# $MOCK_STATE/exit-on-sleep-<id>, that worker's slice empties first (its process ended in the wait).
+# $MOCK_STATE/exit-on-sleep-<id>, that worker's slice empties first (its process ended in the wait);
+# with $MOCK_STATE/kill-on-sleep, the process it names is ended (once).
 cat >"$TMP/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$*" >>"$MOCK_LOG"
@@ -167,6 +168,7 @@ for f in "$MOCK_STATE"/exit-on-sleep-*; do
   [[ -e "$f" ]] || continue
   echo 'populated 0' >"$CG/sbx.slice/sbx-${f##*exit-on-sleep-}.slice/cgroup.events"
 done
+if [[ -f "$MOCK_STATE/kill-on-sleep" ]]; then kill "$(cat "$MOCK_STATE/kill-on-sleep")" 2>/dev/null; rm -f "$MOCK_STATE/kill-on-sleep"; fi
 MOCK
 # mv: the real one; a move onto the gate (ok) first logs how many requests are still there (the
 # outcome is written before the requests it handled are removed).
@@ -843,10 +845,11 @@ pass 'without SBX_SHARED, recover acts on nothing'
 # the unit cgroup killed (cgroup.kill), the mount cut in the background (umount -f) and
 # recover-watch-<id> filed, in that order, once per stop. Every acting test holds the cut in the
 # umount mock (cut-hang) and ends it, so no cut outlives its test. wbin wraps rm, umount and sleep:
-# rm notes whether the gate went before any kill; umount, which kills were written at the cut (the
+# rm notes whether the gate went before any kill (and with $MOCK_STATE/die-at-unlink, kills the watch
+# right after its gate step: a watch that died mid-fence); umount, which kills were written at the cut (the
 # cut runs in the background, so the request may already be there: the order of the start of the cut
 # and the request is the order of the watch's lines, and a request filed while the cut is held); sleep runs $MOCK_STATE/on-sleep-<n> at its n-th call (a stop that
-# changes between ticks).
+# changes between ticks), and moves the fake /proc/uptime (the watch's clock) as the fake date.
 mkdir -p "$TMP/wbin"
 cat >"$TMP/wbin/rm" <<'MOCK'
 #!/usr/bin/env bash
@@ -855,6 +858,11 @@ for a in "$@"; do
   n=0
   for k in "$CG"/sbx.slice/*/*/cgroup.kill; do [[ "$(cat "$k" 2>/dev/null)" != 1 ]] || n=$((n + 1)); done
   echo "gate unlinked after $n kills" >>"$MOCK_LOG"
+  if [[ -f "$MOCK_STATE/die-at-unlink" ]]; then
+    /bin/rm -f "$MOCK_STATE/die-at-unlink" "$@"
+    kill -KILL "$PPID"
+    exit 0
+  fi
 done
 exec /bin/rm "$@"
 MOCK
@@ -872,6 +880,8 @@ cat >"$TMP/wbin/sleep" <<'MOCK'
 n=$(($(cat "$MOCK_STATE/sleeps" 2>/dev/null || echo 0) + 1))
 echo "$n" >"$MOCK_STATE/sleeps"
 "$MOCK_BIN/sleep" "$@"
+read -r up idle <"$SBX_SYS_ROOT/proc/uptime"
+echo "$((${up%.*} + ${1%.*})).${up#*.} $idle" >"$SBX_SYS_ROOT/proc/uptime"
 [[ ! -f "$MOCK_STATE/on-sleep-$n" ]] || bash "$MOCK_STATE/on-sleep-$n"
 MOCK
 chmod +x "$TMP/wbin"/*
@@ -900,6 +910,8 @@ wsetup() {
   done
   unset SBX_SHARED_STOPPED_S
   mkfifo "$MOCK_STATE/cut-hang"
+  mkdir -p "$SBX_SYS_ROOT/proc"
+  echo '5000.50 9000.25' >"$SBX_SYS_ROOT/proc/uptime" # the watch's clock: monotonic, sub-second
 }
 pstate() { # pstate PID STATE: the process's /proc/<pid>/stat, its command name with a space and a paren
   mkdir -p "$SBX_SYS_ROOT/proc/$1"
@@ -935,6 +947,9 @@ acted_w1 'worker_stopped: w1 (T) for 10 s'
 cut_ended
 grep -qxF 'gate unlinked after 0 kills' "$MOCK_LOG" || fail "the gate was not unlinked before the kills: $(cat "$MOCK_LOG")"
 grep -qxF "killed at cut: $W1_KILLS" "$MOCK_LOG" || fail "the cut came before the kills: $(cat "$MOCK_LOG")"
+jq -e 'select(.sharedWatch == "killed") | .cgroups == "pool-1 pool-2 sbx-worker@w1.service"' "$TMP/out" >/dev/null ||
+  fail "the VMs were not killed before the worker: $(grep killed "$TMP/out")"
+jq -e '.cutPid | numbers | . > 1' "$SBX_SHARED_STATE/recover-watch-w1" >/dev/null || fail "the request does not name the cut's pid: $(cat "$SBX_SHARED_STATE/recover-watch-w1")"
 grep -qxF "umount -f $MP" "$MOCK_LOG" || fail "no umount -f of the mount that holds SBX_SHARED: $(cat "$MOCK_LOG")"
 [[ "$(wlines)" == 'start stopped gate_closed killed cut request ' ]] || fail "the watch's lines are not one per step, in order: $(wlines)"
 jq -e 'select(.sharedWatch == "stopped") | .worker == "w1" and .how == "T" and .forS == "10"' "$TMP/out" >/dev/null || fail "the stopped line: $(cat "$TMP/out")"
@@ -942,7 +957,7 @@ while IFS= read -r l; do jq -e . >/dev/null 2>&1 <<<"$l" || fail "an output line
 [[ -z "$(find "$SBX_SHARED_STATE" -name '.recover-*')" ]] || fail "the request's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
 ! grep -q '^mount \|^umount -l\|^systemctl\|^dd ' "$MOCK_LOG" || fail "the watch did more than its four steps: $(cat "$MOCK_LOG")"
 [[ ! -e "$MP" ]] || fail 'the watch created the mount point'
-[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 10))}" ]] || fail "the heartbeat is not the last pass's: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
+[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 10)),\"stopWatchS\":12}" ]] || fail "the heartbeat is not the last pass's: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
 [[ -z "$(find "$SBX_SHARED_STATE" -name '.watch.beat*')" ]] || fail "the heartbeat's temporary file was left: $(ls -a "$SBX_SHARED_STATE")"
 pass 'watch: a shared worker stopped (T) for SBX_SHARED_STOPPED_S: the gate unlinked, its VMs and the worker killed, the mount cut in the background and a recovery requested, in that order; no mount read; the heartbeat is the last pass'"'"'s'
 
@@ -951,14 +966,14 @@ wsetup
 pstate 41 T
 watch 10 || fail "watch exited $?"
 quiet 'stopped one tick short of the bound'
-[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 9))}" ]] || fail "the heartbeat is not written on every pass: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
+[[ "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$((NOW + 9)),\"stopWatchS\":12}" ]] || fail "the heartbeat is not written on every pass: $(cat "$SBX_SHARED_STATE/watch.beat" 2>&1)"
 rm -f "$SBX_SHARED_STATE/watch.beat"
 ln -s "$TMP/beat-sentinel" "$SBX_SHARED_STATE/watch.beat"
 at=$(($(cat "$MOCK_STATE/now-ds") / 10))
 watch 1 || fail "watch exited $?"
-[[ ! -e "$TMP/beat-sentinel" && ! -L "$SBX_SHARED_STATE/watch.beat" && "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$at}" ]] ||
+[[ ! -e "$TMP/beat-sentinel" && ! -L "$SBX_SHARED_STATE/watch.beat" && "$(cat "$SBX_SHARED_STATE/watch.beat")" == "{\"at\":$at,\"stopWatchS\":12}" ]] ||
   fail "the heartbeat was written through its final name, not renamed into place"
-pass 'watch: a stop one tick short of the bound is left alone; the heartbeat (watch.beat) is written whole at the end of every pass'
+pass 'watch: a stop one tick short of the bound is left alone; the heartbeat (watch.beat, with the bound it enforces) is written whole at the end of every pass'
 
 # A stop that ends before the bound: the count starts again at the next stop. SBX_SHARED_STOPPED_S=3:
 # T at ticks 1-3 (2 s), S at tick 4, T again from tick 5: by tick 7 it has been stopped 2 s.
@@ -1059,7 +1074,105 @@ jq -e 'select(.sharedWatch == "killed") | .failed == "pool-2"' "$TMP/out" >/dev/
 jq -e 'select(.sharedWatch == "cut") | .why | startswith("no network mount")' "$TMP/out" >/dev/null || fail "no mount is not said: $(cat "$TMP/out")"
 ! grep -q '^umount' "$MOCK_LOG" || fail 'cut with nothing mounted'
 [[ -f "$SBX_SHARED_STATE/recover-watch-w1" && ! -e "$SBX_SHARED_STATE/ok" ]] || fail "no request or gate left open: $(ls "$SBX_SHARED_STATE")"
+jq -e 'has("cutPid") | not' "$SBX_SHARED_STATE/recover-watch-w1" >/dev/null || fail "a request with no cut names a cut pid: $(cat "$SBX_SHARED_STATE/recover-watch-w1")"
 pass 'watch: a kill that fails is said and the fence goes on; with nothing mounted no cut, a request all the same'
+
+# The bound is counted on /proc/uptime, not the wall clock: a wall clock stepped back 1000 s during a
+# stop still acts at 10 s; one stepped forward 1000 s does not act early. No /proc/uptime: exit 2.
+wsetup
+pstate 41 T
+printf 'echo $(($(cat %q) - 10000)) >%q\n' "$MOCK_STATE/now-ds" "$MOCK_STATE/now-ds" >"$MOCK_STATE/on-sleep-3"
+watch 11 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+wsetup
+pstate 41 T
+printf 'echo $(($(cat %q) + 10000)) >%q\n' "$MOCK_STATE/now-ds" "$MOCK_STATE/now-ds" >"$MOCK_STATE/on-sleep-2"
+watch 10 || fail "watch exited $?"
+quiet 'a wall clock stepped forward during a stop'
+wsetup
+rm -f "$SBX_SYS_ROOT/proc/uptime"
+rc=0; watch 1 || rc=$?
+[[ "$rc" == 2 ]] && grep -q 'uptime' "$TMP/out" || fail "a watch with no /proc/uptime ran (rc $rc): $(cat "$TMP/out")"
+pass 'watch: the stop is timed on /proc/uptime: a wall clock stepped back or forward neither delays nor hastens it; no /proc/uptime is exit 2'
+
+# Every process of the unit cgroup is looked at: the second of two in T acts.
+wsetup
+printf '41\n44\n' >"$UNIT1/cgroup.procs"
+pstate 44 T
+watch 11 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+pass 'watch: a stopped process anywhere in the unit cgroup counts, not only the first'
+
+# A symlinked recovery marker is not one: unarmed.
+wsetup
+rm -f "$SBX_SHARED_STATE/armed"
+echo '{"since":5}' >"$TMP/armed-elsewhere"
+ln -s "$TMP/armed-elsewhere" "$SBX_SHARED_STATE/armed"
+pstate 41 T
+watch 11 || fail "watch exited $?"
+quiet 'a symlinked recovery marker'
+[[ "$(wlines)" == 'start unarmed ' ]] || fail "a symlinked marker is not unarmed: $(wlines)"
+pass 'watch: a symlinked recovery marker reads unarmed'
+
+# A worker that leaves the shared list (its env file says SH_WORKSPACE_SHARED=0 for a tick) starts
+# its count again when it comes back: stopped ticks 1-5, unshared at 6, back from 7: 4 s by tick 11.
+wsetup
+pstate 41 T
+printf 'printf "SH_WORKSPACE_SHARED=0\\n" >%q\n' "$SBX_ENV_DIR/workers/w1.env" >"$MOCK_STATE/on-sleep-5"
+printf 'printf "SH_WORKSPACE_SHARED=1\\n" >%q\n' "$SBX_ENV_DIR/workers/w1.env" >"$MOCK_STATE/on-sleep-6"
+watch 11 || fail "watch exited $?"
+quiet 'a worker that left the shared list and came back'
+pass 'watch: a worker that leaves the shared list starts its count again when it comes back'
+
+# A watch that dies mid-fence (killed right after it unlinked the gate) acts again once restarted:
+# the once-per-stop marker is written last.
+wsetup
+pstate 41 T
+touch "$MOCK_STATE/die-at-unlink"
+watch 11 || true
+[[ ! -e "$SBX_SHARED_STATE/ok" && "$(requests_left)" == 0 ]] || fail "the watch did not die after its gate step: $(cat "$TMP/out")"
+rm -f "$MOCK_STATE/sleeps"
+watch 11 || fail "watch exited $?"
+acted_w1 'worker_stopped: w1 (T) for 10 s'
+cut_ended
+pass 'watch: a watch that died mid-fence acts again once restarted (its once-per-stop marker is written last)'
+
+# --- recover waits for the watch's cut ---------------------------------------------------------------
+# A request from the watch names its background umount -f (cutPid). Before it detaches and mounts,
+# recover waits up to SBX_SHARED_CUT_S for each such pid to end: a cut still running could land on
+# the fresh mount. One alive at the bound: stale, cut_failed, nothing detached or mounted. The
+# processes here are real (kill -0), reparented so that no zombie of the test's own is left.
+held_cut() { # a process standing in for a watch's held cut: its pid
+  rm -f "$MOCK_STATE/held-cut" "$MOCK_STATE/held-cut.pid"
+  mkfifo "$MOCK_STATE/held-cut"
+  (bash -c 'read -r _ <"$1"' _ "$MOCK_STATE/held-cut" </dev/null >/dev/null 2>&1 & echo $! >"$MOCK_STATE/held-cut.pid")
+  cat "$MOCK_STATE/held-cut.pid"
+}
+watch_request() { printf '{"worker":"w1","reason":"worker_stopped: w1 (T) for 10 s","at":1,"cutPid":%s}' "$1" >"$SBX_SHARED_STATE/recover-watch-w1"; }
+setup
+pid="$(held_cut)"
+watch_request "$pid"
+touch "$MOCK_STATE/slow-sleep" # each poll moves the fake clock 10 s: the 30 s bound passes at the third
+sr recover || fail "recover exited $?"
+kill "$pid" 2>/dev/null || true
+[[ "$(state)" == stale && "$(reason stale)" == "cut_failed: "*"watch's cut"*"pid $pid"* ]] || fail "a watch's cut alive at the bound: $(state) $(reason stale 2>/dev/null)"
+! grep -q '^umount -l\|^mount ' "$MOCK_LOG" || fail "detached or mounted with the watch's cut still running: $(cat "$MOCK_LOG")"
+[[ "$(grep -c '^sleep ' "$MOCK_LOG")" == 3 ]] || fail "the wait for the watch's cut is not bounded by the clock at SBX_SHARED_CUT_S: $(grep -c '^sleep ' "$MOCK_LOG") polls"
+setup
+pid="$(held_cut)"
+watch_request "$pid"
+echo "$pid" >"$MOCK_STATE/kill-on-sleep"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok ]] || fail "a watch's cut that ended within the bound: $(state) $(reason "$(state)" 2>/dev/null)"
+[[ ! -e "$MOCK_STATE/kill-on-sleep" ]] || fail 'recover did not wait for the cut'
+grep -q '"sharedRoot":"cut_wait"' "$TMP/out" || fail "the wait for the watch's cut is not said: $(cat "$TMP/out")"
+setup
+watch_request 999999
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok ]] || fail "a watch's cut long ended: $(state)"
+pass "recover waits up to SBX_SHARED_CUT_S for a watch's background cut (cutPid) before it detaches and mounts; one still running at the bound is stale, cut_failed"
 
 # watch --times: SBX_SHARED_STOPPED_S + 2 (12 at the default); a bad setting is exit 2.
 for c in ':12' '2:4' '30:32'; do

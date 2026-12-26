@@ -10,17 +10,21 @@
 # reach the host's mount namespace, where the workers run, as sbx-shared-recover.service's does.
 [Unit]
 Description=SBX0 shared root: cut it under a shared worker that stays stopped
+# Never given up on: a watch that keeps failing is retried every RestartSec for as long as it fails.
+# Meanwhile its heartbeat is older than the agent's 5 s, so the agent reports no stopWatchS (failover
+# off) until one run lasts.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 EnvironmentFile=/etc/sbx/host-agent.env
 Environment=SBX_ENV_DIR=/etc/sbx
 ExecStart=/usr/local/libexec/sbx-shared-root.sh watch
-# The loop never ends but on a signal: an exit is a failure (2, a bad setting), restarted, within
-# systemd's default start limit, after which the unit stays failed and the agent leaves stopWatchS out.
-# 0 is the watch finding SBX_SHARED unset (the feature off): not restarted.
+# The loop never ends but on a signal: an exit is a failure (2, a bad setting), restarted after 5 s,
+# above the heartbeat's 5 s, so a crash loop never reads fresh. 0 is the watch finding SBX_SHARED
+# unset (the feature off): not restarted.
 Restart=always
-RestartSec=1
+RestartSec=5
 RestartPreventExitStatus=0
 
 [Install]

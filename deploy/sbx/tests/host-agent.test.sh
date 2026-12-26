@@ -329,8 +329,7 @@ cp "$TMP/bin/template-build" "$TMP/template-build.orig" # later sections replace
 # $MOCK_STATE/shared-check-rc (default 0); with the fifo $MOCK_STATE/shared-check-stuck it first leaves
 # a child that holds its output and blocks on that fifo until the test opens it (a probe stuck in D
 # state on a dead mount). status prints $MOCK_STATE/shared-status (default ok since 1), or with
-# shared-status-rc fails with it. watch --times prints $MOCK_STATE/watch-times (default
-# {"stopWatchS":12}), or with watch-times-rc fails with it.
+# shared-status-rc fails with it.
 cat >"$TMP/bin/sbx-shared-root" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$MOCK_STATE/shared-calls"
@@ -343,10 +342,6 @@ check)
 status)
   [[ ! -f "$MOCK_STATE/shared-status-rc" ]] || { echo 'sbx-shared-root: status failed' >&2; exit "$(cat "$MOCK_STATE/shared-status-rc")"; }
   if [[ -f "$MOCK_STATE/shared-status" ]]; then cat "$MOCK_STATE/shared-status"; else echo '{"state":"ok","since":1}'; fi ;;
-watch)
-  [[ "$*" == 'watch --times' ]] || exit 2
-  [[ ! -f "$MOCK_STATE/watch-times-rc" ]] || { echo 'sbx-shared-root: SBX_SHARED_STOPPED_S must be whole seconds, 2 to 30' >&2; exit "$(cat "$MOCK_STATE/watch-times-rc")"; }
-  if [[ -f "$MOCK_STATE/watch-times" ]]; then cat "$MOCK_STATE/watch-times"; else echo '{"stopWatchS":12}'; fi ;;
 *) exit 2 ;;
 esac
 MOCK
@@ -2237,56 +2232,47 @@ grep -q '"agent":"error".*no worker binary' "$TMP/out" || fail 'no worker binary
 # None of the settings and no worker: an empty fence.
 FWO_T='' FWO_A='' FWO_B='' FWO_BIN="$TMP/no-such-worker" SBX_SHARED="$SH" fwo || fail 'the bare fence run failed'
 fence_is '{}' 'a host with no settings and no worker does not send an empty fence'
-# The stopped-worker watch's bound (plan 4c D11): stopWatchS, from sbx-shared-root.sh watch --times,
-# only while sbx-shared-watch.service is active and its heartbeat ($SBX_SHARED_STATE/watch.beat) is
-# 0 to 5 s old by the agent's clock (MOCK_NOW pins it). Not active: left out, no error line (the
-# control plane reads the fence incomplete: failover off). Active with a stale beat (a watch wedged in
-# its loop), none, one that does not parse or one from the future: left out, an error line naming the
-# heartbeat, watch --times not asked. Active and fresh but unable to say (a failure, a line that is not
-# one object with a whole number of seconds): left out, an error line.
+# The stopped-worker watch's bound (plan 4c D11): stopWatchS, from the watch's own heartbeat
+# ($SBX_SHARED_STATE/watch.beat, {"at":N,"stopWatchS":S}), only while sbx-shared-watch.service is
+# active and the beat is 0 to 5 s old by the agent's clock (MOCK_NOW pins it); watch --times is never
+# asked. Not active: left out, no error line (the control plane reads the fence incomplete: failover
+# off). Active with a stale beat (a watch wedged in its loop), none, one from the future, or one whose
+# at or stopWatchS is not whole seconds: left out, an error line naming the heartbeat.
 FULL='"sessionTimeoutS":60,"sessionAutocloseS":300,"blocklistOnTimeout":true,'"$WT"
 BEAT="$SBX_SHARED_STATE/watch.beat"
 mkdir -p "$SBX_SHARED_STATE"
-beat() { printf '{"at":%s}\n' "$1" >"$BEAT"; }
+beat() { printf '{"at":%s,"stopWatchS":%s}\n' "$1" "${2:-12}" >"$BEAT"; }
 bwo() { rm -f "$TMP/state/shared-calls"; MOCK_NOW=1000000 SBX_SHARED="$SH" fwo; }
 touch "$TMP/state/active-sbx-shared-watch.service"
 beat 1000000
 bwo || fail 'the fence run with the watch active failed'
 fence_is "{$FULL,\"stopWatchS\":12}" "the watch's bound is not reported while its unit is active and its beat fresh"
-grep -qx 'watch --times' "$TMP/state/shared-calls" || fail "the bound was not read from watch --times: $(cat "$TMP/state/shared-calls")"
 ! grep -q '"agent":"error"' "$TMP/out" || fail "the watch's bound is an error line: $(cat "$TMP/out")"
-beat 999995
+beat 999995 32
 bwo || fail 'the fence run with a 5 s old beat failed'
-fence_is "{$FULL,\"stopWatchS\":12}" 'a beat 5 s old is not fresh'
-for c in '999994:is 6 s old' '1000001:is -1 s old' 'x:does not parse' 'none:no heartbeat at'; do
-  if [[ "${c%%:*}" == none ]]; then rm -f "$BEAT"; elif [[ "${c%%:*}" == x ]]; then echo '{"at":"soon"}' >"$BEAT"; else beat "${c%%:*}"; fi
+fence_is "{$FULL,\"stopWatchS\":32}" "a beat 5 s old is not fresh, or its own bound (32) is not the one reported"
+for c in '999994:is 6 s old' '1000001:is -1 s old' 'x:does not parse' 'sw0:does not parse' 'sw15:does not parse' 'swstr:does not parse' 'nosw:does not parse' 'none:no heartbeat at'; do
+  case "${c%%:*}" in
+  none) rm -f "$BEAT" ;;
+  x) echo '{"at":"soon","stopWatchS":12}' >"$BEAT" ;;
+  sw0) beat 1000000 0 ;;
+  sw15) beat 1000000 1.5 ;;
+  swstr) beat 1000000 '"12"' ;;
+  nosw) echo '{"at":1000000}' >"$BEAT" ;;
+  *) beat "${c%%:*}" ;;
+  esac
   bwo || fail "the fence run with the beat ${c%%:*} failed"
   fence_is "{$FULL}" "an active watch with the beat ${c%%:*} is reported"
   errs | grep -qF "sbx-shared-watch.service is active but" && errs | grep -qF "${c#*:}" ||
     fail "an active watch with the beat ${c%%:*} is not an error line naming its heartbeat: $(cat "$TMP/out")"
-  ! grep -qx 'watch --times' "$TMP/state/shared-calls" 2>/dev/null || fail "watch --times was asked with the beat ${c%%:*}"
 done
 beat 1000000
-echo '{"stopWatchS":32}' >"$TMP/state/watch-times"
-bwo || fail 'the fence run with a longer watch bound failed'
-fence_is "{$FULL,\"stopWatchS\":32}" "the watch's own bound is not the one reported"
-for bad in '' 'x' '{"stopWatchS":0}' '{"stopWatchS":"12"}' '{"stopWatchS":1.5}' '{}' '{"stopWatchS":12}{"stopWatchS":12}'; do
-  printf '%s\n' "$bad" >"$TMP/state/watch-times"
-  bwo || fail "the fence run with watch --times printing '$bad' failed"
-  fence_is "{$FULL}" "a watch --times line '$bad' is not left out"
-  errs | grep -qF "watch --times printed '$bad'" || fail "a watch --times line '$bad' is not an error line: $(cat "$TMP/out")"
-done
-rm -f "$TMP/state/watch-times"
-echo 2 >"$TMP/state/watch-times-rc"
-bwo || fail 'the fence run with a failing watch --times failed'
-fence_is "{$FULL}" 'a failing watch --times is not left out'
-errs | grep -q 'watch --times exited 2 (.*SBX_SHARED_STOPPED_S' || fail "a failing watch --times is not an error line naming why: $(cat "$TMP/out")"
-rm -f "$TMP/state/watch-times-rc" "$TMP/state/active-sbx-shared-watch.service"
+rm -f "$TMP/state/active-sbx-shared-watch.service"
 bwo || fail 'the fence run with the watch not active failed'
 fence_is "{$FULL}" "the watch's bound is reported while its unit is not active"
 ! grep -q '"agent":"error"' "$TMP/out" || fail "a watch not active is an error line: $(cat "$TMP/out")"
-! grep -qx 'watch --times' "$TMP/state/shared-calls" 2>/dev/null || fail 'watch --times was asked while the unit is not active'
 grep -q 'systemctl is-active --quiet sbx-shared-watch.service' "$MOCK_LOG" || fail "the watch's unit was not asked: $(grep systemctl "$MOCK_LOG")"
+! grep -q '^watch' "$TMP/state/shared-calls" 2>/dev/null || fail 'watch --times was asked'
 rm -f "$BEAT"
 # Bad settings refused (exit 2) before any call, naming the variable.
 for kv in SBX_CEPH_SESSION_TIMEOUT_S=0 SBX_CEPH_SESSION_TIMEOUT_S=060 SBX_CEPH_SESSION_TIMEOUT_S=60.0 SBX_CEPH_SESSION_AUTOCLOSE_S=300.0 SBX_CEPH_SESSION_TIMEOUT_S=1.5 SBX_CEPH_SESSION_TIMEOUT_S='60 ' \
@@ -2298,7 +2284,7 @@ for kv in SBX_CEPH_SESSION_TIMEOUT_S=0 SBX_CEPH_SESSION_TIMEOUT_S=060 SBX_CEPH_S
   [[ ! -s "$MOCK_LOG" ]] || fail "called the control plane before refusing $kv"
 done
 rm -rf "$SH"
-pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an unset one left out, blocklist 1/0 as true/false) and the worker'"'"'s -fence-times terms, each the largest over the worker defaults and every installed worker'"'"'s env, never the agent'"'"'s own (a failure, no binary or output other than one JSON object of five whole numbers, an older worker'"'"'s four included, leaves them out, with an error line naming the env file or the output); stopWatchS from watch --times only while sbx-shared-watch.service is active and its heartbeat 0-5 s old (not active: left out, no error line; active with a stale, missing or future beat, or unable to say: left out, an error line); none without SBX_SHARED; a bad setting is refused before any call'
+pass 'with SBX_SHARED the inventory carries fence: the Ceph session settings (an unset one left out, blocklist 1/0 as true/false) and the worker'"'"'s -fence-times terms, each the largest over the worker defaults and every installed worker'"'"'s env, never the agent'"'"'s own (a failure, no binary or output other than one JSON object of five whole numbers, an older worker'"'"'s four included, leaves them out, with an error line naming the env file or the output); stopWatchS from the watch'"'"'s heartbeat only while sbx-shared-watch.service is active and the beat is 0-5 s old (not active: left out, no error line; active with a stale, missing, future or malformed beat: left out, an error line); none without SBX_SHARED; a bad setting is refused before any call'
 
 # 27e. The shared root's gate and report (host failover §6.7, plan 4b D8, D11): with SBX_SHARED, each
 #      inventory first runs sbx-shared-root.sh check, in a scope of its own (systemd-run --scope), its

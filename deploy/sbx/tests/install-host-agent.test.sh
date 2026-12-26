@@ -25,9 +25,18 @@ mkdir -p "$TMP/bin" "$MOCK_STATE"
 cat >"$TMP/bin/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >>"$MOCK_LOG"
-# MOCK_TIMERS_INACTIVE: is-active answers no for every unit.
+# MOCK_TIMERS_INACTIVE: is-active answers no for every unit. A restart of the watch writes its first
+# heartbeat into $MOCK_WATCH_STATE (as the watch's first pass does), unless MOCK_WATCH_NO_BEAT.
 [[ "$1" == is-active ]] && { [[ -z "${MOCK_TIMERS_INACTIVE:-}" ]]; exit; }
+if [[ "$*" == 'restart sbx-shared-watch.service' && -n "${MOCK_WATCH_STATE:-}" && -z "${MOCK_WATCH_NO_BEAT:-}" ]]; then
+  printf '{"at":%s,"stopWatchS":12}\n' "$MOCK_NOW" >"$MOCK_WATCH_STATE/watch.beat"
+fi
 exit 0
+MOCK
+# sleep: logged, and at once (the install's bounded wait for the watch's first heartbeat).
+cat >"$TMP/bin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >>"$MOCK_LOG"
 MOCK
 # curl: the control plane's blob route, the only one --check may call. 404 for the all-zero digest
 # when the bearer is MOCK_TOKEN, 401 otherwise; MOCK_CP_DOWN: no answer at all.
@@ -215,8 +224,10 @@ done
 # host-agent.env sets no SBX_SHARED (this bundle's).
 grep -qxF "ExecStart=$SBX_LIBEXEC_DIR/sbx-shared-root.sh watch" "$SBX_UNIT_DIR/sbx-shared-watch.service" &&
   grep -qxF "EnvironmentFile=$SBX_ENV_DIR/host-agent.env" "$SBX_UNIT_DIR/sbx-shared-watch.service" &&
-  grep -qxF 'Type=simple' "$SBX_UNIT_DIR/sbx-shared-watch.service" && grep -qxF 'Restart=always' "$SBX_UNIT_DIR/sbx-shared-watch.service" ||
-  fail "the watch's unit does not run the installed script from this host's env file, restarted always: $(cat "$SBX_UNIT_DIR/sbx-shared-watch.service")"
+  grep -qxF 'Type=simple' "$SBX_UNIT_DIR/sbx-shared-watch.service" && grep -qxF 'Restart=always' "$SBX_UNIT_DIR/sbx-shared-watch.service" &&
+  grep -qxF 'RestartSec=5' "$SBX_UNIT_DIR/sbx-shared-watch.service" &&
+  [[ "$(awk '/^\[/ { sec = $0 } $0 == "StartLimitIntervalSec=0" { print sec }' "$SBX_UNIT_DIR/sbx-shared-watch.service")" == '[Unit]' ]] ||
+  fail "the watch's unit does not run the installed script from this host's env file, restarted always after 5 s with no start limit: $(cat "$SBX_UNIT_DIR/sbx-shared-watch.service")"
 ! grep -qE '^(PrivateTmp|PrivateDevices|PrivateNetwork|PrivateUsers|PrivateMounts|ProtectHome|ProtectSystem|ProtectKernel[A-Za-z]*|ProtectControlGroups|ProtectProc|ProtectHostname|ProtectClock|MountFlags|RootDirectory|RootImage|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|TemporaryFileSystem|BindPaths|BindReadOnlyPaths)=' \
   "$SBX_UNIT_DIR/sbx-shared-watch.service" || fail "the watch's unit has a mount namespace option: its cut would not reach the host"
 grep -qxF "host-agent $SBX_UNIT_DIR/sbx-shared-watch.service" "$SBX_ENV_DIR/manifest" || fail "the manifest does not list the watch's unit"
@@ -245,19 +256,27 @@ pass "a re-run keeps the operator's own lines and SBX_KERNEL, takes the bundle's
 cp "$E" "$TMP/env.saved"
 mkdir -p "$TMP/shared" "$TMP/shared-state"
 printf 'SBX_SHARED=%s\nSBX_SHARED_STATE=%s\nSBX_MOUNT_SCRIPT=%s\n' "$TMP/shared" "$TMP/shared-state" "$TMP/no-mount-script" >>"$E"
-printf '{"at":%s}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat" # the watch's heartbeat, fresh
+rm -f "$TMP/shared-state/watch.beat"
 : >"$MOCK_LOG"
-install_agent "$b" --src "$CHECKOUT" || fail "a re-run with SBX_SHARED failed: $(cat "$TMP/out")"
+MOCK_WATCH_STATE="$TMP/shared-state" install_agent "$b" --src "$CHECKOUT" || fail "a re-run with SBX_SHARED failed: $(cat "$TMP/out")"
 en="$({ grep -n '^systemctl enable sbx-shared-watch.service$' "$MOCK_LOG" || true; } | cut -d: -f1)"
 re="$({ grep -n '^systemctl restart sbx-shared-watch.service$' "$MOCK_LOG" || true; } | cut -d: -f1)"
 [[ -n "$en" && -n "$re" && "$en" -lt "$re" ]] || fail "the watch was not enabled, then restarted: $(grep shared-watch "$MOCK_LOG")"
 grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active and its heartbeat fresh' "$TMP/out" || fail "the install's check does not report the watch: $(cat "$TMP/out")"
+# The restarted watch's first beat is waited for, boundedly: one that never comes is 50 polls, then
+# the check's FAIL naming it, and the install's exit 1.
+rm -f "$TMP/shared-state/watch.beat"
+: >"$MOCK_LOG"
+rc=0; MOCK_WATCH_STATE="$TMP/shared-state" MOCK_WATCH_NO_BEAT=1 install_agent "$b" --src "$CHECKOUT" || rc=$?
+[[ "$rc" == 1 && "$(grep -c '^sleep 0.2$' "$MOCK_LOG")" == 50 ]] && grep -q '^FAIL  stopped-worker watch: .*no heartbeat at' "$TMP/out" ||
+  fail "a watch whose first beat never comes: rc $rc, $(grep -c '^sleep 0.2$' "$MOCK_LOG") polls: $(cat "$TMP/out")"
 cp "$TMP/env.saved" "$E"
 : >"$MOCK_LOG"
 install_agent "$b" --src "$CHECKOUT" || fail "a re-run without SBX_SHARED failed: $(cat "$TMP/out")"
 grep -qxF 'systemctl disable --now sbx-shared-watch.service' "$MOCK_LOG" && ! grep -q 'systemctl restart sbx-shared-watch' "$MOCK_LOG" ||
   fail "a re-run without SBX_SHARED did not disable the watch: $(grep shared-watch "$MOCK_LOG")"
-pass 'the watch is enabled and restarted with SBX_SHARED in host-agent.env, and disabled without it'
+grep -q '^sleep' "$MOCK_LOG" && fail 'the install waited for a beat with no watch to start' || true
+pass 'the watch is enabled and restarted with SBX_SHARED in host-agent.env (its first heartbeat waited for, boundedly, before the check), and disabled without it'
 
 # --- --check ---------------------------------------------------------------------------------------
 # As the install runs it: with the unit's PATH, so a tool only on this shell's PATH does not count.
@@ -342,6 +361,7 @@ pass 'the check reports the token renewal state (on, or off at SBX_AGENT_RENEW=0
 # installed agent finds the installed script beside it.
 cp "$E" "$TMP/env.saved"
 mkdir -p "$TMP/shared" "$TMP/shared-state"
+printf '{"at":%s,"stopWatchS":12}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat" # the watch's heartbeat, fresh
 printf 'SBX_SHARED=%s\nSBX_SHARED_STATE=%s\nSBX_MOUNT_SCRIPT=%s\n' "$TMP/shared" "$TMP/shared-state" "$TMP/no-mount-script" >>"$E"
 check || fail "a shared root with no state yet failed the check (a warning): $(cat "$TMP/out")"
 grep -q '^warn  shared root: no state yet: the first wanted run.s check opens the gate' "$TMP/out" || fail "no state yet is not a warning: $(cat "$TMP/out")"
@@ -358,12 +378,12 @@ grep -q '^ok    shared root: ok since 5' "$TMP/out" || fail "the installed agent
 check || fail "an active watch failed the check: $(cat "$TMP/out")"
 grep -q '^ok    stopped-worker watch: sbx-shared-watch.service is active and its heartbeat fresh' "$TMP/out" || fail "an active watch is not reported: $(cat "$TMP/out")"
 for c in "$((MOCK_NOW - 6)):is 6 s old" 'none:no heartbeat at'; do
-  if [[ "${c%%:*}" == none ]]; then rm -f "$TMP/shared-state/watch.beat"; else printf '{"at":%s}\n' "${c%%:*}" >"$TMP/shared-state/watch.beat"; fi
+  if [[ "${c%%:*}" == none ]]; then rm -f "$TMP/shared-state/watch.beat"; else printf '{"at":%s,"stopWatchS":12}\n' "${c%%:*}" >"$TMP/shared-state/watch.beat"; fi
   rc=0; check || rc=$?
   [[ "$rc" == 1 ]] && grep -q "^FAIL  stopped-worker watch: sbx-shared-watch.service is active but .*${c#*:}.*stopWatchS out" "$TMP/out" ||
     fail "an active watch with the beat ${c%%:*} is not a FAIL naming it (rc $rc): $(cat "$TMP/out")"
 done
-printf '{"at":%s}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat"
+printf '{"at":%s,"stopWatchS":12}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat"
 rc=0; MOCK_TIMERS_INACTIVE=1 check || rc=$?
 [[ "$rc" == 1 ]] && grep -q '^FAIL  stopped-worker watch: sbx-shared-watch.service is not active: .*stopWatchS' "$TMP/out" ||
   fail "a watch not active is not a FAIL (rc $rc): $(cat "$TMP/out")"
@@ -374,7 +394,7 @@ printf '{"since":7,"reason":"processes_left: sbx-worker@w.service"}\n' >"$TMP/sh
 rc=0; check || rc=$?
 [[ "$rc" == 1 ]] && grep -q '^FAIL  shared root: stale since 7 (processes_left: sbx-worker@w.service): .*a reboot' "$TMP/out" || fail "stale is not a FAIL (rc $rc): $(cat "$TMP/out")"
 rm -f "$TMP/shared-state/"*
-printf '{"at":%s}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat"
+printf '{"at":%s,"stopWatchS":12}\n' "$MOCK_NOW" >"$TMP/shared-state/watch.beat"
 printf 'mon1:6789:/volumes/cx %s ceph name=sbx,secret=KEYMARKER,noauto 0 0\n' "$TMP/shared" >"$TMP/shared.fstab"; chmod 600 "$TMP/shared.fstab"
 printf 'SBX_SHARED_FSTAB=%s\n' "$TMP/shared.fstab" >>"$E"
 check || fail "a good SBX_SHARED_FSTAB failed the check: $(cat "$TMP/out")"

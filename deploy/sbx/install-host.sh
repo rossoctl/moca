@@ -1728,7 +1728,7 @@ check_host_agent_prereqs() {
 }
 
 install_host_agent() {
-  local b="$HOST_AGENT" e="$SBX_ENV_DIR/host-agent.env" line key ai kernel src v ca='' f tmp
+  local b="$HOST_AGENT" e="$SBX_ENV_DIR/host-agent.env" line key ai kernel src v ca='' f tmp t0 wbeat at i
   for v in SBX_ENV_DIR SBX_SRV SBX_LIBEXEC_DIR SBX_UNIT_DIR; do
     [[ "${!v}" =~ $PLAIN_PATH_RE ]] || die "$v='${!v}' must be a plain absolute path"
   done
@@ -1837,7 +1837,17 @@ install_host_agent() {
   if [[ -n "$(env_value SBX_SHARED "$e")" ]]; then
     systemctl enable sbx-shared-watch.service
     systemctl reset-failed sbx-shared-watch.service >/dev/null 2>&1 || true
+    t0="$(date +%s)"
     if systemctl restart sbx-shared-watch.service; then
+      # The check below needs the restarted watch's first heartbeat (at its first pass, a second or
+      # so): waited for, at most 50 polls of 0.2 s; the check says what it finds either way.
+      wbeat="$(env_value SBX_SHARED_STATE "$e")"
+      wbeat="${wbeat:-/run/sbx/shared}/watch.beat"
+      for ((i = 0; i < 50; i++)); do
+        at="$(jq -r '.at | numbers' "$wbeat" 2>/dev/null || true)"
+        [[ "$at" =~ ^[0-9]+$ ]] && ((at >= t0)) && break
+        sleep 0.2
+      done
       log "sbx-shared-watch.service started: a shared worker stopped for SBX_SHARED_STOPPED_S has the shared root cut under it (journalctl -u sbx-shared-watch -o cat)"
     else
       log "sbx-shared-watch.service did not start (journalctl -u sbx-shared-watch -o cat): until it runs, the agent reports no stopWatchS and no build moves anywhere"

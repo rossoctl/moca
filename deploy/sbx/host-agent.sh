@@ -861,10 +861,10 @@ memory_report() {
 # flag, a setting it refuses, an unreadable env file, output that is not one JSON object of the five
 # whole numbers, such as an older worker's four without freezeS) leaves all five out, with an error
 # line naming its env file: no worker terms is no failover of this host. stopWatchS is the
-# stopped-worker watch's bound (plan 4c D11), from sbx-shared-root.sh watch --times, sent only while
+# stopped-worker watch's bound (plan 4c D11), from the watch's own heartbeat, sent only while
 # sbx-shared-watch.service is active and its heartbeat fresh (watch_beat): a watch that is not
 # running is left out with no error line (the control plane then reads the fence incomplete, failover
-# off); one that runs with a stale or missing heartbeat, or cannot say, with an error line.
+# off); one that runs with a stale, missing or unparsable heartbeat, with an error line.
 fence_report() {
   local bin="${SBX_WORKER_BIN:-/usr/local/libexec/sbx/microvm-worker}" terms='{}' runs='' failed='' f
   local -a envs
@@ -902,45 +902,42 @@ fence_report() {
 }
 
 # watch_beat: the stopped-worker watch's heartbeat (sbx-shared-root.sh writes
-# $SBX_SHARED_STATE/watch.beat, {"at":<epoch s>}, at the end of every 1 s pass) is at most
-# WATCH_BEAT_FRESH_S old by this host's clock; false, with BEAT_WHY, when it is missing, does not
-# parse, is older, or is from the future (the clock moved back: no proof either). 5 s: a pass is a
-# tick (1 s) and a few reads, so a live watch is never near it, even with four ticks lost to load;
-# and a watch that went quiet just under it leaves the bound at most stopWatchS + 5 (17 s at the
-# default, 37 at SBX_SHARED_STOPPED_S=30), still under T_flush (60 s), which the control plane's
-# max(flushS, stopWatchS) charges anyway: the takeover time it computes still holds.
+# $SBX_SHARED_STATE/watch.beat, {"at":<epoch s>,"stopWatchS":<its bound>}, at the end of every pass)
+# is at most WATCH_BEAT_FRESH_S old by this host's clock and names its bound in whole seconds (into
+# BEAT_SW): the bound the running watch enforces, not one this agent's environment would give. False,
+# with BEAT_WHY, when it is missing, does not parse, is older, or is from the future (the clock moved
+# back: no proof either).
+# The bound with a pass of P seconds (a 1 s tick plus its reads) is about SBX_SHARED_STOPPED_S + 2P:
+# a stop is first seen up to a pass late, and acted on at the first pass a full SBX_SHARED_STOPPED_S
+# later; stopWatchS (+ 2) assumes P = 1. A beat at most 5 s old admits P up to 5, so a slow watch
+# still reported leaves the bound at most SBX_SHARED_STOPPED_S + 10 (20 s at the default, 40 at 30),
+# under T_flush (60 s), which the control plane's max(flushS, stopWatchS) charges anyway: the takeover
+# time it computes still holds. A live watch is nowhere near 5 s; a slower one is failover off.
 WATCH_BEAT_FRESH_S=5
 watch_beat() {
-  local f="${SBX_SHARED_STATE:-/run/sbx/shared}/watch.beat" at age
-  BEAT_WHY=''
+  local f="${SBX_SHARED_STATE:-/run/sbx/shared}/watch.beat" at sw age
+  BEAT_WHY='' BEAT_SW=''
   if [[ ! -f "$f" ]]; then BEAT_WHY="no heartbeat at $f"; return 1; fi
-  at="$(jq -r '.at | numbers' "$f" 2>/dev/null)" || at=''
-  if [[ ! "$at" =~ ^[0-9]{1,12}$ ]]; then BEAT_WHY="its heartbeat $f does not parse"; return 1; fi
+  read -r at sw < <(jq -r '"\(.at | numbers) \(.stopWatchS | numbers)"' "$f" 2>/dev/null || true) || true
+  if [[ ! "${at:-}" =~ ^[0-9]{1,12}$ || ! "${sw:-}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    BEAT_WHY="its heartbeat $f does not parse (it needs at and stopWatchS in whole seconds)"
+    return 1
+  fi
   age=$(($(date +%s) - at))
   if ((age < 0 || age > WATCH_BEAT_FRESH_S)); then
     BEAT_WHY="its heartbeat $f is ${age} s old, not 0 to ${WATCH_BEAT_FRESH_S} s (the watch is wedged, or the clock moved)"
     return 1
   fi
+  BEAT_SW="$sw"
 }
-# fence_watch: stopWatchS into FENCE (see fence_report).
+# fence_watch: stopWatchS into FENCE, from the watch's own heartbeat (see fence_report).
 fence_watch() {
-  local sc="$SBX_SHARED_ROOT_SCRIPT" out rc=0 t
   systemctl is-active --quiet "$SHARED_WATCH_UNIT" 2>/dev/null || return 0
   if ! watch_beat; then
     error "fence terms: $SHARED_WATCH_UNIT is active but $BEAT_WHY: the inventory's fence leaves stopWatchS out"
     return 0
   fi
-  out="$(env SBX_SHARED="$SBX_SHARED" "$sc" watch --times </dev/null 2>"$WORK/watch-times.err")" || rc=$?
-  if ((rc != 0)); then
-    error "fence terms: sbx-shared-root.sh watch --times exited $rc ($(tail -n 1 "$WORK/watch-times.err" | cut -c 1-300)): the inventory's fence leaves stopWatchS out"
-    return 0
-  fi
-  if ! t="$(jq -cse 'select(length == 1) | .[0] | select(type == "object") | .stopWatchS
-      | select(type == "number" and . >= 1 and . == floor) | floor' <<<"$out" 2>/dev/null)"; then
-    error "fence terms: sbx-shared-root.sh watch --times printed '$(printf '%s' "$out" | tr '\n' ' ' | cut -c 1-200)', not one object with stopWatchS in whole seconds: the inventory's fence leaves stopWatchS out"
-    return 0
-  fi
-  FENCE="$(jq -c --argjson s "$t" '. + {stopWatchS: $s}' <<<"$FENCE")"
+  FENCE="$(jq -c --argjson s "$BEAT_SW" '. + {stopWatchS: $s}' <<<"$FENCE")"
 }
 
 # fence_env FILE: FILE's lines that set a fence term, appended to fence_report's envs: the two

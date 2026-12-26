@@ -38,6 +38,9 @@
 #      worker's slice sbx.slice/sbx-<id>.slice, which holds its VMs too) to say `populated 0`. The wait
 #      reads only cgroup files: a stat of a dead mount could hang this script too. A process left at
 #      the bound is `stale`, `processes_left: <units>`, and recovery stops;
+#   then wait up to SBX_SHARED_CUT_S, by the clock, for each background cut the stopped-worker watch
+#   started (a request's cutPid; see watch): one still running could cut the fresh mount, so one alive
+#   at the bound is `stale`, cut_failed;
 #   5. detach: `umount -l` every mount of the old superblock, the latest first (jail binds, then the
 #      root): a network type, the old source and, when the root was still mounted at the cut, the old
 #      maj:min. All three, since the kernel reuses a freed anonymous number at once (Task 8: a good
@@ -98,7 +101,7 @@
 # tick when its unit cgroup, sbx.slice/sbx-<id>.slice/sbx-worker@<id>.service, holds a process and
 # one of them reads state T (SIGSTOP) or t (a debugger) in /proc/<pid>/stat, or that cgroup or its
 # slice says `frozen 1` in cgroup.events. systemd's stop is SIGTERM, a drain no signal at all: neither
-# reads T, t or frozen. Stopped at every tick for SBX_SHARED_STOPPED_S seconds by the clock (2-30,
+# reads T, t or frozen. Stopped at every tick for SBX_SHARED_STOPPED_S seconds by /proc/uptime (2-30,
 # default 10; a stop that ends first is the worker's own business: its freeze watch fences when it
 # continues), on a host with the recovery marker (armed), in the order of the worker's own fence:
 #   1. unlink ok (a peer's fsync spanning the cut fails rather than reports done; systemd's restart of
@@ -106,9 +109,11 @@
 #   2. cgroup.kill every pool-N VM cgroup of its slice, then the unit cgroup (a kill reaches a stopped
 #      or traced task: it must not resume into a cut mount);
 #   3. the cut: `umount -f` of the network mount that holds SBX_SHARED (mountinfo, as recover's step
-#      2), started in the background and never waited for: recovery cuts again and says how it went;
-#   4. file recover-watch-<id> ({worker, reason: "worker_stopped: <id> (T|t|frozen) for <n> s", at},
-#      written whole and renamed), so recovery stops the writers, waits, remounts, probes and reopens.
+#      2), started in the background and never waited for here: recovery cuts again and says how it
+#      went, and waits for this one (by its pid) before it detaches and mounts;
+#   4. file recover-watch-<id> ({worker, reason: "worker_stopped: <id> (T|t|frozen) for <n> s", at,
+#      cutPid}, written whole and renamed), so recovery stops the writers, waits, remounts, probes and
+#      reopens.
 # One JSON line a step ({"sharedWatch":<step>,...}: stopped, gate_closed, killed, cut, request), and
 # once per stop: the marker .watch-acted-<id> in the state directory, written last (a watch that died
 # mid-way acts again), stands until the worker's slice is empty. On a host without the marker it only
@@ -117,7 +122,8 @@
 # the state (a recovery under way gains the kill), and its bound is SBX_SHARED_STOPPED_S + 2 (a tick of
 # lag, and a second for the kill and the cut's start): `watch --times`, which the agent reports as
 # fence.stopWatchS while sbx-shared-watch.service is active and the watch's heartbeat is fresh. The
-# heartbeat: at the end of every pass, $STATE/watch.beat ({"at":<epoch s>}, written whole and renamed),
+# heartbeat: at the end of every pass, $STATE/watch.beat ({"at":<epoch s>,"stopWatchS":<the bound>},
+# written whole and renamed; the agent reports the bound from it),
 # so a watch wedged inside its loop stops proving it enforces the bound. Test seams: SBX_SHARED_WATCH_TICKS=N ends
 # it after N ticks; sleep and date on PATH; SBX_SYS_ROOT (/proc, /sys/fs/cgroup).
 #
@@ -541,6 +547,30 @@ recover() {
     return 0
   fi
 
+  # 4b. The watch's cuts (plan 4c D11): a request from sbx-shared-root.sh watch names its background
+  # umount -f (cutPid). One still running could land on the fresh mount, so each is waited for, by
+  # the clock, up to CUT_S; one alive at the bound is stale, cut_failed, as this run's own hung cut.
+  local cpids='' p alive
+  while IFS= read -r f; do
+    p="$(jq -r '.cutPid | numbers' "$f" 2>/dev/null || true)"
+    [[ "$p" =~ ^[1-9][0-9]{0,9}$ ]] && cpids="$cpids $p"
+  done < <(requests)
+  if [[ -n "$cpids" ]]; then
+    start="$(date +%s)"
+    while :; do
+      alive=''
+      for p in $cpids; do ! kill -0 "$p" 2>/dev/null || alive="$alive $p"; done
+      [[ -n "$alive" ]] || break
+      (($(date +%s) - start < CUT_S)) || break
+      sleep 0.2
+    done
+    log cut_wait pids "${cpids# }" left "${alive# }"
+    if [[ -n "$alive" ]]; then
+      finish stale "cut_failed: the watch's cut (umount -f, pid${alive}) did not end within ${CUT_S}s: it could cut the fresh mount"
+      return 0
+    fi
+  fi
+
   # 5. Detach what is left of the old superblock, the latest mount first.
   known="$old_src"
   [[ -n "$known" ]] || known="$(cat "$STATE/.source" 2>/dev/null || true)"
@@ -726,22 +756,35 @@ fence_stopped() {
     wlog killed worker "$id" cgroups "${KILLED# }"
   fi
   # 3. The cut, in the background: a umount -f stuck on a dead mount holds nothing of this loop's.
+  local cut_pid=''
   read_mount
   if [[ -n "$MP" ]]; then
     (exec </dev/null >/dev/null 2>&1; umount -f "$MP") &
-    wlog cut worker "$id" point "$MP" dev "$MAJMIN" how 'umount -f, started in the background: the recovery cuts again and reports'
+    cut_pid=$!
+    wlog cut worker "$id" point "$MP" dev "$MAJMIN" pid "$cut_pid" how 'umount -f, started in the background: the recovery waits for it, cuts again and reports'
   else
     wlog cut worker "$id" why "no network mount holds $SBX_SHARED: nothing to cut" fstype "$FSTYPE"
   fi
   # 4. The request, whole under a name recover-* does not match, then renamed.
   reason="worker_stopped: $id ($2) for $3 s"
-  jq -nc --arg w "$id" --arg r "$reason" --argjson at "$(date +%s)" '{worker: $w, reason: $r, at: $at}' >"$STATE/.recover-watch-$id.tmp"
-  mv -f "$STATE/.recover-watch-$id.tmp" "$STATE/recover-watch-$id"
+  jq -nc --arg w "$id" --arg r "$reason" --argjson at "$(date +%s)" --arg p "$cut_pid" \
+    '{worker: $w, reason: $r, at: $at} + (if $p == "" then {} else {cutPid: ($p | tonumber)} end)' >"$STATE/.recover-watch-$id.$$.tmp"
+  mv -f "$STATE/.recover-watch-$id.$$.tmp" "$STATE/recover-watch-$id"
   wlog request worker "$id" request "$STATE/recover-watch-$id" reason "$reason"
   : >"$STATE/.watch-acted-$id"
 }
-# watch_worker ID NOW: one look at worker ID. Its stop's first sight is WS_<id>, the unarmed line
-# said for it WU_<id> (ids are shell names: shared_workers).
+# uptime_cs: /proc/uptime in hundredths of a second (monotonic: a wall clock stepped back or forward
+# moves no stop's count), into UP; false when it does not read.
+uptime_cs() {
+  local up='' i f
+  read -r up _ 2>/dev/null <"$SYS/proc/uptime" || true
+  [[ "$up" =~ ^[0-9]{1,12}(\.[0-9]+)?$ ]] || return 1
+  i="${up%%.*}" f="${up#"$i"}"
+  f="${f#.}00"
+  UP=$((10#$i * 100 + 10#${f:0:2}))
+}
+# watch_worker ID NOW: one look at worker ID, NOW the pass's uptime_cs. Its stop's first sight is
+# WS_<id>, the unarmed line said for it WU_<id> (ids are shell names: shared_workers).
 watch_worker() {
   local id="$1" sv="WS_$1" uv="WU_$1" how since n
   if [[ -e "$STATE/.watch-acted-$id" ]]; then
@@ -758,8 +801,9 @@ watch_worker() {
     printf -v "$sv" '%s' "$2"
     return 0
   fi
-  n=$(($2 - since))
-  ((n >= STOPPED_S)) || return 0
+  # A full SBX_SHARED_STOPPED_S since the first sight, never less; n is in whole seconds.
+  (($2 - since >= STOPPED_S * 100)) || return 0
+  n=$((($2 - since) / 100))
   if [[ ! -f "$STATE/armed" || -L "$STATE/armed" ]]; then
     [[ -n "${!uv:-}" ]] ||
       wlog unarmed worker "$id" how "$how" forS "$n" why 'no recovery marker: no recovery runs on this host, so nothing is cut or killed'
@@ -769,22 +813,23 @@ watch_worker() {
   fence_stopped "$id" "$how" "$n"
 }
 watch() {
-  local ticks=0 max="${SBX_SHARED_WATCH_TICKS:-}" now id seen tracked=''
+  local ticks=0 max="${SBX_SHARED_WATCH_TICKS:-}" id seen tracked='' UP=''
   [[ -z "$max" || "$max" =~ ^[1-9][0-9]{0,8}$ ]] || refuse "SBX_SHARED_WATCH_TICKS='$max' must be a whole number, at least 1"
+  uptime_cs || refuse "$SYS/proc/uptime does not read: the watch times a stop on it"
   wlog start stoppedS "$STOPPED_S" boundS "$((STOPPED_S + 2))"
   while :; do
-    now="$(date +%s)"
+    uptime_cs || refuse "$SYS/proc/uptime does not read: the watch times a stop on it"
     seen=' '
     while IFS= read -r id; do
       seen="$seen$id "
-      watch_worker "$id" "$now"
+      watch_worker "$id" "$UP"
     done < <(shared_workers)
     # A worker no longer shared (or gone) starts afresh if it comes back.
     for id in $tracked; do [[ "$seen" == *" $id "* ]] || unset "WS_$id" "WU_$id"; done
     tracked="$seen"
     # The heartbeat, once the pass is done (the agent reads it: see the header).
-    printf '{"at":%s}\n' "$now" >"$STATE/.watch.beat.tmp"
-    mv -f "$STATE/.watch.beat.tmp" "$STATE/watch.beat"
+    printf '{"at":%s,"stopWatchS":%s}\n' "$(date +%s)" "$((STOPPED_S + 2))" >"$STATE/.watch.beat.$$.tmp"
+    mv -f "$STATE/.watch.beat.$$.tmp" "$STATE/watch.beat"
     ticks=$((ticks + 1))
     [[ -z "$max" ]] || ((ticks < max)) || break
     sleep 1
