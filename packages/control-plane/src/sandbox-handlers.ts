@@ -84,7 +84,7 @@ import {
   isoOfMs,
   type FailoverState,
 } from './failover.js';
-import { MIGRATE_CLOSE_S, MIGRATE_RETRY_S, MIGRATION_OVERDUE } from './migrations.js';
+import { migratingError } from './migrations.js';
 import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
@@ -3238,29 +3238,13 @@ export function migrationRefusal(
 ): CpError | null {
   const m = deps.migrations?.refusalFor(x);
   if (!m) return null;
-  const until = m.since + m.graceSeconds + MIGRATE_CLOSE_S;
-  const back = m.state === 'undoing';
-  const head = back
-    ? `template '${x.template}': its workspace is being moved back from ${m.to.worker} to ${m.worker}`
-    : x.worker === m.worker
-      ? `template '${x.template}': its worker ${m.worker} is being migrated to ${m.to.template}'s build ${m.to.buildId}`
-      : `template '${x.template}' build ${m.to.buildId} is taking over ${m.worker}'s sandboxes`;
-  const body = { readiness: 'unavailable', reason: 'host_unavailable', migrating: true, until };
-  if (seconds(deps) > until)
-    return new CpError(
-      'host_unavailable',
-      `${head}; the move, due at ${isoOfMs(until * 1000)}, is overdue: retry after the wait`,
-      undefined,
-      { ...body, stuck: MIGRATION_OVERDUE },
-      FIRST_USE_RETRY_S,
-    );
-  return new CpError(
-    'host_unavailable',
-    `${head}; it serves again by ${isoOfMs(until * 1000)}: retry after the wait`,
-    undefined,
-    body,
-    MIGRATE_RETRY_S,
-  );
+  const head =
+    m.state === 'undoing'
+      ? `template '${x.template}': its workspace is being moved back from ${m.to.worker} to ${m.worker}`
+      : x.worker === m.worker
+        ? `template '${x.template}': its worker ${m.worker} is being migrated to ${m.to.template}'s build ${m.to.buildId}`
+        : `template '${x.template}' build ${m.to.buildId} is taking over ${m.worker}'s sandboxes`;
+  return migratingError(m, head, seconds(deps));
 }
 
 /**

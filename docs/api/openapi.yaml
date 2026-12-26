@@ -8719,6 +8719,15 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: |
+            1.68.0, `host_unavailable` with `migrating: true`, `until` and Retry-After 5 (host
+            failover plan 5 D8): the session's template's worker is being migrated, or an undo moves
+            its workspace back; answered from memory before the credential is resolved. Retryable.
+            Also `redis_unavailable` when the session record cannot be read
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /internal/turn-credentials:
     post:
       operationId: exchangeTurnCredential
@@ -8938,7 +8947,12 @@ paths:
         '503':
           description: |
             `redis_unavailable` when the record cannot be read, or `credential_unavailable` when the
-            credential store cannot be reached. Retryable, unlike the 404.
+            credential store cannot be reached. Retryable, unlike the 404. (1.68.0) Also
+            `host_unavailable` with `migrating: true`, `until` and Retry-After 5 (host failover plan 5
+            D8): the session's template's worker is being migrated to a store build (a session pinned
+            to the old build, or of its template with no manifest-hash pin), or an undo moves the
+            session's workspace back or drains the target it is pinned to; answered from memory
+            before the credential is resolved, and the turn stays pending
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

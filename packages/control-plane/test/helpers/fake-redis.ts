@@ -1,6 +1,7 @@
 import type { BundleRedisLike } from '@moca/config-bundle';
 import type { BundleBudgetRedisLike } from '../../src/bundle-budget.js';
 import type { CpRedisLike } from '../../src/ownership.js';
+import { REPIN_SESSION_LUA } from '../../src/ownership.js';
 import { CAS_STATE_LUA, RESERVE_RUNNING_LUA } from '../../src/turn-store.js';
 import { compareCursor } from '../../src/turn-record.js';
 import type { ResultRedisLike } from '../../src/turn-result.js';
@@ -178,6 +179,14 @@ export function fakeRedis() {
         const n = z.length + 1;
         if (n > Number(argv[2])) zsets.set(key, z);
         return n;
+      }
+      if (script === REPIN_SESSION_LUA) {
+        // KEYS: session. ARGV: from build, to build, to template.
+        ops.push(`eval repin ${keys[0]}`);
+        const h = hashes.get(keys[0]!);
+        if (!h?.owner || h.sandboxBuildId !== argv[0]) return 0;
+        hashes.set(keys[0]!, { ...h, sandboxBuildId: argv[1]!, sandboxTemplate: argv[2]! });
+        return 1;
       }
       if (script !== CAS_STATE_LUA) throw new Error(`this fake does not know this script`);
       ops.push(`eval cas ${keys[0]}`);

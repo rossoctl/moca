@@ -170,6 +170,19 @@ export const ownerKey = (subject: string): string => `sh:cp:owner:${subjectHash(
 export const buildSessionsKey = (buildId: string): string =>
   `sh:cp:build:${subjectHash(buildId)}:sessions`;
 
+/**
+ * A migration's session repin (host failover plan 5, Task 8 review M1), one session hash: while the
+ * session is pinned to `ARGV[1]`, its build becomes `ARGV[2]` and its template `ARGV[3]`; a session
+ * pinned elsewhere since (or gone) is left, so the repin is idempotent. 1 when it repinned.
+ * KEYS: session. ARGV: from build, to build, to template.
+ */
+export const REPIN_SESSION_LUA = `
+if redis.call('HGET', KEYS[1], 'owner') == false then return 0 end
+if redis.call('HGET', KEYS[1], 'sandboxBuildId') ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'sandboxBuildId', ARGV[2], 'sandboxTemplate', ARGV[3])
+return 1
+`;
+
 /** Keys of session DATA the cascade can address by name (plan gap #10). */
 const dataKeys = (sid: string): string[] => [
   `session:${sid}`, // pi log stream       (packages/session-backend/src/redis-backend.ts:6)
@@ -298,6 +311,44 @@ export class OwnershipIndex {
       await this.guard(() => this.redis.zRem(key, sid));
     }
     return active;
+  }
+
+  /**
+   * The ids of the sessions the build index lists on `buildId` (lifecycle spec §5.1): every session
+   * created with that build since the index existed, whatever its state; a reader checks each.
+   */
+  async sessionsOnBuild(buildId: string): Promise<string[]> {
+    const key = buildSessionsKey(buildId);
+    return this.guard(() => this.redis.zRange(key, '+inf', '-inf', { BY: 'SCORE', REV: true }));
+  }
+
+  /**
+   * A migration's repin of one session (plan 5, review M1): while it is pinned to `fromBuild`, its
+   * pin becomes `to` (REPIN_SESSION_LUA, one script over its hash), then the build index follows
+   * (added under the new build before it leaves the old one, so a crash between the two leaves it
+   * listed twice, which the index's readers tolerate, rather than nowhere). False when the session
+   * was not pinned to `fromBuild`, and then nothing changes.
+   */
+  async repinSession(
+    sid: string,
+    fromBuild: string,
+    to: { buildId: string; template: string },
+  ): Promise<boolean> {
+    const done = await this.guard(() =>
+      this.redis.eval(REPIN_SESSION_LUA, {
+        keys: [sessionKey(sid)],
+        arguments: [fromBuild, to.buildId, to.template],
+      }),
+    );
+    if (Number(done) !== 1) return false;
+    const createdAt = Number(
+      (await this.guard(() => this.redis.hGet(sessionKey(sid), 'createdAt'))) ?? 0,
+    );
+    await this.guard(() =>
+      this.redis.zAdd(buildSessionsKey(to.buildId), { score: createdAt, value: sid }),
+    );
+    await this.guard(() => this.redis.zRem(buildSessionsKey(fromBuild), sid));
+    return true;
   }
 
   async get(sid: string): Promise<SessionRecord | null> {

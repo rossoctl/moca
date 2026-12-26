@@ -491,13 +491,24 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
       );
       if (out === 'rewritten') rewritten++;
     }
+    // The Moca Pi sessions pinned to the old build follow too (review M1): repinned to the target,
+    // each by one conditional script, so its turns run on the target's worker, where its key is.
+    let repinned = 0;
+    for (const sid of await deps.index.sessionsOnBuild(m.from.buildId))
+      if (
+        await deps.index.repinSession(sid, m.from.buildId, {
+          buildId: m.to.buildId,
+          template: m.to.template,
+        })
+      )
+        repinned++;
     const { migration } = await s.change(
       worker,
       (cur) => (cur?.state === 'moved' ? { ...cur, state: 'done' } : cur!),
       'control-plane',
     );
     console.error(
-      `migration: ${worker} on ${m.host} done: ${rewritten} record(s) rewritten to ${m.to.worker} (${m.to.template} ${m.to.buildId})`,
+      `migration: ${worker} on ${m.host} done: ${rewritten} record(s) rewritten and ${repinned} session(s) repinned to ${m.to.worker} (${m.to.template} ${m.to.buildId})`,
     );
     await auditBestEffort(deps, 'migration', worker, {
       subject: 'control-plane',
@@ -534,13 +545,25 @@ function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Mi
       );
       if (out === 'rewritten') rewritten++;
     }
+    // The sessions whose key moved back, pinned back to the old build and template (review M1);
+    // one created on the target since keeps it.
+    let repinned = 0;
+    for (const sid of await deps.index.sessionsOnBuild(m.to.buildId))
+      if (
+        keys.has(sid) &&
+        (await deps.index.repinSession(sid, m.to.buildId, {
+          buildId: m.from.buildId,
+          template: m.from.template,
+        }))
+      )
+        repinned++;
     const { migration } = await s.change(
       worker,
       (cur) => (cur?.state === 'undoing' ? { ...cur, state: 'undone' } : cur!),
       'control-plane',
     );
     console.error(
-      `migration: ${worker} on ${m.host} undone: ${rewritten} record(s) back from ${m.to.worker}`,
+      `migration: ${worker} on ${m.host} undone: ${rewritten} record(s) and ${repinned} session(s) back from ${m.to.worker}`,
     );
     await auditBestEffort(deps, 'migration', worker, {
       subject: 'control-plane',

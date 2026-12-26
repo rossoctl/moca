@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { open as openFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { CpError } from './errors.js';
 import type { ProvenanceStore } from './provenance.js';
 
 /**
@@ -84,6 +85,8 @@ export const MIGRATE_GRACE_DEFAULT_S = 60;
 export const MIGRATE_GRACE_MAX_S = 3600;
 /** The `stuck` of a migrating sandbox's 503 past its migration's due time. */
 export const MIGRATION_OVERDUE = 'migration_overdue';
+/** The Retry-After of a migrating sandbox's 503 past its due time, s (the stuck builds'). */
+export const MIGRATE_OVERDUE_RETRY_S = 30;
 /** The most workspace keys one `migrated` report carries. */
 export const MIGRATE_KEYS_MAX = 100_000;
 /** The longest reason kept, in characters (code points). */
@@ -262,6 +265,31 @@ export class MigrationStore {
     return undefined;
   }
 
+  /**
+   * The migration a Moca Pi session's exchange (interactive or a queued turn's) answers `503
+   * migrating` for (Task 8 review M1), from memory: the data plane places a session by its
+   * template, and its build only when that is a manifest hash, so once the old worker stops it
+   * would put the session on any worker of the template, the target included, beside the workspace
+   * moving in. Draining or moved: a session pinned to the old build, or of the old template with no
+   * manifest-hash pin. Undoing: a session pinned to the target, or whose key (its session id) moves.
+   */
+  sessionRefusalFor(rec: {
+    sessionId: string;
+    sandboxTemplate?: string;
+    sandboxBuildId?: string;
+  }): Migration | undefined {
+    const pinned = rec.sandboxBuildId?.startsWith('sha256:') === true;
+    for (const m of Object.values(this.doc.migrations)) {
+      if (!isOpen(m)) continue;
+      const hit = migratingFrom(m)
+        ? rec.sandboxBuildId === m.from.buildId ||
+          (!pinned && rec.sandboxTemplate !== undefined && rec.sandboxTemplate === m.from.template)
+        : rec.sandboxBuildId === m.to.buildId || this.keysOf(m).has(rec.sessionId);
+      if (hit) return copyOf(m);
+    }
+    return undefined;
+  }
+
   /** Whether `buildId` is an open migration's target (the create's choice skips it, N1). */
   isTarget(buildId: string): boolean {
     return Object.values(this.doc.migrations).some((m) => isOpen(m) && m.to.buildId === buildId);
@@ -335,4 +363,50 @@ export class MigrationStore {
     }
     this.doc = doc;
   }
+}
+
+const isoOf = (s: number) => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+/**
+ * `503 host_unavailable` with `migrating: true` for migration `m` (D8): `head` says what is moving.
+ * Due by `until`, its since + grace + MIGRATE_CLOSE_S, Retry-After MIGRATE_RETRY_S; past it, also
+ * `stuck: migration_overdue`, Retry-After MIGRATE_OVERDUE_RETRY_S, as a drain's 503 does.
+ */
+export function migratingError(m: Migration, head: string, nowS: number): CpError {
+  const until = m.since + m.graceSeconds + MIGRATE_CLOSE_S;
+  const body = { readiness: 'unavailable', reason: 'host_unavailable', migrating: true, until };
+  if (nowS > until)
+    return new CpError(
+      'host_unavailable',
+      `${head}; the move, due at ${isoOf(until)}, is overdue: retry after the wait`,
+      undefined,
+      { ...body, stuck: MIGRATION_OVERDUE },
+      MIGRATE_OVERDUE_RETRY_S,
+    );
+  return new CpError(
+    'host_unavailable',
+    `${head}; it serves again by ${isoOf(until)}: retry after the wait`,
+    undefined,
+    body,
+    MIGRATE_RETRY_S,
+  );
+}
+
+/**
+ * A session's exchange refused while its build or key is migrating (review M1), or null: a
+ * retryable `503 host_unavailable` with `migrating`, which the data plane waits out as any 503
+ * of the exchange (the turn stays pending). From memory, before any read the exchange makes.
+ */
+export function sessionMigrationRefusal(
+  store: MigrationStore | undefined,
+  rec: { sessionId: string; sandboxTemplate?: string; sandboxBuildId?: string },
+  nowS: number,
+): CpError | null {
+  const m = store?.sessionRefusalFor(rec);
+  if (!m) return null;
+  const head =
+    m.state === 'undoing'
+      ? `session ${rec.sessionId}: its template's worker ${m.to.worker} is moving workspaces back to ${m.worker}`
+      : `session ${rec.sessionId}: its template's worker ${m.worker} is being migrated to ${m.to.template}'s build ${m.to.buildId}`;
+  return migratingError(m, head, nowS);
 }

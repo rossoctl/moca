@@ -14,14 +14,30 @@ import { FailoverMemory } from '../src/failover.js';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, wantedVersion, workerIdOf } from '../src/host-handlers.js';
 import { resumeMigrations } from '../src/migration-handlers.js';
-import { MIGRATE_CLOSE_S, MigrationStore, type Migration } from '../src/migrations.js';
+import {
+  MIGRATE_CLOSE_S,
+  MigrationStore,
+  sessionMigrationRefusal,
+  type Migration,
+} from '../src/migrations.js';
 import { ProvenanceStore } from '../src/provenance.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
 import { FileTemplateCatalog, importedBuildId } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
 import { DEFAULT_POLICY, type Policy } from '../src/template-policy.js';
 import { WantedWake } from '../src/wanted-wake.js';
-import { admin, alice, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
+import { exchangeCredential } from '../src/exchange.js';
+import { exchangeTurnCredential } from '../src/turn-exchange.js';
+import type { TurnRecord } from '../src/turn-record.js';
+import {
+  admin,
+  alice,
+  ctx,
+  makeDeps,
+  NOW_MS,
+  seedCredential,
+  type TestDeps,
+} from './helpers/deps.js';
 
 const hash = (c: string) => `sha256:${c.repeat(64)}`;
 type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -89,7 +105,9 @@ const records = (handle: string, h: string) => ({
  * on the imported build). Both hosts shared, with agents that migrate. Failover OFF: a migration
  * needs worker tokens, not failover.
  */
-async function world(o: { a?: HostOpts; b?: HostOpts; dir?: string } = {}) {
+async function world(
+  o: { a?: HostOpts; b?: HostOpts; dir?: string; profile?: 'sandbox' | 'combined' } = {},
+) {
   queued = [];
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'cp-migration-'));
   const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
@@ -115,8 +133,12 @@ async function world(o: { a?: HostOpts; b?: HostOpts; dir?: string } = {}) {
       list: async () => attached.map((w) => ({ sandboxId: w, labels: {}, capacityMax: 3 })),
     },
     config: {
-      routeProfile: 'sandbox',
-      sandbox: { ...base, maxPerSubject: 50 },
+      routeProfile: o.profile ?? 'sandbox',
+      sandbox: {
+        ...base,
+        maxPerSubject: 50,
+        ...(o.profile === 'combined' ? { allowedSubjects: [alice.sub] } : {}),
+      },
       templateHosts: HOSTS.map((id) => ({ id, token: 'e'.repeat(64) })),
       workerTokens: true,
       workerTokenTtlS: 604_800,
@@ -867,5 +889,157 @@ describe('the attempt, the acknowledgement and the cancel (review M2, S2, S4)', 
     const c = await cancel(d);
     expect((c.body as Body).migration).toMatchObject({ state: 'done', reason: 'cancelled' });
     expect((await rec(d, s.live))!.worker).toBe(w0);
+  });
+});
+
+describe('sessions follow the records (review M1)', () => {
+  /** A session of alice's on `template`, through the real handler; its id and token. */
+  async function session(d: TestDeps, template: string) {
+    const r = await HANDLERS.createSession!(
+      ctx({ principal: alice, body: { sandbox: { template } } }),
+      d,
+    );
+    expect(r.status).toBe(201);
+    const b = r.body as Body;
+    return { sid: b.sessionId as string, token: b.token as string };
+  }
+  async function turnOf(d: TestDeps, sid: string): Promise<string> {
+    const rec = (await d.index.get(sid))!;
+    const turn: TurnRecord = {
+      turnId: `t-${sid}`,
+      owner: rec.owner,
+      tenant: rec.tenant,
+      sessionId: sid,
+      cfg: rec.configRef ?? '',
+      credentialName: rec.credentialName,
+      model: rec.model ?? '',
+      sandboxTier: rec.sandboxTier ?? '',
+      caps: { tokens: 500, wallClock: 120 },
+      idempotencyKey: sid,
+      envelope: { item: { item_id: 'i1', file: 'f.ts', pattern: 'p' } },
+      state: 'queued',
+      attempts: 0,
+      createdAt: NOW_MS,
+    };
+    await d.turns!.create(turn);
+    return turn.turnId;
+  }
+  const migrating = (p: Promise<unknown>) =>
+    p.then(
+      () => null,
+      (e: Body) => ({ code: e.code, retryAfterS: e.retryAfterS, migrating: e.extra?.migrating }),
+    );
+  const WANT = { code: 'host_unavailable', retryAfterS: 5, migrating: true };
+
+  it('a session on the old build: its exchange and its turn refused while open; after done both run on the replica, its pin rewritten', async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const { sid, token } = await session(d, 'default');
+    expect((await d.index.get(sid))!.sandboxBuildId).toBe(importedBuildId(OLD));
+    const turn = await turnOf(d, sid);
+    await start(d, { worker: OLD });
+    expect(await migrating(exchangeCredential(token, d))).toMatchObject(WANT);
+    expect(await migrating(exchangeTurnCredential(turn, d))).toMatchObject(WANT);
+    await report(d, { event: 'migrated', worker: OLD, keys: [sid] });
+    expect(await d.index.get(sid)).toMatchObject({
+      sandboxTemplate: 'default',
+      sandboxBuildId: H0,
+    });
+    expect(await exchangeCredential(token, d)).toMatchObject({
+      sandboxTemplate: 'default',
+      sandboxBuildId: H0,
+    });
+    expect(await exchangeTurnCredential(turn, d)).toMatchObject({ sandboxBuildId: H0 });
+    // The build index follows: the replica has an active session, the imported build none.
+    expect(await d.index.hasActiveSessionOnBuild(H0)).toBe(true);
+    expect(await d.index.hasActiveSessionOnBuild(importedBuildId(OLD))).toBe(false);
+  });
+
+  it("a `default-w2` session after the fold finds its worker: template `default`, replica 1's build", async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const { sid, token } = await session(d, 'default-w2');
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [sid] }, 'host-b');
+    expect(await exchangeCredential(token, d)).toMatchObject({
+      sandboxTemplate: 'default',
+      sandboxBuildId: H1,
+    });
+  });
+
+  it('a session of the old template with no manifest-hash pin (made without a store) is refused too', async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD });
+    const unpinned = { sessionId: 'sid-x', sandboxTemplate: 'default' };
+    expect(sessionMigrationRefusal(d.migrations, unpinned, NOW_S)).toMatchObject({
+      code: 'host_unavailable',
+      retryAfterS: 5,
+    });
+    // Another template, or a manifest-hash pin (the data plane keeps it on that build's workers):
+    // not refused.
+    expect(
+      sessionMigrationRefusal(d.migrations, { ...unpinned, sandboxTemplate: 'default-w2' }, NOW_S),
+    ).toBeNull();
+    expect(
+      sessionMigrationRefusal(d.migrations, { ...unpinned, sandboxBuildId: H1 }, NOW_S),
+    ).toBeNull();
+  });
+
+  it('a session on another template or build is not refused, nor repinned', async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const w2 = await session(d, 'default-w2');
+    const pinned = await session(d, `default@${H1}`);
+    await start(d, { worker: OLD });
+    expect(await exchangeCredential(w2.token, d)).toMatchObject({ sandboxTemplate: 'default-w2' });
+    expect(await exchangeCredential(pinned.token, d)).toMatchObject({ sandboxBuildId: H1 });
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    expect((await d.index.get(w2.sid))!.sandboxBuildId).toBe(importedBuildId(OLD2));
+    expect((await d.index.get(pinned.sid))!.sandboxBuildId).toBe(H1);
+  });
+
+  it("undo: the target's sessions refused while undoing; the moved key's session pinned back, one made since kept", async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const { sid, token } = await session(d, 'default');
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [sid] });
+    await report(d, { event: 'migrate_ack', worker: OLD });
+    const since = await session(d, `default@${H0}`);
+    await undo(d);
+    expect(await migrating(exchangeCredential(token, d))).toMatchObject(WANT);
+    expect(await migrating(exchangeCredential(since.token, d))).toMatchObject(WANT);
+    await report(d, { event: 'migrated', worker: OLD, undo: true });
+    expect(await d.index.get(sid)).toMatchObject({
+      sandboxTemplate: 'default',
+      sandboxBuildId: importedBuildId(OLD),
+    });
+    expect((await d.index.get(since.sid))!.sandboxBuildId).toBe(H0);
+    expect(await exchangeCredential(token, d)).toMatchObject({ sandboxTemplate: 'default' });
+  });
+
+  it("the fold's undo: a `default-w2` sandbox and session get their template back (review S6, M18)", async () => {
+    const { d, w1 } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const { sid } = await session(d, 'default-w2');
+    const sbx = await stored(d, {
+      worker: OLD2,
+      template: 'default-w2',
+      buildId: importedBuildId(OLD2),
+    });
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [sid, sbx.wsk] }, 'host-b');
+    expect(await rec(d, sbx.id)).toMatchObject({ template: 'default', worker: w1 });
+    await undo(d, OLD2);
+    await report(d, { event: 'migrated', worker: OLD2, undo: true }, 'host-b');
+    expect(await rec(d, sbx.id)).toMatchObject({
+      template: 'default-w2',
+      worker: OLD2,
+      buildId: importedBuildId(OLD2),
+    });
+    expect(await d.index.get(sid)).toMatchObject({
+      sandboxTemplate: 'default-w2',
+      sandboxBuildId: importedBuildId(OLD2),
+    });
   });
 });

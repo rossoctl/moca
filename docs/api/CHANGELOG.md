@@ -65,6 +65,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   wanted entry carries with its `state` and every report must name (a `migrated` of a replaced
   attempt is refused `superseded`); a `done` or `undone` entry stays listed until the agent's
   `migrate_ack`. `POST /v1/admin/migrations/{worker}/cancel` cancels one before `moved`.
+  The session exchanges (`/internal/credentials`, `/internal/turn-credentials`) answer the same
+  `503 host_unavailable` with `migrating` for a session on the migrating template's worker, and
+  a done migration (or an undo) repins its sessions (`sandboxBuildId`, `sandboxTemplate`).
 
 ## 1.67.0
 
