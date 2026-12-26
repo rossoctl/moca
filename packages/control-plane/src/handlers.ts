@@ -103,6 +103,7 @@ import type { HostFenceStore } from './host-fence.js';
 import type { FailoverMemory } from './failover.js';
 import { HOST_HANDLERS, type HostRegistry } from './host-handlers.js';
 import { MEMBER_HANDLERS } from './member-handlers.js';
+import { FAILOVER_VIEW_HANDLERS } from './failover-view.js';
 import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
 import type { HostLimitsStore } from './host-limits.js';
 import type { MembersStore } from './members.js';
@@ -2017,6 +2018,7 @@ export const HANDLERS: Record<string, Handler> = {
   ...HOST_HANDLERS,
   ...MEMBER_HANDLERS,
   ...HOST_LIMITS_HANDLERS,
+  ...FAILOVER_VIEW_HANDLERS,
   ...EGRESS_HANDLERS,
   ...TURN_HANDLERS,
   ...NOTIFY_HANDLERS,

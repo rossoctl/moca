@@ -804,6 +804,14 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    - **`systemd-run --scope` must work on the host.** The agent runs each check in its own
      transient scope; without one every check fails with an error line and the gate never opens,
      so no shared worker starts (fail-closed).
+   - **The stopped-worker watch, `sbx-shared-watch.service`.** `install-host.sh --host-agent`
+     installs it with the recovery units and, when `host-agent.env` sets `SBX_SHARED`, enables and
+     restarts it and waits up to 10 s for its first heartbeat (disabled otherwise). The agent
+     reports its bound, the inventory's `fence.stopWatchS`, only while the unit is active and its
+     heartbeat is at most 5 s old. A shared host that does not report it keeps failover off for the
+     whole deployment (`incomplete`). `--check` prints `stopped-worker watch: ... active and its
+heartbeat fresh`, or a FAIL that says why
+     ([The stopped-worker watch](#the-stopped-worker-watch)).
 
 6. **The upgrade order: the host bundle, then the control plane, and the relay before any
    `SH_RELAY_LIVENESS=1`.** Upgrade each shared host's bundle (worker, agent, shared-root script and
@@ -842,6 +850,14 @@ is restarted there by systemd: its agent keeps reporting, so the build is never 
    - **The relay before any `SH_RELAY_LIVENESS=1`.** Set it on a worker only once every relay runs
      this release: a worker that requires the frame refuses an older relay, re-dials and never
      serves through it.
+   - **The drain and the watch (API 1.67.0) keep the same order.** The host bundle first, with
+     `sbx-shared-watch.service` (item 5), and on each host every shared worker stopped, then all
+     started on the new binary, as above. Then the control plane (the relay ships in the same image
+     and does not change). A control plane upgraded first reads a shared host without
+     `stopWatchS` as `incomplete`, so no build moves anywhere until every shared host reports it,
+     and it holds every build of a draining host whose agent is older (`agent_too_old`). A new
+     agent with an older worker fails a drain `worker_too_old` and stops nothing; a new worker with
+     an older agent is never asked.
 
 7. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
    Upgrade the relay to this release first: only it drops a checked session whose live writes stop
@@ -889,12 +905,14 @@ What remains:
   for longer than `T_fence`, and then healed within TCP's retransmission horizon. That was not
   seen, and nothing in `T_fence` covers it. If your storage network can lose the OSDs while it
   keeps the MDS for minutes, do not rely on `SH_FAILOVER` there.
-- **Never `SIGSTOP` or `ptrace` a shared worker** (no `kill -STOP`, no `gdb -p`, no `strace -p`).
-  The freeze watch sees only its own process stopped: a stopped worker's VMs keep running and
-  writing through a live Ceph session, and if the host's agent then goes silent, the build moves
-  under them. To stop a shared worker, stop its unit. Detecting it from the agent is a later
-  change. A hypervisor pause the host's own clock does not count is not seen either; the KVM hosts
-  are bare metal.
+- **A shared worker stopped from outside is killed, and the host's mount cut under it.** A
+  `kill -STOP`, a debugger (`gdb -p`, `strace -p`, `gcore`) or a frozen cgroup used to leave its VMs
+  writing through a live Ceph session while the worker could not fence. Since this release the
+  host's stopped-worker watch kills such a worker after `SBX_SHARED_STOPPED_S` (10 s) and cuts the
+  shared mount ([The stopped-worker watch](#the-stopped-worker-watch)), so a legitimate trace of a
+  shared worker costs the whole host's shared workers. To stop a shared worker, stop its unit. A
+  hypervisor pause the host's own clock does not count is not seen either; the KVM hosts are bare
+  metal.
 
 **With the relay's `SH_FAILOVER=1`, a Redis stall over 60 s ends checked attaches**, even with the
 control plane's failover off: the relay closes every checked session whose live writes stop
@@ -911,7 +929,9 @@ host its ownership record names) last reported `limits.shared`, that host's last
 first sweep that sees it writes `orphanAt` on the record, and the wait runs from there. Until 60 s
 after a control-plane process starts, no host reads as silent: after an outage every stored time is
 old because nobody was listening. A mark set before the start is kept through that grace and
-answered: its wait, or stuck with a fence refusal or `relay_too_old`. A host whose fresh report
+answered: its wait, or stuck with a fence refusal or `relay_too_old`. A draining host that keeps
+reporting is never orphaned ([Maintenance drain](#maintenance-drain)), and a silent one's drain
+neither shortens nor cancels the wait. A host whose fresh report
 says its `sharedRoot` is `stale` or `unreachable` is lost just the same, without the 60 s of silence
 (the line says `reports its shared root stale`), and waits the same full `T_fence`: the report
 starts the wait, it does not shorten it. `recovering` and `unknown` count only through silence.
@@ -922,15 +942,19 @@ that still says `stale` keeps it.
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
 
-    T_fence = max(T_ceph + max freezeS, max detectS + max fsyncS + max selfFenceS + max flushS) + margin
+    T_fence = max(T_ceph + max freezeS,
+                  max detectS + max fsyncS + max selfFenceS + max(max flushS, max stopWatchS)) + margin
     T_ceph  = max sessionAutocloseS
 
-At the defaults that is max(300 + 6, 40 + 30 + 60 + 60) + 30 = 336 s. With a Ceph side of 60 s (the
+At the defaults that is max(300 + 6, 40 + 30 + 60 + max(60, 20)) + 30 = 336 s. With a Ceph side of 60 s (the
 target, once a frozen-client run allows `session_timeout`) it is max(66, 190) + 30 = 220 s, and 195 s
 with `SH_RELAY_LIVENESS=1` on every worker (`detectS` 15). At the default, the liveness frame
 shortens nothing: the Ceph side dominates. `fsyncS` is in the workers' side because a worker's
 self-fence timer starts only once its in-flight Execs' fsync has ended; `freezeS` is on the Ceph
 side because a worker frozen before the partition fences at most that long after its thaw.
+`stopWatchS` is the stopped-worker watch's bound, `SBX_SHARED_STOPPED_S` + 10 (20 s at the default,
+40 at most): it stands beside `flushS`, since a worker stopped from outside is fenced by the watch
+instead of its own flush, so it changes no number at any allowed setting.
 
 Once `orphanAt` plus `T_fence` has passed, the build moves to a host other than the owner that has
 reported in the last 60 s, reports `limits.shared` with a `fence` block and its `sharedRoot` `ok`,
@@ -943,12 +967,12 @@ A build that cannot move stays orphaned, with a reason:
 | Reason                      | Means                                                                                                                                                                                                                                                                                                              |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `no_report`                 | no host has a stored report with `limits.shared`                                                                                                                                                                                                                                                                   |
-| `incomplete`                | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read), or a stored record is malformed                                                                                                                                                  |
+| `incomplete`                | a shared host's last report lacks the `fence` block or a term of it (unset `SBX_CEPH_*`, a worker term the agent could not read, a `stopWatchS` left out because the stopped-worker watch is not running or its heartbeat is stale), or a stored record is malformed                                               |
 | `blocklist_off`             | a host reports `SBX_CEPH_BLOCKLIST_ON_TIMEOUT=0`                                                                                                                                                                                                                                                                   |
 | `fsync_not_below_timeout`   | a host's `fsyncS` is not below its `sessionTimeoutS`                                                                                                                                                                                                                                                               |
 | `relay_too_old`             | no live write from a relay at this release (one with the live-lost drop) since the record was written: an older relay attached it last, or none has since a move, a heal or the upgrade. Most likely an un-upgraded relay: upgrade it first. The build waits for its own host, whose return clears the orphan mark |
 | `target_shared_root_not_ok` | every fresh host holding a verified copy reports its shared root other than `ok` (stale, unreachable, recovering or unknown). Recover that host's shared root ([Shared-root recovery](#shared-root-recovery)); the move follows at the next sweep once one reports `ok`                                            |
-| `no_failover_target`        | no other fresh shared host holds a verified copy                                                                                                                                                                                                                                                                   |
+| `no_failover_target`        | no other fresh shared host holds a verified copy (of every build that shares its worker: they move together)                                                                                                                                                                                                       |
 
 A host with no stored report at all, or a malformed one, is unknown: its builds get no decision,
 and it is never read as silent.
@@ -966,7 +990,7 @@ kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGETALL sbx:host-fence |
   paste - - | jq -rR 'split("\t") | .[0] as $h | (.[1] | fromjson) as $r
     | select($r.shared or $r.fence) | ($r.fence // {}) as $f
     | select(([$f.sessionTimeoutS, $f.sessionAutocloseS, $f.blocklistOnTimeout, $f.selfFenceS,
-        $f.fsyncS, $f.detectS, $f.flushS, $f.freezeS] | any(. == null)) or $f.blocklistOnTimeout == false
+        $f.fsyncS, $f.detectS, $f.flushS, $f.freezeS, $f.stopWatchS] | any(. == null)) or $f.blocklistOnTimeout == false
         or $f.fsyncS >= $f.sessionTimeoutS) | "\($h) \($r.fence // "no fence block")"'
 ```
 
@@ -1073,6 +1097,75 @@ is rebooted, and nothing is lost by rebooting it: its builds have moved or will.
 a long kernel stall) fences as if frozen. That costs availability, not safety, but host-wide: the
 cut takes every shared worker on the host down, and recovery brings them back.
 
+### The stopped-worker watch
+
+A shared worker stopped from outside can't fence itself: a `kill -STOP`, a debugger attached to it
+(`gdb -p`, `strace -p`, `gcore`) or a frozen cgroup (`systemctl freeze`) leaves its VMs running and
+writing through the host's live Ceph session. `sbx-shared-watch.service` (`sbx-shared-root.sh
+watch`, in the host's mount namespace) covers it. Once a second it reads, for each shared worker,
+the state of every process in its unit cgroup (`sbx.slice/sbx-<id>.slice/sbx-worker@<id>.service`:
+`T` or `t` in `/proc/<pid>/stat`) and the `frozen` flag of that cgroup and of its slice. It reads
+only `/proc` and cgroup files, never the mount. A worker that reads stopped at every pass for
+`SBX_SHARED_STOPPED_S` (in `host-agent.env`: 2 to 30, default 10, timed by `/proc/uptime`) is fenced
+from outside, on a host whose gate is armed (`/run/sbx/shared/armed`), in the order of a worker's
+own fence:
+
+1. `ok` is removed, so the gate closes;
+2. each `pool-N` VM cgroup of its slice, then its unit cgroup, gets `cgroup.kill`, which reaches a
+   stopped or traced process, so it never resumes into a cut mount;
+3. `umount -f` of the shared mount starts in the background (the cut), never waited for;
+4. `recover-watch-<id>` is filed with the cut's pid, and the recovery runs as after a 76: it waits
+   for that cut, stops the writers, remounts, probes and opens the gate.
+
+It acts once per stop, whatever a recovery is doing, and takes no lock. One
+`{"sharedWatch":<step>,...}` line per step (`journalctl -u sbx-shared-watch -o cat`): `start`
+(`stoppedS`, `boundS`), `stopped` (`worker`, `how`: `T`, `t` or `frozen`, `forS`), `gate_closed`,
+`killed` (`cgroups`, and `failed` when a kill could not be written: the recovery's stop of the unit
+follows), `cut` (`point`, `pid`) and `request`. On an unarmed host it says `unarmed` once per stop
+and touches nothing: no gated shared worker can run there. A shorter stop is left to the worker's
+own freeze watch, which fences when the worker continues after a gap above 5 s. systemd's stop
+(`SIGTERM`) and a drain (no signal) never read stopped.
+
+**Its bound joins the takeover wait.** At the end of every pass the watch writes its heartbeat,
+`/run/sbx/shared/watch.beat` (`{"at":<epoch s>,"stopWatchS":<bound>}`). The agent reports the bound
+as the inventory's `fence.stopWatchS` only while the unit is active and the heartbeat is at most 5 s
+old by the host's clock. A unit that is not active is left out silently; one that runs with a stale,
+missing or unparsable heartbeat is left out with a `fence terms: sbx-shared-watch.service is active
+but its heartbeat ...` error line. Either way the control plane reads the host's fence as
+`incomplete`, and no build moves anywhere. The bound is `SBX_SHARED_STOPPED_S` + 2 × 5 s, 20 s at
+the default and 40 at most (`T_watch`): a stop is first seen up to a pass late, and a pass may take
+up to the heartbeat's 5 s. `T_fence` takes the larger of it and `flushS` (60 s), so no number
+changes. Two limits:
+
+- **The bound has no slack for slow passes.** A pass slower than the heartbeat's 5 s can act past
+  `T_watch`, and shows only as a stale heartbeat at the next inventory, which then turns failover
+  off. The wait still holds for a watch that cuts within `flushS` of the stop.
+- **A wedged watch fails closed only at the next inventory.** The heartbeat proves a pass completed
+  at the moment of the report. A watch that wedges just after an inventory is caught at the next
+  one; a worker stopped in that window, on a host whose agent then goes silent too, is a double
+  fault the wait does not cover.
+
+**The unit.** `Restart=always` with `RestartSec=5` (above the heartbeat's window, so a crash loop
+never reads fresh), and `StartLimitIntervalSec=0`, so systemd never gives up on it; an exit 0 (no
+`SBX_SHARED`, the feature off) is not restarted. It has no namespace options, on purpose: its cut
+must reach the host's mount namespace, as recovery's does. Check it with
+`sudo /usr/local/libexec/sbx-host-agent.sh --check` (the `stopped-worker watch:` line) or
+`systemctl status sbx-shared-watch`.
+
+**What it costs:**
+
+- **It watches only workers whose id is a shell name.** It reads the shared workers as the recovery
+  does: an env file `workers/<id>.env` whose id starts with a letter or `_` and holds only letters,
+  digits and `_`. Token-admitted workers are always `sbx_...`, so this touches only an
+  operator-named static shared worker whose id starts with a digit, which the agent otherwise
+  accepts: neither the watch nor the recovery acts on it. Start such a worker's id with a letter.
+- **A legitimate trace of a shared worker is killed.** `gdb -p`, `gcore`, a CRIU checkpoint or
+  anything else that holds the worker stopped for `SBX_SHARED_STOPPED_S` (10 s at the default) ends
+  in the kill and the cut. There is no exemption: don't trace a shared worker in place.
+- **A false stop costs the whole host.** The cut takes every shared worker on the host down, as a
+  false freeze does, and recovery brings them back. A larger `SBX_SHARED_STOPPED_S` tolerates a
+  longer stop, and its `T_watch` stays below `flushS` at every allowed value.
+
 ### What a user sees
 
 While a build waits, an activity token mint (an `exec`'s; a mint for `sbx get`, `env` or `rm` is
@@ -1094,6 +1187,20 @@ is told: `[sandbox] the sandbox's host went away (host_moved, HH:MM); it now run
 session's last end.` The guest's state is gone. Per-Exec writes are kept up
 to the last Exec reported done; a lease's writes since its last end may be lost. A lease whose state
 file names no host (opened by an older worker) ends `worker_restart` instead.
+
+A build being drained ([Maintenance drain](#maintenance-drain)) answers the same 503 with
+`draining: true` and `until`, when its move is due, Retry-After 5 s: `mocactl` prints `the
+sandbox's host is being drained for maintenance; it moves to another host by <time>`, and once that
+has passed, `...; its move, due at <time>, is overdue` (the body then says `stuck: drain_overdue`,
+Retry-After 30). Readiness shows `takeoverDraining: true`. A held build answers as before.
+
+`mocactl` waits on `host_unavailable`, a takeover's or a drain's, at the create and the activation
+too, honouring each Retry-After: `mocactl sbx create` and `sbx up` within their 10 minutes
+(`sbx: <why>; retrying in <n> s`, said again only when it changes), and `mocactl sbx templates
+activate --wait` within its `--timeout` (exit 5 past it). `activate` without `--wait` fails at once:
+`template <id>'s host is ...; run it again with --wait to wait for it`. A wait on a reason only an
+operator can clear (`relay_too_old`, `incomplete`, `drain_overdue`, ...) still runs to the end of its
+budget: read the operator view rather than wait it out.
 
 ### Reading the logs
 
@@ -1119,6 +1226,14 @@ again`, and `... move to <host> answered <live|stale|missing>; retrying next tic
 
 - `failover: build <id> orphaned: owner <host> reports its shared root stale, no live worker` (or
   `unreachable`): the mark of a host lost by its own report; the same full wait starts.
+- `failover: build <id> is being drained off <host>; due to move by <time>`: the drain released it;
+  its 503 with `draining` starts. `failover: build <id>'s drain off <host> is overdue: due by
+<time>, not released`: past its due time, said once.
+- `drain: build <id> released by <host> and moved to <host> at epoch <n>` (with ` (idle)` for a
+  worker that was not running): the drain's move, audited `decision: build_moved` with
+  `cause: drain`. `drain: host records read failed: ...; nothing released this pass`: a failed
+  Redis read, retried next pass.
+- The drain's set and clear are audited `host_drain_set` and `host_drain_cleared`.
 
 The relay (`deployment/sandbox-relay`) logs `attach for <id> closed: its ownership live marker could not be refreshed for 60 s`
 when a checked session's live writes stop landing for 60 s: it closes the stream so the worker
@@ -1137,12 +1252,69 @@ requires the liveness frame logs `relay sends no liveness frames (SH_RELAY_LIVEN
 them)` and re-dials when its relay is older; one whose relay goes quiet for 15 s ends the attach with
 `no frame from the relay within the liveness deadline`.
 
+The agent's drain lines are under [Maintenance drain](#the-agents-lines), and the stopped-worker
+watch's under [The stopped-worker watch](#the-stopped-worker-watch).
+
 To see the stored state:
 
 ```bash
 kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGETALL sbx:host-fence
 kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGET sbx:build-owner <build id>
 ```
+
+### The operator view
+
+`mocactl sbx admin failover [--host H] [--json]` (an admin, or the installer bearer:
+`GET /v1/admin/failover[?host=H]`) shows what the failover sweep would decide now, on the replica
+that answers: it runs the sweep's own decision functions over one read of the ownership records and
+the hosts' stored reports, and writes nothing. A failed Redis read is `503 redis_unavailable`,
+never a partial view. It reads under the `admin` auth, so the installer bearer works while the
+identity provider is down.
+
+The first line: `failover on|off`, `worker tokens on|off`, `T_fence <n> s` or `no T_fence (<why>):
+no build can be taken over`, whether the sweep has started and is past its 60 s start-up grace
+(`settled`), and the `replica`.
+
+The host table:
+
+| Column     | Means                                                                                                                                                                                                                                                                          |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `HOST`     | every configured host, every host that reported to this replica or has a stored report, every owner a record names, and every draining host                                                                                                                                    |
+| `REPORTED` | the age of its last inventory, by the later of the stored and the in-memory one; `never`                                                                                                                                                                                       |
+| `ROOT`     | its `sharedRoot` state, by its newer report                                                                                                                                                                                                                                    |
+| `LOST`     | `silent` (no inventory for over 60 s), `stale` or `unreachable` (its own report): its builds follow the crash path (in the sweep's 60 s start-up grace no host is read silent, whatever this says)                                                                             |
+| `FENCE`    | `ok` (its fence block has every term), `missing <terms>` (`stopWatchS` for a host without the stopped-worker watch), `none reported` (a shared host that sends no fence block: every term missing), `malformed` (its stored record does not parse), `-` (not shared, no block) |
+| `DRAIN`    | `draining`, or `draining (agent too old)` when its agent does not say `limits.drain`                                                                                                                                                                                           |
+| `OWNED`    | the builds whose ownership record names it                                                                                                                                                                                                                                     |
+| `STATIC`   | workers running there with no ownership record (static-token workers): a drain leaves them                                                                                                                                                                                     |
+
+Each draining host gets a line, `<host>: draining since <time> by <admin>, grace <n> s: <reason>`
+(`by` is the last admin to set or edit it; `since` when it began), and, when this replica decides
+nothing for its builds (`drainUndecided`), one of `<host>: this replica has not heard its inventory
+yet: no drain decision for its builds here` (`unheard`: a control plane that just started) or
+`<host>: silent for over a minute: its builds follow the crash path, not the drain` (`silent`).
+
+The build table: `BUILD` (the id's first 12 hex), `TEMPLATE`, `OWNER` and `EPOCH` (its ownership
+record), `STATE`, `WAIT` (the seconds left to its `until`) and `WHY`, in words:
+
+| `STATE`     | Means                                                                                                                                                                       |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `owned`     | nothing to do; `WHY` says when the sweep is about to clear a mark (`its host reports again`)                                                                                |
+| `orphaned`  | marked, waiting: `taken over by <host> at <time>`, or `its wait is over: the sweep moves it to <host>`; `orphaned now (the sweep marks it)` when the mark is the next write |
+| `stuck`     | orphaned and unable to move: `cannot move: <why>` (the reasons under [How the control plane decides](#how-the-control-plane-decides))                                       |
+| `draining`  | released by a drain: `moves to <host> by <time>`, or overdue (`drain_overdue`) past it                                                                                      |
+| `held`      | on a draining host, kept running: `held: <why>` ([Held builds](#held-builds-and-what-to-do)), with the agent's reason for a `drain_failed`                                  |
+| `malformed` | its ownership record does not parse: no failover for it                                                                                                                     |
+| `undecided` | its owner has no readable stored report (none since this control plane started, or a malformed one): the sweep decides nothing for it                                       |
+
+After the table: a `relay_unchecked` note when a build is held for it (an idle build that just
+moved stays held until its next attach is epoch-checked by a relay), and the malformed host records.
+`--json` prints the whole answer: per host also `configured`, `orphaned`, `stuck` (its builds'
+reasons) and its fence `terms`; per build also `worker`, `liveAt`, `liveAgeS`, `relayCurrent`,
+`orphanAt`, `next` (`mark`, `clear` or `move`), `to`, `stuck`, `overdue`, `hold`, `holdDetail` and
+`drainFailed` (`{reason, at}`).
+
+The `FENCE` column is the quickest way to find the host that holds every move at `incomplete`.
 
 ### Things to know
 
@@ -1162,13 +1334,215 @@ kubectl -n "$NS" exec redis-0 -c redis -- redis-cli HGET sbx:build-owner <build 
 - **The agent reports the env file on disk, not the running worker.** A hand edit of an `<id>.env`
   changes the next report at once, before the worker uses it: restart the worker after the edit.
 - **The control plane's and the relay's clocks must agree, well within 30 s** (above).
+- **Never trace or stop a shared worker in place**: the stopped-worker watch kills it after
+  `SBX_SHARED_STOPPED_S` and cuts the host's shared mount, taking every shared worker on the host
+  down until recovery brings them back. Stop its unit instead.
+- **`sbx-shared-watch.service` must run on every shared host**, with a fresh heartbeat: without it
+  the host's fence lacks `stopWatchS`, and no build moves anywhere.
 
 ### What comes later
 
-A later change (host failover plan 4c) adds the maintenance drain (a host releases its builds
-explicitly, so they move with no wait), an operator view of owners, copies and failures, `mocactl`
-waits on create and activate, and the agent's detection of a stopped shared worker. After it, the
-default template becomes copied builds.
+The default template becomes copied builds, so a drain and a takeover move its sandboxes too.
+Recorded for later: a host draining itself (for an OS-upgrade script), a drain that copies a build
+no other host holds yet before it releases it, and `mocactl` retrying at `until` rather than 30 s
+after it.
+
+## Maintenance drain
+
+To take a shared template host down (a reboot, an OS upgrade) without its users waiting out
+`T_fence`, drain it first (host failover design §6.5). Each store build it owns that another host
+can take moves there as soon as its worker has drained and stopped, with no fence wait. The users'
+next Exec runs on the new host against the same workspace, after a cold start.
+
+```bash
+mocactl sbx admin drain kvm-1 --grace 600 --reason "kernel upgrade"  # any admin
+mocactl sbx admin failover --host kvm-1                               # what moved, what is held, why
+mocactl sbx admin undrain kvm-1                                       # an admin named in the settings
+```
+
+The routes behind them are `PUT /v1/hosts/{host}/drain` (`{"graceSeconds":600,"reason":"..."}`,
+both optional) and `DELETE /v1/hosts/{host}/drain`, beside the [host limits](#host-limits) and with
+their auth: an admin, or the installer bearer. **Any admin drains; only an admin named in the
+settings (`SH_ADMIN_SUBJECTS`) or the installer bearer undrains**, as for lifting a narrowing: a
+drain only takes capacity away. `--grace` is 0 to 3600 s (default 300), `--reason` 1 to 200
+characters. A drain needs a configured host. It is kept with the host's narrowing in the template
+store's `hosts.json`, so it outlives a control-plane restart; each change is a `host` record on the
+`hosts` provenance stream, audited `host_drain_set` or `host_drain_cleared`, and `GET /v1/hosts`
+lists it as the host's `drain` (`{graceSeconds, reason, by, since}`). The same grace and reason
+again change nothing (`(unchanged)`). An edit keeps `since`, when the drain began, and sets `by` to
+the admin who made it.
+
+It needs crash takeover's setup ([Before you turn it on](#before-you-turn-it-on)): `SH_FAILOVER=1`
+and worker tokens, `SBX_SHARED` on the host, its shared root `ok`, each build copied to another
+host whose root is `ok`, and the host bundle at this release (its agent says `limits.drain`).
+
+### What happens
+
+1. **No new build lands there.** A draining host is no candidate for an unpinned build, preemption
+   makes no room there for one, and it is no move target, for a drain or a crash. A build pinned to
+   it (it owns the build) still starts there, and one it runs stays until it is released. An
+   unpinned build whose every holder drains reads `unavailable (holders_draining)`, and its lease is
+   refused `409 no_active_slot` ("every host holding this build is draining for maintenance"): an
+   undrain places it.
+2. **The control plane decides, per build: release or hold.** A build it can move is released:
+   listed in the host's wanted answer under `drain` instead of `run`. From that answer on, its token
+   mint, sandbox and session create and activation answer `503 host_unavailable` with
+   `draining: true` ([What a user sees](#what-a-user-sees)), so no new token points at its worker.
+   Every other build is held: it keeps running there, with its reason
+   ([Held builds](#held-builds-and-what-to-do)). **A drain never stops a build it cannot move.**
+3. **The agent drains each released build's worker**, asking at every pass (`POST /drain` on the
+   worker's control socket, with the grace) until it answers drained. The worker at once refuses
+   every new Exec, lease start and lease-mode upgrade (`worker_stopping:`, which the client retries
+   after a fresh mint, and meets the 503), waits until nothing is in flight or the grace has passed,
+   ends each lease `host_drained` after the guest's sync and the host's fsync, cuts what still runs,
+   closes its pool, `syncfs`s the shared root, reads the gate, and answers drained. Storage in doubt
+   at any step is a fence (exit 76), never a drained answer.
+4. **The agent stops the worker and checks the stop:** `Result=success`, `ExecMainStatus=0`,
+   `NRestarts` and `InvocationID` as when it asked, the unit's cgroup and every `pool-N` VM cgroup
+   empty, and the gate `ok`, read again. Only then does it report `released`.
+5. **The control plane moves the build.** It checks every condition again on the report, then moves
+   the ownership record to the target at the next epoch, in one step, refused while a relay holds
+   the build live. The 503 ends; the new owner's agent starts the worker, as for a first use. The
+   old host can no longer attach that worker: its epoch is below the record's.
+
+The move is due within the grace plus 90 s (the leases' syncs, the `syncfs`, the unit's stop and an
+agent pass) after the control plane first released the build; past that the 503 says
+`drain_overdue`. Builds that moved stay on their new owner after an undrain: placement follows the
+record. A worker whose unit is not running when it is listed (an idle build) is released at once,
+idle, once its cgroups are empty and its last exit was clean.
+
+**In-flight work.** An Exec admitted before the drain runs until the grace. One still running then
+fails: a per-Exec Exec with an error naming the drain, even if its command finished at the cut; a
+lease Exec with `lease_ended(host_drained)`. Every finished per-Exec Exec was fsynced before it was
+reported. A lease whose guest sync and host fsync both returned (each bounded at 20 s) ends
+`host_drained`, and its session is told `[sandbox] the sandbox's host was drained for maintenance
+(host_drained, HH:MM). /tmp, installs outside /workspace and background processes are gone. Every
+file is kept.`; one whose sync did not return is left open and ends `host_moved` on the new host,
+whose notice promises files only as of the session's last end. **The drain's 20 s fsync bound is
+below the Exec fsync's 30 s** (`SH_EXEC_FSYNC_SECONDS`): a lease fsync that takes 20 to 30 s is cut
+by the drain, counted as storage in doubt, and ends the worker with exit 76 (`drain_failed`, below)
+rather than a drained answer.
+
+**A grace, once given, stays.** A worker keeps the grace of its first ask: an edited `--grace`
+reaches only workers not asked yet, though the 503's due time follows the new grace.
+
+**Default-template and declared-template sandboxes stay.** Their workers attach with a static relay
+token and have no ownership record; the drain leaves them running, and the operator view counts
+them (`STATIC`). Stop them yourself before the host goes down; their sandboxes come back with it.
+
+**A host that goes silent while it drains** gets no drain answer: nothing more is released, and its
+builds follow the crash path with the full `T_fence`. A host that reports its shared root `stale` or
+`unreachable` is lost the same way. The drain neither shortens nor cancels that wait.
+
+### Held builds, and what to do
+
+`mocactl sbx admin failover --host <host>` lists each held build as `held: <why>`. The control plane
+holds a build at the first of these that fails, in this order:
+
+| Hold                        | Means                                                                                                                   | What to do                                                                                                                                                                                                                              |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `failover_off`              | the control plane's `SH_FAILOVER` is off: nothing can move                                                              | turn crash takeover on ([Before you turn it on](#before-you-turn-it-on)), or let the builds wait for the host                                                                                                                           |
+| `worker_tokens_off`         | worker tokens are off: no owner epoch fences the old host's attach                                                      | as for `failover_off`: both need `SH_WORKER_TOKENS=1`                                                                                                                                                                                   |
+| `static_worker`             | the build's worker is not the one its handle names (it was registered while worker tokens were off): no epoch fences it | none: it stays on the host. A build registered with worker tokens on does not have this hold                                                                                                                                            |
+| `relay_unchecked`           | no attach of it was epoch-checked by a relay at this release since its ownership record was made or moved               | run an Exec in one of its sandboxes: its next attach is checked, and the next pass releases it. An idle build that just moved, or was just healed, stays held until then. An operator-installed worker on a static relay token never is |
+| `drain_failed`              | the host's agent reported its drain of the build failed; `WHY` carries the agent's reason                               | fix the cause ([Failed drains](#failed-drains)), then change the grace, or undrain and drain again                                                                                                                                      |
+| `not_shared`                | the host does not report `limits.shared`: its workspaces are not on shared storage                                      | none: its builds can't move                                                                                                                                                                                                             |
+| `agent_too_old`             | the host's agent does not say `limits.drain` (the `DRAIN` column says `draining (agent too old)`)                       | upgrade the host bundle ([Before you turn it on](#before-you-turn-it-on), item 6)                                                                                                                                                       |
+| `shared_root_not_ok`        | the host's own shared root is `recovering` or `unknown`                                                                 | wait for the recovery, or fix the root ([Shared-root recovery](#shared-root-recovery)). A host that reports `stale` or `unreachable` is lost instead: its builds move after `T_fence`                                                   |
+| `no_failover_target`        | no other fresh, shared host that is not draining holds a verified copy                                                  | wait for a copy to land ([Distribution copies](#distribution-copies-publish-and-copy)), or bring another host back; a host where the copy is `incompatible` never takes it                                                              |
+| `target_shared_root_not_ok` | every such host reports its shared root other than `ok`                                                                 | recover that host's shared root                                                                                                                                                                                                         |
+| `worker_shared`             | another build carries the same worker and is not released with it                                                       | clear the other build's hold: one worker's builds are released together, to one host, or not at all                                                                                                                                     |
+| `no_common_target`          | the builds that share its worker each have a target, but no host is a target of all of them                             | wait for a copy of each to land on one host; the agent's report for the first releases all of them, and its reports for the others then answer `stale`                                                                                  |
+
+A held build keeps serving and answers no 503. Once its cause is gone, the next pass releases it
+(a `drain_failed` one only once the drain is set again).
+
+### Failed drains
+
+The agent reports `drain_failed` with a reason, and says it once per state:
+
+| Reason                                   | Means                                                                                                                                                                                  |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `not_shared`                             | the worker's workspaces are not on the shared root (no `SBX_SHARED`, or its env file's `SH_WORKSPACE_SHARED` is 0): nothing asked                                                      |
+| `worker_too_old`                         | the worker has no `/drain` (an older binary, which answers 404): nothing stopped. Upgrade the bundle and restart the workers                                                           |
+| `no_answer`                              | no control socket, a timeout or an answer that is not one; one timed-out ask fails the drain                                                                                           |
+| `unit_failed: <Result>/<ExecMainStatus>` | the unit did not stop cleanly after it drained (`exit-code/76`: storage in doubt; `75`: a relay loss), or it ended mid-drain with no recovery since its exit                           |
+| `unit_failed: restarted`                 | the unit restarted since it was asked (`NRestarts` or `InvocationID` moved: systemd's `Restart=on-failure` after a fence, or a manual restart), so the running process was never asked |
+| `unit_failed: active`                    | the unit runs again before a refused release could be sent again                                                                                                                       |
+| `unit_failed: stop failed`               | `systemctl stop` failed                                                                                                                                                                |
+| `cgroup_left`                            | a process is left in the unit's cgroup or a `pool-N` VM cgroup after the stop                                                                                                          |
+
+The control plane then holds the build (`drain_failed`, with the agent's reason): back in `run`, so
+the agent drops its drain file and starts the worker again, and a release of it is refused. It
+stays held until the drain is set again. **To retry, change the grace, or undrain and drain again.**
+The agent tells a new attempt from a repeat by the drain's start and its grace; an edit keeps the
+start, so an edit of the reason alone does not retry: the agent tells the control plane the same
+failure again. The control plane keeps the failure in memory only: after a restart it lists the
+build in `drain` again. The agent dropped its drain file at the pass that put the build back in
+`run`, so it starts a new attempt from scratch: it asks the worker again, checks the stop again and
+attests again, which is safe. Only a restart before that pass finds the file, and then the agent,
+seeing the same drain, sends the failure again at every pass without asking the worker.
+
+- **A fence during a drain mostly stays failed.** A 75 is restarted by systemd, which moves
+  `NRestarts`: `unit_failed: restarted`. A 76 is not restarted and closes the gate, and the agent
+  neither asks nor releases while the gate is shut. Once a recovery has cut the mount and reopened
+  the gate after the unit's exit, the build is released idle; its 503 may say `drain_overdue`
+  meanwhile.
+- **The agent sees the gate reopen, not the cut.** An idle release of a unit that ended mid-drain
+  rests on the gate's `ok` `since` being later than the unit's exit (`InactiveEnterTimestamp`), on
+  a host with `/run/sbx/shared/armed`. On such a host the gate reopens only through a recovery,
+  after its cut and probe, or a check after one, so a gate that reopened after the exit means the
+  mount the unit wrote through was cut and replaced. The cut itself may have come before the exit:
+  recovery cuts first, then stops the workers. A unit that ended while the gate stayed open (a
+  crash that was not a fence, a stop that was not the agent's) is `unit_failed`, even after a clean
+  exit. The check needs systemd 248 or later (`systemctl show --timestamp=unix`); an older systemd
+  fails every such unit.
+- **Don't `systemctl reset-failed` a shared worker of a draining host.** It clears the failed result
+  and the restart count the agent reads, so a 76 can read as something else, and the agent's reason
+  no longer names it (read `journalctl -u sbx-worker@<id>` for `self-fence: exiting 76`). It cannot
+  turn into a release while the 76's gate is shut.
+
+### The undrain
+
+`mocactl sbx admin undrain <host>`: the host takes new builds again. A build not yet released runs
+on: it was never stopped. A worker asked but not yet closed is undone (`DELETE /drain`) and serves
+again; one already closed is stopped and started again by the agent in the same pass. A release that
+arrives after the undrain is refused and changes nothing. One that the control plane was already
+checking when the undrain landed can still move the build: that is safe, since its stop was
+attested, and the build serves from its new owner. Builds already moved stay where they are.
+An agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
+once to every running shared worker, so none is left refusing everything; a worker the answer also
+lists in `preempt` is left to preemption until it no longer does (a drain-if-idle mark refuses work
+too, and undoes itself).
+
+### The agent's lines
+
+`journalctl -u sbx-host-agent -u sbx-host-agent-wanted -o cat`:
+
+- `{"agent":"draining","worker":...,"inFlight":n,"leaseVMs":m}`: asked; said again when the counts
+  change.
+- `{"agent":"stopped","worker":...,"was":"drained"}`: drained and stopped.
+- `{"agent":"released","worker":...,"to":"<host>","ownerEpoch":n}`: the move landed; the run's
+  summary counts `"drained":n`.
+- `{"agent":"release_refused","worker":...,"reason":...}`: kept, and sent again next pass after the
+  same checks of the stop (`live`: a relay still holds the build; or a hold); `stale` and `missing`
+  are forgotten. A worker that carries two builds says `released` for the first and
+  `release_refused` `stale` for the other: the first report moved both.
+- `{"agent":"drain_failed","worker":...,"why":...}`: [Failed drains](#failed-drains).
+- `{"agent":"undrained","worker":...}`: a drain undone.
+- `{"agent":"preempt_skipped","worker":...,"why":"draining"}`: a worker in both `preempt` and
+  `drain` is drained, not preempted.
+
+The control plane's lines are under [Reading the logs](#reading-the-logs).
+
+### Before a reboot
+
+1. Drain the host and wait until `mocactl sbx admin failover --host <host>` shows no `draining`
+   build. Each held one is still running there: decide for each (wait for its cause, or let it wait
+   for the host).
+2. Stop the static-token workers yourself, if any (`STATIC`).
+3. Reboot. The host's shared workers come back behind the gate once its shared root probes `ok`.
+4. Undrain it (a settings admin): it takes new builds again. Nothing moves back on its own.
 
 ## Installing a registered build's worker by hand
 

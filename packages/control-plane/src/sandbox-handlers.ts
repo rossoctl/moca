@@ -62,7 +62,12 @@ import {
   pinsOf,
 } from './host-handlers.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
-import { DEFAULT_FAILOVER_MARGIN_S, type FailoverState } from './failover.js';
+import {
+  DEFAULT_FAILOVER_MARGIN_S,
+  DRAIN_RETRY_S,
+  isoOfMs,
+  type FailoverState,
+} from './failover.js';
 import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
@@ -842,6 +847,8 @@ interface ReadinessFacts {
    */
   shared: (b: TemplateBuild) => boolean;
   nowS: number;
+  /** The same instant in ms: a drained build is overdue from 1 ms past its due time. */
+  nowMs: number;
   /** The current policy's trusted gate records (self-attestation: attestation and visibility in effect). */
   trusted: ReadonlySet<string>;
   /** Why a queued build waits, the same for every queued build (#1142, buildWaitReason). */
@@ -860,6 +867,7 @@ const viewsOrNull = (deps: CpDeps, hosts: HostView[]): HostView[] | null =>
 async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<ReadinessFacts> {
   const trusted = await trustedSet(deps);
   const nowS = seconds(deps);
+  const nowMs = deps.now();
   const hosts = hostViewsOf(deps);
   // The workers with a live sandbox: they drain and keep their slot, and are never graced (§6.5).
   const busy = await busyWorkers(deps, nowS);
@@ -906,6 +914,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       holders,
       shared,
       nowS,
+      nowMs,
       trusted,
       buildWait,
       orphan,
@@ -931,6 +940,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     holders,
     shared,
     nowS,
+    nowMs,
     trusted,
     buildWait,
     orphan,
@@ -985,12 +995,19 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     // Why an `unavailable` build is: not placed, or placed with a worker its host can't start
     // (self-serve templates §4.3). Present only then.
     ...(readinessReason ? { readinessReason } : {}),
-    // With `host_unavailable`: when another host is due to take it over (epoch s), or why none can.
+    // With `host_unavailable`: when another host is due to take it over (epoch s), or why none can;
+    // drained off its host (plan 4c D7), when its move is due, and past that, that it is overdue.
     ...(orphan?.kind === 'wait'
       ? { takeoverAt: Math.ceil(orphan.until / 1000) }
       : orphan?.kind === 'stuck'
         ? { takeoverStuck: orphan.reason }
-        : {}),
+        : orphan?.kind === 'drain'
+          ? {
+              takeoverAt: Math.ceil(orphan.until / 1000),
+              takeoverDraining: true,
+              ...(f.nowMs > orphan.until ? { takeoverStuck: 'drain_overdue' } : {}),
+            }
+          : {}),
     // Why a `queued` build is still queued (#1142): no host could claim it now. Present only on a
     // queued build, and only when something blocks it; absent, it waits for a host's next poll.
     ...(b.status === 'queued' && f.buildWait ? { waitingReason: f.buildWait } : {}),
@@ -2206,6 +2223,17 @@ async function takeLeaseLocked(
       reason: 'memfile_mismatch',
     });
   }
+  // Every host holding an unpinned build is draining (host failover §6.5): no lease's end frees a
+  // slot for it, and no room is made on a draining host; an undrain places it.
+  if (!displaces && why === 'holders_draining') {
+    throw new CpError(
+      'no_active_slot',
+      'every host holding this build is draining for maintenance: it is placed again once an operator undrains one',
+      undefined,
+      { readiness: 'unavailable', reason: 'holders_draining' },
+      60,
+    );
+  }
   // Kept while room is made: a system-wide build that doesn't fit, which stopping idle personal
   // workers on its holders would let fit (planPreemption's `waiting`). Placed later, by itself.
   let queued = false;
@@ -2814,7 +2842,9 @@ async function unattachedBuild(
  *   cannot run it.
  *
  * The sweep's state for the build (deps.failover, in memory; every replica's sweep fills it) is
- * read first. With a state, or for a build not attached (`unattached`) without one (another
+ * read first. A `drain` state (plan 4c D7) is answered from memory at once (drainRefusal), with no
+ * read, before any other: only a build the drain released has one, never a held one. With a wait
+ * or stuck state, or for a build not attached (`unattached`) without one (another
  * replica's sweep marked it within the last tick), the record is read to confirm `orphanAt`. An
  * attached build with no state, the hot path, reads no record once this process's sweep has
  * settled (FailoverMemory.settled); before that, in the first ~75 s after a start, it is read too:
@@ -2835,6 +2865,7 @@ async function orphanRefusal(
 ): Promise<CpError | null> {
   if (deps.config.failover !== true || !deps.buildOwners) return null;
   let state = deps.failover?.state(buildId);
+  if (state?.kind === 'drain') return drainRefusal(deps, templateId, buildId, state.until);
   if (!state && !unattached && deps.failover?.settled === true) return null;
   let owner: BuildOwner | undefined;
   try {
@@ -2878,13 +2909,41 @@ async function orphanRefusal(
       FIRST_USE_RETRY_S,
     );
   const until = Math.ceil(state.until / 1000);
-  const at = new Date(until * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const at = isoOfMs(until * 1000);
   return new CpError(
     'host_unavailable',
     `${head}; another host is due to take it over at ${at}: retry after the wait`,
     undefined,
     { readiness: 'unavailable', reason: 'host_unavailable', until },
     Math.max(1, Math.ceil((state.until - deps.now()) / 1000)) + FIRST_USE_RETRY_S,
+  );
+}
+
+/**
+ * `503 host_unavailable` with `draining: true` for a build its host's drain released (plan 4c D7),
+ * from the sweep's memory alone: no record is read, so it answers before any Redis outage would.
+ * Due by `until` (epoch ms), Retry-After DRAIN_RETRY_S; past it with no release, also `stuck:
+ * drain_overdue` and the stuck builds' Retry-After, so a client neither waits forever on a promise
+ * nor polls every few seconds a move that is not coming soon.
+ */
+function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs: number): CpError {
+  const until = Math.ceil(untilMs / 1000);
+  const head = `template '${templateId}' build ${buildId}'s host is being drained for maintenance`;
+  const body = { readiness: 'unavailable', reason: 'host_unavailable', draining: true, until };
+  if (deps.now() > untilMs)
+    return new CpError(
+      'host_unavailable',
+      `${head}; its move, due at ${isoOfMs(until * 1000)}, is overdue: retry after the wait`,
+      undefined,
+      { ...body, stuck: 'drain_overdue' },
+      FIRST_USE_RETRY_S,
+    );
+  return new CpError(
+    'host_unavailable',
+    `${head}; it moves to another host by ${isoOfMs(until * 1000)}: retry after the wait`,
+    undefined,
+    body,
+    DRAIN_RETRY_S,
   );
 }
 

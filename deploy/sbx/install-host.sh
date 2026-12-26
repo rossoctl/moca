@@ -185,13 +185,15 @@
 # $SBX_LIBEXEC_DIR/sbx-host-agent.sh; the four units (sbx-host-agent.service and .timer,
 # sbx-host-agent-wanted.service and .timer) with this host's paths; the shared root's recovery
 # (host failover §6.7): shared-root.sh as $SBX_LIBEXEC_DIR/sbx-shared-root.sh and its two units,
-# sbx-shared-recover.path and .service; and $SBX_SRV/go and $SBX_SRV/home
+# sbx-shared-recover.path and .service, and the stopped-worker watch, sbx-shared-watch.service (plan 4c
+# D11); and $SBX_SRV/go and $SBX_SRV/home
 # (0700) for the unit's Go caches. It enables both timers and the recovery's path unit (which fires
-# only when a worker files a recovery request), then runs the agent's check
+# only when a worker files a recovery request), enables and restarts the watch when host-agent.env
+# sets SBX_SHARED (and disables it when it does not), then runs the agent's check
 # (host-agent.sh --check: it writes nothing but a trial scope) and exits 1 when that finds the
 # host not ready yet (the install itself is done;
 # fix what the check names and run it again). Its files are the manifest kind `host-agent <path>`;
-# --uninstall-host-agent disables the timers and the path unit and removes exactly them. The agent's state under $SBX_SRV
+# --uninstall-host-agent disables the timers, the path unit and the watch and removes exactly them. The agent's state under $SBX_SRV
 # (snapshots, records, logs, the Go caches) and any worker it installed are left in place.
 #
 # Snapshot read-ahead: a worker install also sets the kernel read-ahead of the block device holding
@@ -1696,7 +1698,7 @@ uninstall_janitor() {
 # operator's, and is kept.
 HOST_AGENT_BUNDLE_KEYS='SBX_API_URL SBX_HOST_ID SBX_ACTIVE_LIMIT SBX_AGENT_INSTALL BUILD_VM_MEMORY_BOUND'
 HOST_AGENT_MANAGED_KEYS="$HOST_AGENT_BUNDLE_KEYS SBX_KERNEL SBX_API_CA_FILE SBX_TEMPLATE_BUILD SBX_INSTALL_HOST"
-HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer sbx-shared-recover.path sbx-shared-recover.service'
+HOST_AGENT_UNITS='sbx-host-agent.service sbx-host-agent.timer sbx-host-agent-wanted.service sbx-host-agent-wanted.timer sbx-shared-recover.path sbx-shared-recover.service sbx-shared-watch.service'
 
 # check_host_agent_prereqs BUNDLE SRC KERNEL AGENT_INSTALL: every prerequisite of a build host, all the
 # missing ones named in one refusal (see the header), before anything is written.
@@ -1726,7 +1728,7 @@ check_host_agent_prereqs() {
 }
 
 install_host_agent() {
-  local b="$HOST_AGENT" e="$SBX_ENV_DIR/host-agent.env" line key ai kernel src v ca='' f tmp
+  local b="$HOST_AGENT" e="$SBX_ENV_DIR/host-agent.env" line key ai kernel src v ca='' f tmp t0 wbeat at i
   for v in SBX_ENV_DIR SBX_SRV SBX_LIBEXEC_DIR SBX_UNIT_DIR; do
     [[ "${!v}" =~ $PLAIN_PATH_RE ]] || die "$v='${!v}' must be a plain absolute path"
   done
@@ -1829,6 +1831,31 @@ install_host_agent() {
   # The shared root's recovery: inert until a worker files a request (/run/sbx/shared/recover-<id>).
   systemctl enable --now sbx-shared-recover.path
   log "sbx-shared-recover.path enabled: a worker's recovery request runs sbx-shared-recover.service (journalctl -u sbx-shared-recover -o cat)"
+  # The stopped-worker watch (plan 4c D11), on a host whose host-agent.env sets SBX_SHARED (the env
+  # file it reads): restarted, so a re-run's script is the one that runs. Without it, disabled: the
+  # watch would only say it is off.
+  if [[ -n "$(env_value SBX_SHARED "$e")" ]]; then
+    systemctl enable sbx-shared-watch.service
+    systemctl reset-failed sbx-shared-watch.service >/dev/null 2>&1 || true
+    t0="$(date +%s)"
+    if systemctl restart sbx-shared-watch.service; then
+      # The check below needs the restarted watch's first heartbeat (at its first pass, a second or
+      # so): waited for, at most 50 polls of 0.2 s; the check says what it finds either way.
+      wbeat="$(env_value SBX_SHARED_STATE "$e")"
+      wbeat="${wbeat:-/run/sbx/shared}/watch.beat"
+      for ((i = 0; i < 50; i++)); do
+        at="$(jq -r '.at | numbers' "$wbeat" 2>/dev/null || true)"
+        [[ "$at" =~ ^[0-9]+$ ]] && ((at >= t0)) && break
+        sleep 0.2
+      done
+      log "sbx-shared-watch.service started: a shared worker stopped for SBX_SHARED_STOPPED_S has the shared root cut under it (journalctl -u sbx-shared-watch -o cat)"
+    else
+      log "sbx-shared-watch.service did not start (journalctl -u sbx-shared-watch -o cat): until it runs, the agent reports no stopWatchS and no build moves anywhere"
+    fi
+  else
+    systemctl disable --now sbx-shared-watch.service >/dev/null 2>&1 || true
+    log "sbx-shared-watch.service not enabled: $e sets no SBX_SHARED"
+  fi
   log "checking the host (host-agent.sh --check):"
   if ! SBX_ENV_DIR="$SBX_ENV_DIR" SBX_SRV="$SBX_SRV" SBX_UNIT_DIR="$SBX_UNIT_DIR" PATH="$SBX_UNIT_PATH" \
     "$SBX_LIBEXEC_DIR/sbx-host-agent.sh" --check; then
@@ -1843,6 +1870,7 @@ uninstall_host_agent() {
   local kind path
   systemctl disable --now sbx-host-agent.timer sbx-host-agent-wanted.timer || true
   systemctl disable --now sbx-shared-recover.path || true
+  systemctl disable --now sbx-shared-watch.service || true
   systemctl stop sbx-host-agent.service sbx-host-agent-wanted.service sbx-shared-recover.service || true
   if [[ -f "$SBX_ENV_DIR/manifest" ]]; then
     while read -r kind path; do

@@ -196,6 +196,8 @@ export function planPreemption(
       // place()'s pin: room made on any other holder could never place it.
       const pin = pins?.get(build.buildId);
       if (pin !== undefined && h.id !== pin) continue;
+      // place()'s drain (plan 4c D2): a draining host takes no unpinned build, so no room there.
+      if (pin === undefined && h.draining === true) continue;
       if ((h.memory?.memfileMismatch ?? []).includes(build.buildId)) continue;
       const pick = fewest(
         room.cands.filter((c) => !taken.has(c.worker)),

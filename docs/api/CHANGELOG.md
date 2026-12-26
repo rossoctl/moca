@@ -20,6 +20,119 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.67.0
+
+Host failover's operations half (host failover plan 4c, design §6.2, §6.4, §6.5, §7): the
+maintenance drain and its ownership release, the operator view, and the stopped-worker watch's
+bound in `T_fence`. Additive:
+
+- `PUT /v1/hosts/{host}/drain` (`{graceSeconds?, reason?}`, an admin) drains a template host for
+  maintenance, and `DELETE /v1/hosts/{host}/drain` (an admin named in the settings, or the
+  installer bearer) undrains it. A draining host is no candidate for a new unpinned build and no
+  move target for a crash takeover; a build pinned to it is still placed there, and a build it runs
+  stays. `graceSeconds` is 0 to 3600 (default 300), `reason` at most 200 characters. The drain is
+  kept in the template store's `hosts.json` beside the host's narrowing, each change a `host`
+  record on the `hosts` provenance stream, audited `host_drain_set` and `host_drain_cleared`. The
+  same grace and reason again write nothing. An edit keeps `since`, when the drain began, and sets
+  `by` to the admin who made it; a changed grace reaches only workers not yet asked to drain.
+- `GET /v1/hosts` lists each host's `drain` (`{graceSeconds, reason?, by, since}`, or null).
+- The inventory's `limits.drain` (absent reads false): the agent handles the wanted answer's
+  `drain` list. An older agent's builds are all held on a draining host (`agent_too_old`).
+- The wanted answer's `drain` (`[{worker, buildId, ownerEpoch, graceSeconds, since}]`, absent when
+  empty): of a draining host, each build it owns and holds that can move now (crash takeover and
+  worker tokens on, its worker the one its handle names (`static_worker`), an attach of it
+  epoch-checked by a relay of this release since its record was made or moved (`relay_unchecked`:
+  an operator-installed worker on a static relay token never is), no `drain_failed` for it
+  since the drain was set, the host shared with `limits.drain`, its shared root `ok`, a fresh,
+  shared, not draining target with a verified copy and an `ok` root, and every other build of its
+  worker released with it, to a target all of them have: `no_common_target` otherwise). A listed
+  build is in no other list; every other build is held running where it is. It joins the answer's
+  `version`.
+- `POST /v1/hosts/{host}/workers/report` takes `released` (`ownerEpoch`, `idle?`): the agent
+  drained, stopped and checked the worker; the control plane checks every condition again and
+  moves the ownership record to the target at `ownerEpoch + 1` in one epoch-checked step, with
+  the records of every other build of its worker (each at its own epoch + 1, to the same target:
+  all move or none does), answering `{moved, ownerEpoch}` and auditing `build_moved` with
+  `cause: drain` for each. The agent's report for such a sibling then answers `stale`. Otherwise
+  `409 release_refused` (a new error code) with a `reason`: a hold reason, `not_draining`,
+  `host_silent`, `live`, `stale` or `missing`. And `drain_failed` (`reason` required): no record;
+  the build is held (back in `run`, its release refused `drain_failed`) until an admin sets the
+  drain again (an edit, or an undrain and a new drain).
+- With `SH_FAILOVER=1`, a build the drain released answers the token mint, the sandbox create, the
+  session create and the activation `503 host_unavailable` with a new `draining: true` and `until`
+  (`graceSeconds` + 90 past the drain's `since` or, if later, past when the control plane first
+  released the build, epoch seconds; a control-plane restart counts from its own first release),
+  Retry-After 5, from the first wanted answer that lists it in `drain` until its move lands, so no
+  new token points at the draining worker. A build the next answer holds again (back in `run`), or
+  whose release is refused for a hold, answers as before at once. It is answered from the control plane's memory with no Redis read, so before
+  `redis_unavailable`. Past `until` with no release it adds a new `stuck` reason,
+  `drain_overdue`, with Retry-After 30. A build the drain holds running is never answered so. The
+  build's readiness reads `unavailable`, `host_unavailable`, with `takeoverAt` (when the move is
+  due), a new `takeoverDraining: true` and, overdue, `takeoverStuck: drain_overdue`. A build both
+  orphaned and drained (its host gone silent, or lost by its report) is orphaned: `until` is the
+  crash takeover's, and `draining` is absent. The code stays `host_unavailable`, so a client that
+  waits on it waits on a drain too.
+- A new ReadinessReason, `holders_draining`: a build with no pin (no ownership record and no
+  builder claim, such as one imported or declared, or any build with failover off) whose every
+  holder is draining reads it instead of `no_slot`, and its lease is refused `409 no_active_slot`
+  with `reason: holders_draining`, Retry-After 60 and a message that names the drain: no lease's
+  end frees a slot for it there, an undrain does. Such a build is never queued for preemption.
+- The inventory's `fence.stopWatchS`, `T_watch`: how long after a shared worker stops (`SIGSTOP`,
+  `ptrace`, a frozen cgroup) the host's stopped-worker watch (`sbx-shared-watch.service`) has
+  killed it and started the cut of the shared root, `SBX_SHARED_STOPPED_S` + 10 (a watch pass of
+  up to its heartbeat's 5 s freshness window, charged twice: 20 s at the default, 40 at most). The
+  agent sends it only while the watch runs with a fresh heartbeat. `T_fence`'s
+  workers' side takes it beside `flushS`: max(max `sessionAutocloseS` + max `freezeS`, max
+  `detectS` + max `fsyncS` + max `selfFenceS` + max(max `flushS`, max `stopWatchS`)) +
+  `SH_FAILOVER_MARGIN_SECONDS`, which changes no number (336 s at the defaults, 220 s at the target
+  `sessionAutocloseS` 60, 195 s with the relay's liveness frame). A shared host whose report lacks
+  it lacks a term: every build that would fail over is `stuck: incomplete` until every shared host
+  reports it, so upgrade the hosts' bundle (every shared worker restarted, and the watch unit
+  installed) before the control plane.
+- New lease end reason `host_drained`, on the sandbox wire (`LeaseEvent.reason`, a string, no proto
+  or OpenAPI change): the worker's maintenance drain ended the lease after the guest's sync and the
+  host's fsync of the workspace both returned, so every file is kept. `mocactl sbx` and its MCP
+  server print "the sandbox's host was drained for maintenance (host_drained, HH:MM). /tmp, installs
+  outside /workspace and background processes are gone. Every file is kept." It does not say the
+  sandbox moved: an undrain after the end leaves it on the same host. A lease whose sync did not
+  return within the drain's bound is left open, and ends `host_moved` on the new host. An Exec still
+  running at the drain's grace fails (a per-Exec one with an error naming the drain, a lease one
+  `lease_ended(host_drained)`); one admitted after the drain began is refused `worker_stopping:`, as
+  before, and retried after a fresh mint. A client that does not know `host_drained` shows its
+  generic "guest restarted (host_drained, HH:MM)" line, which promises nothing about files.
+- `GET /v1/admin/failover[?host=H]` (an admin, or the installer bearer), the operator view: what the
+  failover sweep would decide now on the answering replica (`replica`), computed with its own
+  decision functions and writing nothing (no record, mark or lease). `failover`, `workerTokens`,
+  `sweep` (`startedAt`, `settled`), `fence` (`{ok, seconds, terms}` with each term's maximum, or
+  `{ok: false, reason}`); per host (`FailoverHost`) its last report and age, shared root, `lost`
+  (`silent`, `stale`, `unreachable`), its fence block with `complete` and the `missing` terms (a
+  host without the stopped-worker watch names `stopWatchS`; a shared host with no block, every
+  term), its `drain`, `drainCapable`, `drainUndecided` (`unheard` or `silent`: why this replica
+  decides no drain for its builds), the builds it `owned`, `orphaned` and `stuck`, and
+  `staticWorkers` (workers with no ownership record, which a drain leaves); per build
+  (`FailoverBuild`) its owner, epoch, live marker, `relayCurrent`, `orphanAt`, `state` (`owned`,
+  `orphaned`, `stuck`, `draining`, `held`, `malformed`, and `undecided` when its owner has no
+  readable fence record), the sweep's `next` write (`mark`, `clear`, `move`), `until` and
+  `waitRemainingS`, the target `to`, `stuck` (`drain_overdue` for an overdue drain, with `overdue`),
+  and a drain's `hold` with its `holdDetail` and the agent's `drainFailed`. Malformed ownership and
+  fence records are listed. A failed Redis read is `503 redis_unavailable`.
+
+What clients should know:
+
+- `mocactl` waits on `503 host_unavailable`, a takeover's or a drain's, at the create (`sbx create`,
+  `sbx up`) and the activation (`sbx templates activate --wait`) as it already did at the mint,
+  honouring Retry-After within each command's budget; `activate` without `--wait` fails at once and
+  says to add it. A wait on a `stuck` reason runs to the end of its budget.
+- `mocactl sbx admin failover [--host H] [--json]` prints the operator view as two tables, every
+  reason in words. `mocactl sbx admin drain HOST [--grace S] [--reason TEXT]` and
+  `mocactl sbx admin undrain HOST` call the drain routes.
+- Upgrade the hosts' bundle first (the worker, the agent, the shared-root script and the watch
+  unit, every shared worker stopped and then started on the new binary), then the control plane.
+  An older control plane ignores `limits.drain` and `fence.stopWatchS`; a control plane upgraded
+  first keeps every build from failing over (`stuck: incomplete`) until every shared host reports
+  `stopWatchS`, and holds a draining host's builds whose agent is older (`agent_too_old`). The relay
+  does not change.
+
 ## 1.66.0
 
 Host failover's safety gaps (host failover plan 4b, design §6.4, §6.7). Additive:

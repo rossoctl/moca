@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError, errorFromResponse } from '../src/api/errors.js';
 import { saveAuth } from '../src/config.js';
 import { openSbxRuntime, sbxMain, sbxPaths } from '../src/sbx/cli.js';
-import type { SbxHost, SbxPolicyView } from '../src/sbx/api.js';
+import type { SbxBuild, SbxHost, SbxPolicyView } from '../src/sbx/api.js';
+import { UNAVAILABLE } from '../src/sbx/unavailable.js';
 import { refusalText, SBX_EXIT } from '../src/sbx/commands.js';
 import { dryRun } from '../src/sbx/dry-run.js';
 import {
@@ -1027,6 +1028,129 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(errs).not.toContain('waiting up to');
     expect(errs).toContain('timed out after 60 s');
     expect(w.cp.calls.some((c) => c.method === 'GET' && c.path === '/v1/templates')).toBe(false);
+  });
+
+  /** An activation refused 503 host_unavailable (host failover §6.4, §6.5). */
+  const hostUnavailable = (extra: Record<string, unknown>, retryAfter: string) => ({
+    status: 503,
+    body: {
+      error: 'host_unavailable',
+      message: "template 'my-python' build b1's host is unavailable: retry after the wait",
+      readiness: 'unavailable',
+      reason: 'host_unavailable',
+      ...extra,
+    },
+    headers: { 'retry-after': retryAfter },
+  });
+  const BUILD_PATH = `GET /v1/templates/my-python/builds/${encodeURIComponent(BUILD_ID)}`;
+
+  it('--wait: waits out a 503 host_unavailable after each Retry-After, saying why, then reads the build', async () => {
+    let tries = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        ++tries === 1
+          ? hostUnavailable({ draining: true, until: 600 }, '5')
+          : tries === 2
+            ? hostUnavailable({ until: 900 }, '7')
+            : { status: 200, body: LEASE },
+      [BUILD_PATH]: () => ({ status: 200, body: build({ readiness: 'active' }) }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.slept).toEqual([5_000, 7_000]);
+    expect(w.io.errs).toEqual([
+      'my-python: waiting: its host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z',
+      'my-python: waiting: its host is unavailable; another host is due to take it over at 1970-01-01T00:15:00Z',
+    ]);
+    expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
+  });
+
+  it('--wait: exits 5 when host_unavailable outlasts --timeout', async () => {
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        hostUnavailable({ stuck: 'no_failover_target' }, '30'),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true, timeoutS: 40 })).toBe(
+      SBX_EXIT.timedOut,
+    );
+    expect(w.slept).toEqual([30_000, 10_000]);
+    expect(w.io.errs.join('')).toContain('timed out after 40 s');
+    // Said once, however many answers say the same.
+    expect(w.io.errs.filter((e) => e.includes('no other host holds a verified copy'))).toHaveLength(
+      1,
+    );
+  });
+
+  it('without --wait, host_unavailable fails at once, in words', async () => {
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        hostUnavailable({ draining: true, until: 600 }, '5'),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: false })).toBe(SBX_EXIT.failed);
+    expect(w.slept).toEqual([]);
+    expect(w.cp.calls).toHaveLength(1);
+    // It names the template, and says how to wait for it (N1).
+    expect(w.io.errs.join('')).toContain(
+      "template my-python's host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z; run it again with --wait to wait for it",
+    );
+    expect(w.io.errs.join('')).not.toContain('retry after the wait');
+  });
+
+  it('--wait: a sleep that moves no clock still spends the timeout on host_unavailable (as create and mint)', async () => {
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        hostUnavailable({ stuck: 'no_failover_target' }, '30'),
+    });
+    w.c.rt.sleep = async (ms: number) => void w.slept.push(ms);
+    w.c.rt.now = () => 0;
+    expect(await cmdActivate(w.c, 'my-python', { wait: true, timeoutS: 40 })).toBe(
+      SBX_EXIT.timedOut,
+    );
+    expect(w.slept).toEqual([30_000, 10_000]);
+  });
+
+  it('--wait: a build read host_unavailable is polled, never stopped, saying each takeover once', async () => {
+    const lost = (over: Partial<SbxBuild>) =>
+      build({ readiness: 'unavailable', readinessReason: 'host_unavailable', ...over });
+    const reads = [
+      lost({ takeoverAt: 600, takeoverDraining: true }),
+      lost({ takeoverAt: 600, takeoverDraining: true }),
+      lost({ takeoverAt: 600, takeoverDraining: true, takeoverStuck: 'drain_overdue' }),
+      lost({ takeoverStuck: 'incomplete' }),
+      // An older control plane: no takeover fields.
+      lost({}),
+    ];
+    let n = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+      [BUILD_PATH]: () => ({ status: 200, body: reads[n++] ?? build({ readiness: 'active' }) }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(n).toBe(6);
+    expect(w.io.errs).toEqual([
+      'my-python: waiting: unavailable: its host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z',
+      'my-python: waiting: unavailable: its host is being drained for maintenance; its move, due at 1970-01-01T00:10:00Z, is overdue',
+      "my-python: waiting: unavailable: its host is unavailable, and no other host can take it over yet: a host's fence report is incomplete",
+      `my-python: waiting: ${UNAVAILABLE.host_unavailable}`,
+    ]);
+    expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
+  });
+
+  it('--wait: a build read holders_draining is polled, never stopped, saying why (API 1.67.0)', async () => {
+    let n = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () => ({ status: 200, body: LEASE }),
+      [BUILD_PATH]: () => ({
+        status: 200,
+        body:
+          n++ < 2
+            ? build({ readiness: 'unavailable', readinessReason: 'holders_draining' })
+            : build({ readiness: 'active' }),
+      }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.io.errs).toContain(
+      'my-python: waiting: unavailable: every host holding it is draining for maintenance; it starts once an operator undrains one',
+    );
   });
 
   it('--wait: exits 5 when the build is not active within --timeout', async () => {

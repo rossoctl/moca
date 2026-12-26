@@ -22,7 +22,16 @@ import type {
   SbxTemplate,
   SbxTemplateOwner,
 } from './api.js';
-import { mintWaitOf, openExec, sandboxFailureText, type ExecFactory } from './exec.js';
+import {
+  gaveUp,
+  hostUnavailableText,
+  hostUnavailableWaits,
+  mintWaitOf,
+  openExec,
+  retryWaitMs,
+  sandboxFailureText,
+  type ExecFactory,
+} from './exec.js';
 import {
   modeRank,
   pendingText,
@@ -734,7 +743,9 @@ const NAME_TRIES = 5;
  * Creates a sandbox, waiting while its template activates (template lifecycle spec §6.4): a
  * `409 template_not_active` means the control plane has started the activation (or, with no lease
  * to take, is waiting for a host), so the create is retried after its Retry-After, saying why, until
- * ACTIVATION_WAIT_MS. With no name given, one is made up (`adjective-surname`), and a
+ * ACTIVATION_WAIT_MS. A `503 host_unavailable` is waited on alike (host failover §6.4, §6.5): the
+ * build's host is lost and another takes it over, or it is being drained and the build moves; given
+ * up, its error says so in words (gaveUp). With no name given, one is made up (`adjective-surname`), and a
  * `409 name_conflict` on it is retried with another, up to NAME_TRIES: the user did not pick it, so
  * a clash is not theirs to fix. A name the user gave stays theirs: its clash is thrown. Any other
  * refusal is thrown.
@@ -748,6 +759,9 @@ export async function createWaitingForActivation(
   const named = () => (madeUp ? { ...given, name: sandboxName(c.random) } : given);
   let body = named();
   let nameTries = 1;
+  // Time is what was slept or what the clock says passed, whichever is more (as the mint's wait).
+  let slept = 0;
+  let said = '';
   for (;;) {
     try {
       return await c.api.createSandbox(body);
@@ -763,22 +777,32 @@ export async function createWaitingForActivation(
         continue;
       }
       // Both 409s are waits (self-serve templates §7.4): an activation started, or a first-use
-      // lease waiting for room or for its host to list a new build (no_active_slot).
-      if (!(
-        err instanceof ApiError &&
-        err.status === 409 &&
-        (err.code === 'template_not_active' || err.code === 'no_active_slot')
-      ))
+      // lease waiting for room or for its host to list a new build (no_active_slot). So is a 503
+      // host_unavailable: a takeover or a drain's move, due by its `until`.
+      if (!(err instanceof ApiError)) throw err;
+      const lost = hostUnavailableWaits(err);
+      if (
+        !lost &&
+        !(
+          err.status === 409 &&
+          (err.code === 'template_not_active' || err.code === 'no_active_slot')
+        )
+      )
         throw err;
-      const left = ACTIVATION_WAIT_MS - (c.rt.now() - start);
-      if (left <= 0) throw err;
-      const waitMs = Math.min(Math.max(1, err.retryAfterS ?? 30) * 1000, left);
+      const left = ACTIVATION_WAIT_MS - Math.max(slept, c.rt.now() - start);
+      if (left <= 0) throw gaveUp(err, c.rt.now());
+      const waitMs = retryWaitMs(err, left);
       // no_active_slot's message says why; template_not_active's says only the readiness.
       const why = err.code === 'template_not_active' ? whyUnavailable(err.reason) : '';
-      c.io.err(
-        `sbx: ${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}; retrying in ${Math.ceil(waitMs / 1000)} s`,
-      );
+      // A stuck reason this mocactl does not know is named as sent: sanitized as the message is.
+      const text = lost
+        ? sanitizeRemote(hostUnavailableText(err, c.rt.now()))
+        : `${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}`;
+      // Said when it changes, as activate says its wait: a drain answered every 5 s says it once.
+      if (text !== said) c.io.err(`sbx: ${text}; retrying in ${Math.ceil(waitMs / 1000)} s`);
+      said = text;
       await c.rt.sleep(waitMs, c.signal);
+      slept += waitMs;
       if (c.signal?.aborted) throw err;
     }
   }

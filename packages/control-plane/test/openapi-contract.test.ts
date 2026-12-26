@@ -12,8 +12,21 @@ import { SANDBOX_MODE_NAMES } from '../src/sandbox-store.js';
 import { HANDLERS } from '../src/handlers.js';
 import { admin, ctx, makeDeps } from './helpers/deps.js';
 import { runtimeRead } from '../src/runtime-read.js';
-import { FAILOVER_REFUSALS } from '../src/failover.js';
-import { SHARED_ROOT_REASON_MAX, SHARED_ROOT_STATES } from '../src/host-fence.js';
+import {
+  DRAIN_HOLDS,
+  FAILOVER_REFUSALS,
+  FailoverMemory,
+  HOST_UNAVAILABLE_STUCK,
+  RELEASE_REFUSALS,
+} from '../src/failover.js';
+import {
+  FENCE_REFUSALS,
+  MemoryHostFenceStore,
+  SHARED_ROOT_REASON_MAX,
+  SHARED_ROOT_STATES,
+} from '../src/host-fence.js';
+import { MemoryBuildOwners } from '../src/build-owner.js';
+import { DRAIN_FAILED_MAX } from '../src/host-handlers.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -335,12 +348,13 @@ describe('§9.3 test 3 — contract drift', () => {
         r.path.startsWith('/v1/quota') ||
         r.path === '/v1/hosts' ||
         r.path === '/v1/hosts/{host}/limits' ||
+        r.path === '/v1/hosts/{host}/drain' ||
         ((r.path.startsWith('/v1/templates') ||
           r.path === '/v1/template-owners' ||
           r.path === '/v1/me/settings') &&
           r.auth === 'api'),
     ).map((r) => `${r.method} ${r.path}`);
-    expect(enrollable.length).toBe(39);
+    expect(enrollable.length).toBe(41);
     const missing = operations()
       .filter(({ path, method }) => enrollable.includes(`${method} ${path}`))
       .filter(({ op }) => !(op as { responses?: Record<string, unknown> }).responses?.['403'])
@@ -348,13 +362,23 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(missing, 'can answer 403 not_enrolled, but declares no 403').toEqual([]);
   });
 
-  it("documents EXACTLY the failover sweep's stuck reasons, on the error body and the build", () => {
+  it("documents EXACTLY the failover sweep's stuck reasons and drain_overdue, on the error body and the build", () => {
     const d = doc();
-    const sorted = [...FAILOVER_REFUSALS].sort();
+    const sorted = [...HOST_UNAVAILABLE_STUCK].sort();
+    expect(sorted).toEqual([...FAILOVER_REFUSALS, 'drain_overdue'].sort());
     expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(sorted);
     expect([...d.components.schemas.TemplateBuild.properties.takeoverStuck.enum].sort()).toEqual(
       sorted,
     );
+  });
+
+  it("documents a drained build's 503 `draining` and readiness `takeoverDraining` (1.67.0)", () => {
+    const d = doc();
+    expect(d.components.schemas.Error.properties.draining).toMatchObject({ type: 'boolean' });
+    expect(d.components.schemas.Error.properties.draining.description).toMatch(/^1\.67\.0/);
+    const t = d.components.schemas.TemplateBuild.properties.takeoverDraining;
+    expect(t).toMatchObject({ type: 'boolean' });
+    expect(t.description).toMatch(/^1\.67\.0/);
   });
 
   it("documents the inventory's sharedRoot states and fence.freezeS (1.66.0)", () => {
@@ -370,6 +394,38 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(reason.maxLength).toBeUndefined();
     expect(reason.description).toContain(`cut to its first ${SHARED_ROOT_REASON_MAX} characters`);
     expect(body.properties.fence.properties.freezeS.type).toBe('number');
+  });
+
+  it("documents the inventory's fence.stopWatchS and the workers' side max(flushS, stopWatchS) (1.67.0)", () => {
+    const op = doc().paths['/v1/hosts/{host}/inventory'].post;
+    const w =
+      op.requestBody.content['application/json'].schema.properties.fence.properties.stopWatchS;
+    expect(w).toMatchObject({ type: 'number', minimum: 0 });
+    expect(w.description).toMatch(/^1\.67\.0/);
+    expect(op.description).toContain('max(max `flushS`, max `stopWatchS`)');
+  });
+
+  it("documents the drain's wanted list, report events and EXACTLY the release refusals (1.67.0)", () => {
+    const d = doc();
+    const inv =
+      d.paths['/v1/hosts/{host}/inventory'].post.requestBody.content['application/json'].schema;
+    expect(inv.properties.limits.properties.drain.type).toBe('boolean');
+    const wanted =
+      d.paths['/v1/hosts/{host}/wanted'].get.responses['200'].content['application/json'].schema;
+    expect(wanted.properties.drain.items.required.sort()).toEqual(
+      ['buildId', 'graceSeconds', 'ownerEpoch', 'since', 'worker'].sort(),
+    );
+    const report = d.paths['/v1/hosts/{host}/workers/report'].post;
+    const body = report.requestBody.content['application/json'].schema;
+    expect(body.properties.event.enum).toEqual(
+      expect.arrayContaining(['released', 'drain_failed']),
+    );
+    expect(body.properties.ownerEpoch.type).toBe('integer');
+    expect(body.properties.reason.description).toContain(`first ${DRAIN_FAILED_MAX} characters`);
+    const refused = report.responses['409'].content['application/json'].schema.allOf[1];
+    expect([...refused.properties.reason.enum].sort()).toEqual([...RELEASE_REFUSALS].sort());
+    const ok = report.responses['200'].content['application/json'].schema.properties;
+    expect(Object.keys(ok).sort()).toEqual(['moved', 'ownerEpoch', 'recorded']);
   });
 
   it('documents EXACTLY the error codes the taxonomy can emit -- no more, no fewer', () => {
@@ -408,6 +464,59 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(param.name).toBe('since');
     expect(param.schema.pattern).toBe(CURSOR_RE.source);
     expect(ev.properties.cursor.pattern).toBe(CURSOR_RE.source);
+  });
+});
+
+describe('the operator view (GET /v1/admin/failover, 1.67.0)', () => {
+  it('documents every field the view answers, its states, holds, stuck and fence reasons', async () => {
+    const d = doc();
+    const owners = new MemoryBuildOwners();
+    await owners.ensure(`sha256:${'a'.repeat(64)}`, 'host-a');
+    const fence = new MemoryHostFenceStore();
+    await fence.put('host-a', { at: 1, shared: true, fence: {} });
+    const r = await HANDLERS.getFailoverView!(
+      ctx({ principal: admin }),
+      makeDeps({ buildOwners: owners, hostFence: fence, failover: new FailoverMemory() }),
+    );
+    const body = r.body as { hosts: object[]; builds: object[] } & Record<string, unknown>;
+    const s = d.components.schemas;
+    expect(Object.keys(body).sort()).toEqual([...s.FailoverView.required].sort());
+    expect(Object.keys(s.FailoverView.properties).sort()).toEqual(
+      [...s.FailoverView.required].sort(),
+    );
+    expect(Object.keys(body.hosts[0]!).sort()).toEqual([...s.FailoverHost.required].sort());
+    expect(Object.keys(s.FailoverHost.properties).sort()).toEqual(
+      [...s.FailoverHost.required].sort(),
+    );
+    expect(Object.keys(body.builds[0]!).sort()).toEqual([...s.FailoverBuild.required].sort());
+    expect(Object.keys(s.FailoverBuild.properties).sort()).toEqual(
+      [...s.FailoverBuild.required].sort(),
+    );
+    // Every property schema well formed: no key a stray comma in a flow mapping left null.
+    for (const name of ['FailoverView', 'FailoverHost', 'FailoverBuild'])
+      for (const [k, v] of Object.entries(s[name].properties as Record<string, object>))
+        for (const [kk, vv] of Object.entries(v)) expect(vv, `${name}.${k}.${kk}`).not.toBeNull();
+    expect(s.FailoverBuild.properties.state.enum).toEqual([
+      'owned',
+      'orphaned',
+      'stuck',
+      'draining',
+      'held',
+      'malformed',
+      'undecided',
+    ]);
+    const b = s.FailoverBuild.properties;
+    expect(b.hold.enum).toEqual([...DRAIN_HOLDS, null]);
+    expect(b.stuck.enum).toEqual([...HOST_UNAVAILABLE_STUCK, null]);
+    expect(s.FailoverView.properties.fence.oneOf[1].properties.reason.enum).toEqual([
+      ...FENCE_REFUSALS,
+    ]);
+    expect(s.FailoverHost.properties.sharedRoot.oneOf[0].properties.state.enum).toEqual([
+      ...SHARED_ROOT_STATES,
+    ]);
+    const op = d.paths['/v1/admin/failover'].get;
+    expect(op.parameters.map((p: { name: string }) => p.name)).toEqual(['host']);
+    expect(Object.keys(op.responses)).toContain('503');
   });
 });
 

@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.66.0
+  version: 1.67.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -139,6 +139,7 @@ components:
             - host_unavailable
             - template_retired
             - build_in_use
+            - release_refused
             - worker_tokens_off
             - templates_not_enabled
             - no_build_host
@@ -192,12 +193,15 @@ components:
             sandbox_terminated: deleted | expired. no_active_slot: `memory` when no holder under its
             active limit has the memory for the worker (1.12.0; absent at the active limit, as
             before); (1.47.0) `not_held` when the build registered since its host's last inventory
-            (a wait: the host lists it at its next one). template_unavailable: `memfile_mismatch` when every holder reports the
+            (a wait: the host lists it at its next one); (1.67.0) `holders_draining` when every
+            holder of a build with no pin is draining for maintenance (Retry-After 60; an undrain
+            places it). template_unavailable: `memfile_mismatch` when every holder reports the
             snapshot's memory file is missing or not the guest's size; (1.43.0) `not_installed`,
             `start_failed` or `install_failed` when the host the build is placed on can't start
             its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason. (1.65.0) host_unavailable:
-            `host_unavailable`
+            `host_unavailable`. (1.67.0) release_refused: why a draining host's ownership release
+            moved nothing (hostWorkerReport)
         rule:
           type: string
           description: |
@@ -253,7 +257,18 @@ components:
           minimum: 0
           description: |
             1.65.0, host_unavailable: when another host is expected to take the build over, epoch
-            seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`
+            seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`, but for
+            (1.67.0) `draining`: when the drained build's move is due (graceSeconds plus 90 from
+            the drain's since, or from when the control plane first released the build if later),
+            kept with `stuck: drain_overdue` once that has passed
+        draining:
+          type: boolean
+          description: |
+            1.67.0, host_unavailable: true when the build's host is being drained for maintenance
+            and the build is released to move to another host (host failover spec §6.5): the move
+            is due by `until`, Retry-After 5. Past `until` with no release, `stuck: drain_overdue`
+            too, Retry-After 30. Absent otherwise. A build the drain holds running has no such
+            answer: it is served as before
         stuck:
           type: string
           enum:
@@ -265,6 +280,7 @@ components:
               relay_too_old,
               no_failover_target,
               target_shared_root_not_ok,
+              drain_overdue,
             ]
           description: |
             1.65.0, host_unavailable: why no other host can take the build over (a host's fence
@@ -274,7 +290,9 @@ components:
             upgrade, most likely an un-upgraded relay; or no fresh host holding a copy; or (1.66.0)
             `target_shared_root_not_ok`, every fresh host holding a copy reports its shared root
             other than `ok`); the build waits for its own host's return, or for such a host's
-            shared root to come back. Absent with `until`
+            shared root to come back. Absent with `until`; or (1.67.0) `drain_overdue`, with
+            `draining` and `until`: the drained build's move is past its due time and its host has
+            not released it (its agent may still be stopping the worker, or failing to)
     TurnGrants:
       type: object
       description: |
@@ -869,6 +887,7 @@ components:
           no_slot,
           memory,
           memfile_mismatch,
+          holders_draining,
           not_installed,
           start_failed,
           install_failed,
@@ -883,7 +902,10 @@ components:
         `no_slot` every holder is at its active limit; `memory` a holder under its limit has no
         memory headroom for the worker now (template lifecycle spec §6.2: its floor, a pressure
         brake, or an inventory older than 60 s); `memfile_mismatch` every holder reports the
-        snapshot's memory file is missing or not the guest's size (a rebuild clears it, not a wait).
+        snapshot's memory file is missing or not the guest's size (a rebuild clears it, not a wait);
+        `holders_draining` (1.67.0, host failover design §6.5) a build with no pin (no ownership
+        record and no builder claim) whose every holder is draining for maintenance: no lease's end
+        frees a slot for it there, an undrain does (it read `no_slot` before 1.67.0).
 
         1.43.0 (self-serve templates design §4.3): the build is placed, its worker not attached,
         and the last `refused` report from the host it is placed on says its worker won't start
@@ -914,7 +936,8 @@ components:
         `takeoverStuck` when no other host can take it over. From the control plane's failover
         sweep, so until its first tick after a control-plane start (up to 15 s) a build marked
         before it may not show it yet; a token mint or a create answers `503 host_unavailable`
-        from the first request
+        from the first request. (1.67.0) Also a build its host's maintenance drain released, with
+        `takeoverAt` and `takeoverDraining` (host failover design §6.5), until its move lands
     TemplateBuild:
       type: object
       description: One build of a template, an immutable snapshot (template lifecycle spec §3.2, §3.3)
@@ -1008,7 +1031,14 @@ components:
           minimum: 0
           description: |
             1.65.0, with `readinessReason: host_unavailable`: when another host is due to take the
-            build over, epoch seconds (the error body's `until`). Absent with `takeoverStuck`
+            build over, epoch seconds (the error body's `until`). Absent with `takeoverStuck`, but
+            for (1.67.0) a drained build past its due time (`takeoverStuck: drain_overdue`)
+        takeoverDraining:
+          type: boolean
+          description: |
+            1.67.0, with `readinessReason: host_unavailable`: true when the build's host is being
+            drained and the build is released to move (the error body's `draining`); `takeoverAt`
+            is when the move is due. Absent otherwise
         takeoverStuck:
           type: string
           enum:
@@ -1020,10 +1050,12 @@ components:
               relay_too_old,
               no_failover_target,
               target_shared_root_not_ok,
+              drain_overdue,
             ]
           description: |
             1.65.0, with `readinessReason: host_unavailable`: why no other host can take the build
-            over (the error body's `stuck`). Absent with `takeoverAt`
+            over (the error body's `stuck`). Absent with `takeoverAt`, but for (1.67.0)
+            `drain_overdue`, with `takeoverDraining` and `takeoverAt`
         capacity:
           type: [object, 'null']
           description: |
@@ -1567,6 +1599,287 @@ components:
         effective:
           description: what placement uses, the reported limits lowered by the narrowing; null before it reported
           oneOf: [{ $ref: '#/components/schemas/HostLimitValues' }, { type: 'null' }]
+        drain:
+          description: 1.67.0, an admin's maintenance drain of the host; null when it is not draining
+          oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
+    FailoverView:
+      type: object
+      additionalProperties: false
+      description: |
+        1.67.0, the operator view (host failover plan 4c D10): what the failover sweep would decide
+        now, on the answering replica, computed with the sweep's own decision functions from one read
+        of the ownership records and the hosts' fence records. Times are epoch seconds (past ones
+        rounded down, `until` rounded up).
+      required: [replica, now, failover, workerTokens, sweep, fence, hosts, builds, malformed]
+      properties:
+        replica: { type: string, description: 'the answering control plane (its hostname)' }
+        now: { type: integer }
+        failover: { type: boolean, description: SH_FAILOVER }
+        workerTokens: { type: boolean }
+        sweep:
+          description: this replica's sweep; null before it started
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [startedAt, settled]
+              properties:
+                startedAt: { type: integer }
+                settled: { type: boolean, description: past its start-up grace }
+            - type: 'null'
+        fence:
+          description: |
+            T_fence over every counted host: `seconds` and each term's maximum, or the refusal
+            that gives no crash takeover anywhere.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [ok, seconds, terms]
+              properties:
+                ok: { const: true }
+                seconds: { type: number }
+                terms: { $ref: '#/components/schemas/FailoverFenceTerms' }
+            - type: object
+              additionalProperties: false
+              required: [ok, reason]
+              properties:
+                ok: { const: false }
+                reason:
+                  {
+                    type: string,
+                    enum: [no_report, incomplete, blocklist_off, fsync_not_below_timeout],
+                  }
+        hosts: { type: array, items: { $ref: '#/components/schemas/FailoverHost' } }
+        builds: { type: array, items: { $ref: '#/components/schemas/FailoverBuild' } }
+        malformed:
+          type: object
+          additionalProperties: false
+          required: [owners, hosts]
+          properties:
+            owners:
+              {
+                type: array,
+                items: { type: string },
+                description: build ids whose ownership record does not parse,
+              }
+            hosts:
+              {
+                type: array,
+                items: { type: string },
+                description: hosts whose fence record does not parse,
+              }
+    FailoverFenceTerms:
+      type: object
+      description: an inventory's fence terms (seconds); in a host's block, only those it reported
+      properties:
+        sessionTimeoutS: { type: number }
+        sessionAutocloseS: { type: number }
+        blocklistOnTimeout: { type: boolean }
+        selfFenceS: { type: number }
+        fsyncS: { type: number }
+        detectS: { type: number }
+        flushS: { type: number }
+        freezeS: { type: number }
+        stopWatchS: { type: number, description: "the host's stopped-worker watch bound" }
+    FailoverHost:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          configured,
+          malformed,
+          reportedAt,
+          ageS,
+          shared,
+          sharedRoot,
+          fence,
+          lost,
+          drain,
+          drainCapable,
+          drainUndecided,
+          owned,
+          orphaned,
+          stuck,
+          staticWorkers,
+        ]
+      properties:
+        id: { type: string }
+        configured: { type: boolean, description: in SH_TEMPLATE_HOSTS }
+        malformed: { type: boolean, description: its stored fence record does not parse }
+        reportedAt:
+          type: [integer, 'null']
+          description: 'its last inventory, by the newer of the persisted and in-memory reports'
+        ageS: { type: [integer, 'null'] }
+        shared: { type: boolean }
+        sharedRoot:
+          description: |
+            its shared root by its newer report (`since` and `reason` only as that report carried
+            them); null with no report
+          oneOf:
+            - type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [ok, recovering, stale, unreachable, unknown] }
+                since: { type: number }
+                reason: { type: string }
+            - type: 'null'
+        fence:
+          description: |
+            its persisted fence block: the terms it reported, whether they are complete (a counted
+            host missing any is `incomplete`, no crash takeover anywhere), and the missing ones by
+            name (`stopWatchS`: no stopped-worker watch, or its heartbeat stale). A shared host with
+            no block has empty `terms` and every term missing; null for an unshared host with none.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [terms, complete, missing]
+              properties:
+                terms: { $ref: '#/components/schemas/FailoverFenceTerms' }
+                complete: { type: boolean }
+                missing: { type: array, items: { type: string } }
+            - type: 'null'
+        lost:
+          description: 'lost as the sweep reads it: `silent` (no inventory for 60 s), or its own report of its shared root'
+          type: [string, 'null']
+          enum: [silent, stale, unreachable, null]
+        drain:
+          oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
+        drainCapable: { type: boolean, description: 'its agent reports `limits.drain`' }
+        drainUndecided:
+          type: [string, 'null']
+          enum: [unheard, silent, null]
+          description: |
+            why a draining host's builds have no drain decision on this replica: `unheard`, no
+            inventory of it in this process yet; `silent`, none for 60 s (the crash path has them)
+        owned: { type: integer, description: builds whose ownership record names it }
+        orphaned: { type: integer }
+        stuck:
+          { type: array, items: { type: string }, description: the stuck reasons of its builds }
+        staticWorkers:
+          type: integer
+          description: workers it runs with no ownership record (declared templates); a drain leaves them
+    FailoverBuild:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          buildId,
+          template,
+          worker,
+          owner,
+          epoch,
+          liveAt,
+          liveAgeS,
+          relayCurrent,
+          orphanAt,
+          state,
+          next,
+          until,
+          waitRemainingS,
+          to,
+          stuck,
+          overdue,
+          hold,
+          holdDetail,
+          drainFailed,
+        ]
+      properties:
+        buildId: { type: string }
+        template: { type: [string, 'null'] }
+        worker: { type: [string, 'null'] }
+        owner: { type: [string, 'null'], description: null for a malformed record }
+        epoch: { type: [integer, 'null'] }
+        liveAt: { type: [integer, 'null'], description: a relay's last live write }
+        liveAgeS: { type: [integer, 'null'] }
+        relayCurrent:
+          type: [boolean, 'null']
+          description: its last attach went through a relay of this release (relay_too_old, relay_unchecked otherwise)
+        orphanAt: { type: [integer, 'null'] }
+        state:
+          type: string
+          enum: [owned, orphaned, stuck, draining, held, malformed, undecided]
+          description: |
+            `orphaned`: waiting T_fence for its takeover; `stuck`: orphaned and unable to move
+            (`stuck`); `draining`: released by its host's drain, its move due by `until`; `held`:
+            on a draining host, kept running (`hold`); `malformed`: its record does not parse;
+            `undecided`: its owner has no readable fence record, so the sweep decides nothing.
+        next:
+          type: [string, 'null']
+          enum: [mark, clear, move, null]
+          description: the sweep's next write for it
+        until:
+          type: [integer, 'null']
+          description: "the takeover time, or the drained move's due time"
+        waitRemainingS: { type: [integer, 'null'] }
+        to: { type: [string, 'null'], description: the move target as decided now }
+        stuck:
+          type: [string, 'null']
+          enum:
+            [
+              no_report,
+              incomplete,
+              blocklist_off,
+              fsync_not_below_timeout,
+              relay_too_old,
+              no_failover_target,
+              target_shared_root_not_ok,
+              drain_overdue,
+              null,
+            ]
+        overdue: { type: boolean, description: a draining build past its until }
+        hold:
+          type: [string, 'null']
+          enum:
+            [
+              failover_off,
+              worker_tokens_off,
+              static_worker,
+              relay_unchecked,
+              drain_failed,
+              not_shared,
+              agent_too_old,
+              shared_root_not_ok,
+              no_failover_target,
+              target_shared_root_not_ok,
+              worker_shared,
+              no_common_target,
+              null,
+            ]
+          description: |
+            why a draining host keeps it running. `relay_unchecked`: no relay of this release has
+            epoch-checked an attach of it since its record was made or moved; an idle build that
+            just moved stays held so until its next attach.
+        holdDetail:
+          {
+            type: [string, 'null'],
+            description: "a `drain_failed` hold's reason, as the agent sent it",
+          }
+        drainFailed:
+          oneOf:
+            - type: object
+              required: [reason, at]
+              properties:
+                reason: { type: string }
+                at: { type: integer }
+            - type: 'null'
+    HostDrain:
+      type: object
+      description: |
+        1.67.0, an admin's maintenance drain of a template host (host failover §6.5): the host is no
+        candidate for a new unpinned build and no move target. Kept in the template store
+        (`hosts.json`) beside the host's narrowing.
+      required: [graceSeconds, by, since]
+      properties:
+        graceSeconds:
+          type: integer
+          minimum: 0
+          maximum: 3600
+          description: how long a draining worker lets the Execs in flight finish, seconds
+        reason: { type: string, minLength: 1, maxLength: 200, description: "the operator's words" }
+        by: { type: string, description: 'the admin who made the last change' }
+        since:
+          type: integer
+          description: epoch seconds the drain began; a change of grace or reason keeps it
     TemplateHostChange:
       allOf:
         - $ref: '#/components/schemas/TemplateHost'
@@ -2338,7 +2651,7 @@ paths:
             policy's `maintenance` is set, so no activation is taken until an admin clears it. A
             session on an active template is created as ever. `host_unavailable` (1.65.0) with
             Retry-After, as the sandbox create: the template's build is orphaned on a lost host,
-            waiting for a takeover; no lease is taken
+            waiting for a takeover, or (1.67.0, `draining`) drained off its host; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4349,7 +4662,9 @@ paths:
         holder under its limit has no memory headroom for the worker; Retry-After is the seconds
         until a build placed on one of this build's holders loses its last live lease, else 60;
         (1.47.0) `reason: not_held` with Retry-After 15 for a build registered since its host's last
-        inventory, which lists it at its next one, up to HOST_STALE_S after the registration),
+        inventory, which lists it at its next one, up to HOST_STALE_S after the registration;
+        (1.67.0) `reason: holders_draining` with Retry-After 60 for a build with no pin whose every
+        holder is draining for maintenance, which only an undrain places),
         `429 quota_exceeded` with `quota: active` or `quota: memory`, `410 template_retired` (the
         build is retired, §5.1). Needs SH_PROVENANCE_DIR.
 
@@ -4464,7 +4779,8 @@ paths:
             `maintenance` (1.40.0), with Retry-After: the policy's `maintenance` is set, so no
             activation is taken until an admin clears it; `host_unavailable` (1.65.0), with
             Retry-After, as the token mint: the build is orphaned on a lost host, waiting for a
-            takeover, and no lease is taken (it would point placement at the lost host)
+            takeover, or (1.67.0, `draining`) drained off its host, and no lease is taken (it
+            would point placement at a host that cannot run it)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4565,6 +4881,47 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
           description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/failover:
+    get:
+      operationId: getFailoverView
+      summary: Crash takeover and drains, per host and per build (an admin)
+      description: |
+        1.67.0, host failover plan 4c D10. Both profiles; any admin, or the installer bearer (so it
+        answers while the identity provider is down). A read only: it writes no record, mark or
+        lease. What the failover sweep would decide now, on the answering replica (`replica`):
+        per host its last report, shared root, whether it is lost, its fence terms and the missing
+        ones, its drain and the builds it owns; per build its owner and epoch, its orphan mark, its
+        state, the wait left (`waitRemainingS`), the target, and why it is stuck or held. `?host=`
+        keeps that host and the builds its records name. A Redis read that fails is `503
+        redis_unavailable`, never a partial view.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      parameters:
+        - name: host
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+      responses:
+        '200':
+          description: the view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FailoverView' }
+        '400':
+          description: '`invalid_request`: a malformed `host`, or no ownership store'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`redis_unavailable`: the ownership or fence records could not be read'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5114,6 +5471,15 @@ paths:
         SH_FAILOVER_MARGIN_SECONDS (336 s at the defaults), and a report without `freezeS` lacks a
         field: upgrade the hosts' bundle before the control plane, or failover stays off.
 
+        `fence.stopWatchS` (1.67.0) is the host's stopped-worker watch bound, how long after a
+        shared worker stops (`SIGSTOP`, `ptrace`, a frozen cgroup) the watch has killed it and
+        started the cut of the shared root; the agent sends it only while the watch runs with a
+        fresh heartbeat. From 1.67.0 the wait is max(max `sessionAutocloseS` + max `freezeS`, max
+        `detectS` + max `fsyncS` + max `selfFenceS` + max(max `flushS`, max `stopWatchS`)) +
+        SH_FAILOVER_MARGIN_SECONDS, still 336 s at the defaults (a 12 s watch is under the 60 s
+        flush), and a shared host's report without `stopWatchS` lacks a field: no build anywhere
+        fails over until every shared host reports it.
+
         `sharedRoot` (1.66.0) is optional, sent with `fence` by a host from this release on: the
         state of its shared mount, `{state, since, reason}`. A host that reports `stale` or
         `unreachable` is lost: its builds are marked orphaned while it still reports, and move
@@ -5211,6 +5577,14 @@ paths:
                         1.66.0: the freeze bound, how long after a thaw the worker's freeze watch
                         cuts the shared root (6); added to sessionAutocloseS. Missing, no build
                         anywhere fails over
+                    stopWatchS:
+                      type: number
+                      minimum: 0
+                      description: |
+                        1.67.0: T_watch, the host's stopped-worker watch bound,
+                        SBX_SHARED_STOPPED_S + 10 (20 at the default); the workers' side
+                        takes the larger of it and flushS. Sent only while sbx-shared-watch.service runs with a fresh
+                        heartbeat; missing, no build anywhere fails over
                 copying:
                   type: array
                   items: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
@@ -5276,6 +5650,15 @@ paths:
                         1.64.0: the host mounts the shared filesystem (`SBX_SHARED`), so it
                         publishes the builds it built and copies others'; absent (an older agent)
                         or anything but `true` reads false, and the host is listed neither
+                    drain:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.67.0 (host failover design §6.5): the agent handles the wanted answer's
+                        `drain` list (it drains each listed worker, stops it, checks it is gone and
+                        reports `released` or `drain_failed`); absent (an older agent) or anything
+                        but `true` reads false, and a drain of the host holds every build it owns
+                        running (`agent_too_old`)
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -5537,6 +5920,9 @@ paths:
         says `limits.shared: true`; `unpublish` goes to a build's builder whatever it says (an agent
         without `SBX_SHARED` logs it and deletes nothing, until it has it). The agent reports what
         it did to hostDistributionReport. See each property for its rule.
+
+        Maintenance drain (1.67.0, host failover design §6.5): `drain`, only for a host an admin
+        drains (`PUT /v1/hosts/{host}/drain`) that has a build to release. See the property.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5591,7 +5977,8 @@ paths:
                     description: |
                       1.54.0 (#1281), only when the request names `wait`: a digest of `run`, `stop`,
                       `remove`, `preempt`, `starting` and `graced` (not `egressSids`), and (1.64.0)
-                      `publish`, `copy` and `unpublish` when present, for the next read's `since`.
+                      `publish`, `copy` and `unpublish` and (1.67.0) `drain` when present, for the
+                      next read's `since`.
                       Absent from a control plane before 1.54.0: the agent then polls on its
                       timer.
                   egressSids:
@@ -5722,6 +6109,50 @@ paths:
                       waited for). The
                       agent deletes the copy, after checking its template record is the named
                       build's, and reports `unpublished`. Absent when empty
+                  drain:
+                    type: array
+                    items:
+                      type: object
+                      required: [worker, buildId, ownerEpoch, graceSeconds, since]
+                      properties:
+                        worker: { type: string, description: the worker to drain }
+                        buildId: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+                        ownerEpoch:
+                          type: integer
+                          minimum: 0
+                          description: |
+                            the build's ownership epoch as this answer read it, which the agent's
+                            `released` report names
+                        graceSeconds:
+                          type: integer
+                          minimum: 0
+                          maximum: 3600
+                          description: |
+                            the drain's grace: how long the worker lets its running commands
+                            finish before it cuts them
+                        since: { type: integer, description: 'when the drain began, epoch seconds' }
+                    description: |
+                      1.67.0 (host failover design §6.5): of a draining host, the builds to release:
+                      each registered, host-managed build whose ownership record names this host
+                      and that it holds, when crash takeover (SH_FAILOVER) and worker tokens are
+                      on, its worker is the one its handle names (not one registered with tokens
+                      off), a relay of this release has epoch-checked an attach of it since its
+                      ownership record was made or moved (its `liveV` mark; an operator-installed
+                      worker on a static relay token never gets one), the agent has not reported `drain_failed` for it since the drain was last
+                      set, the host's last inventory says `limits.shared` and `limits.drain`, its
+                      shared root is `ok` by its newer report, another fresh, shared, not
+                      draining host holding a verified copy of the build, with its shared root
+                      `ok`, can take it, and every other build that worker carries is released
+                      with it. A listed build is in no other list (not `run`, not
+                      `stop`), whether its worker runs or not. Any other build the host owns is
+                      held: it stays where placement puts it (in `run` while leased), and keeps
+                      serving; a drain never stops a worker it cannot move. A host this control
+                      plane has not heard an inventory from for 60 s gets no entry (its builds
+                      follow the crash path). The agent drains the worker over its control
+                      socket, stops it, checks it is gone (a clean exit, its cgroups empty; for a
+                      worker not running, its cgroups empty and the shared root's gate open) and
+                      reports `released` with `ownerEpoch`, or `drain_failed` with why. Absent when
+                      empty
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -5731,7 +6162,7 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed or preempt_refused (provenance; `active` is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
@@ -5783,6 +6214,31 @@ paths:
         did not answer, or its stop failed after it drained) and nothing was stopped. It is for a
         registered build this host holds; it writes no record (`recorded: null`; the agent sends
         it each run for a busy worker), ends the ask, and the worker is not asked again for 60 s.
+
+        Maintenance drain (1.67.0, host failover design §6.5), from an agent that reports
+        `limits.drain: true`, for a build the wanted answer's `drain` lists. `released` with
+        `ownerEpoch` (and `idle: true` when the worker was not running): the worker drained, its
+        unit stopped cleanly and its cgroups are empty, so nothing of the build runs on the host.
+        The control plane checks everything again on the report: the build's ownership record
+        names this host at `ownerEpoch`; the host drains and has sent an inventory within 60 s; the
+        `drain` list's conditions hold; and no relay holds a live marker for the build. Then, in
+        one epoch-checked step, the record moves to the target at `ownerEpoch + 1` (no fence wait:
+        the host attested the stop): answered `{moved, ownerEpoch}`, audited `build_moved` with
+        `cause: drain`, a `deactivate` record by `host:<host>` with `event: released` and `to`, and
+        the build no longer counts as running on the host. Otherwise `409 release_refused` with a
+        `reason`, and nothing is written; after `stale` or `missing` the agent forgets the entry (a
+        repeat of a report that moved the build answers `stale`), after any other it may send it
+        again once it has checked the stop again. `drain_failed` with a required `reason` (the
+        agent's: `worker_too_old`, `no_answer`, `unit_failed: <result>/<status>`, `cgroup_left`;
+        any other is kept as given): the drain did not happen, nothing moves, and the build is held
+        (`drain_failed`): from the next wanted answer it is out of `drain` and back where placement
+        puts it (in `run` while leased, so the agent starts its worker again), and a `released`
+        for it is refused `drain_failed`, until the drain is set again (an admin's edit of the
+        drain's grace or reason, or an undrain and a new drain; repeating the same drain changes
+        nothing). It writes no record (`recorded: null`); the control plane keeps the last one per
+        build in memory, its reason cut to 200 characters, for the hold and the operator view; a
+        repeat moves its time. A control-plane restart forgets it, and the build is listed in
+        `drain` again.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -5806,16 +6262,31 @@ paths:
                       detached,
                       removed,
                       preempt_refused,
+                      released,
+                      drain_failed,
                     ]
                   description: |
                     `preempt_refused` 1.48.0: a worker the wanted answer's `preempt` lists did not
-                    drain, and was not stopped
+                    drain, and was not stopped. `released` and `drain_failed` 1.67.0: a worker the
+                    wanted answer's `drain` lists drained and is gone, or was not drained
+                ownerEpoch:
+                  type: integer
+                  minimum: 0
+                  description: |
+                    1.67.0, required on `released` (`400 invalid_request` without a whole number):
+                    the `drain` entry's `ownerEpoch`
+                idle:
+                  type: boolean
+                  description: |
+                    1.67.0, on `released`: the worker was not running, so the agent checked its
+                    cgroups and the shared root's gate instead of a drain
                 reason:
                   type: string
                   maxLength: 1024
                   description: |
-                    why; required (non-empty) on `install_failed`. On `detached`, `preempted`
-                    (1.48.0) says the worker was stopped for preemption
+                    why; required (non-empty) on `install_failed` and (1.67.0) `drain_failed`,
+                    whose reason is kept cut to its first 200 characters. On `detached`,
+                    `preempted` (1.48.0) says the worker was stopped for preemption
                 code:
                   type: string
                   enum:
@@ -5845,7 +6316,15 @@ paths:
                 properties:
                   recorded:
                     type: [string, 'null']
-                    description: the event recorded; null for a repeated refusal, not recorded
+                    description: |
+                      the event recorded; null for a repeated refusal, not recorded (and for
+                      `preempt_refused` and `drain_failed`). Absent on a `released` answer
+                  moved:
+                    type: string
+                    description: '1.67.0, on `released`: the host that owns the build now'
+                  ownerEpoch:
+                    type: integer
+                    description: '1.67.0, on `released`: the ownership epoch it moved to'
         '400':
           description: '`invalid_request`'
           content:
@@ -5858,10 +6337,49 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a `removed` for a retired build whose build id or worker a build neither retired nor rejected shares (the wanted state never lists it)'
+          description: |
+            `build_in_use`: a `removed` for a retired build whose build id or worker a build
+            neither retired nor rejected shares (the wanted state never lists it).
+            `release_refused` (1.67.0): a `released` that moved nothing, with its `reason`: a hold
+            (`failover_off`, `worker_tokens_off`, `static_worker`, `relay_unchecked`, `drain_failed` (the message
+            carries the agent's reason), `not_shared`, `agent_too_old`, `shared_root_not_ok`,
+            `no_failover_target`, `target_shared_root_not_ok`, `worker_shared`,
+            `no_common_target`, as the `drain` list judges; `worker_shared` too when another build
+            of the worker's record refused the release with it), `not_draining`, `host_silent` (no
+            inventory within 60 s), `live` (a relay holds a live marker for the build or for
+            another build of its worker), `stale` (the record names another host or epoch: the
+            release happened, with another build of its worker included, or the crash path moved
+            it) or `missing` (no record). A worker's builds are released together, to one target,
+            or none is.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason:
+                        type: string
+                        enum:
+                          [
+                            failover_off,
+                            worker_tokens_off,
+                            static_worker,
+                            relay_unchecked,
+                            drain_failed,
+                            not_shared,
+                            agent_too_old,
+                            shared_root_not_ok,
+                            no_failover_target,
+                            target_shared_root_not_ok,
+                            worker_shared,
+                            no_common_target,
+                            not_draining,
+                            host_silent,
+                            live,
+                            stale,
+                            missing,
+                          ]
   /v1/hosts/{host}/workers/{worker}/token:
     post:
       operationId: hostWorkerToken
@@ -6167,6 +6685,92 @@ paths:
       responses:
         '200':
           description: the host, with no narrowing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: '`invalid_request`: a malformed host id, or no template store (SH_PROVENANCE_DIR unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin, or not an admin named in the settings'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/hosts/{host}/drain:
+    parameters:
+      - name: host
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+    put:
+      operationId: putHostDrain
+      summary: Drain a template host for maintenance (an admin)
+      description: |
+        1.67.0 (host failover §6.5). The host takes no new build: it is no candidate for an
+        unpinned build and no move target for a crash takeover. A build pinned to it (its owner, or
+        its builder with no ownership record) is still placed there, and a build it runs stays,
+        until each is released. `graceSeconds` (default 300) is how long a draining worker lets the
+        Execs in flight finish. Takes effect at once and is kept in the template store
+        (`hosts.json`) across restarts. Each change writes a `host` record on the `hosts`
+        provenance stream and an audit line (`host_drain_set`); the same grace and reason again
+        writes nothing and answers `record: null`. A changed grace or reason keeps the drain's
+        `since`. Any admin may drain.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                graceSeconds: { type: integer, minimum: 0, maximum: 3600, default: 300 }
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: no control characters
+      responses:
+        '200':
+          description: the host, with its drain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemplateHostChange' }
+        '400':
+          description: |
+            `invalid_request`: a malformed host id or body (an unknown key, `graceSeconds` not a
+            whole number from 0 to 3600, a `reason` empty, over 200 characters or with a control
+            character), or no template store (SH_PROVENANCE_DIR unset)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: the host is not in SH_TEMPLATE_HOSTS'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteHostDrain
+      summary: Undrain a template host (a settings admin)
+      description: |
+        1.67.0. The host takes new builds again, at once; builds already moved stay on their new
+        owner. It gives capacity back, as lifting a narrowing does, so it needs an admin named in
+        the settings (SH_ADMIN_SUBJECTS) or the installer bearer. Writes a `host` record and an
+        audit line (`host_drain_cleared`); a host that is not draining answers `record: null`. Also
+        clears a drain left from a host no longer configured.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the host, not draining
           content:
             application/json:
               schema: { $ref: '#/components/schemas/TemplateHostChange' }
@@ -6655,7 +7259,8 @@ paths:
             `server_busy` (1.41.0) with Retry-After: too many concurrent sandbox creations are in
             flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16), or
             `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is
-            orphaned on a lost host, waiting for a takeover; no lease is taken
+            orphaned on a lost host, waiting for a takeover, or (1.67.0, `draining`) drained off
+            its host; no lease is taken
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6901,7 +7506,11 @@ paths:
             activity mint: the sandbox's build is orphaned on a lost host (the deployment runs
             with SH_FAILOVER=1) and waits for another host to take it over. No lease is taken.
             Retry-After is the seconds to `until` (at least 1) plus 30, or 30 when `stuck`: a
-            wait (`mocactl` waits within the same 10 minutes)
+            wait (`mocactl` waits within the same 10 minutes). (1.67.0) With `draining: true` and
+            `until`: the build's host is being drained for maintenance and the build moves to
+            another host by `until`, Retry-After 5, answered from the control plane's memory
+            before any read (so before `redis_unavailable`); past `until` with no release,
+            `stuck: drain_overdue` too and Retry-After 30
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

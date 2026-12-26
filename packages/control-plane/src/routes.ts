@@ -717,6 +717,17 @@ export const ROUTES: readonly RouteSpec[] = [
     profiles: BOTH,
     operationId: 'getAdminSettings',
   },
+  // The operator view of crash takeover and the drain (host failover plan 4c D10, failover-view.ts):
+  // a read. 'admin', not 'api', so the installer bearer reads it while the identity provider is
+  // down, which is when an operator needs it.
+  {
+    method: 'GET',
+    path: '/v1/admin/failover',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'getFailoverView',
+  },
   {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
     // checks inside the handler still bound what any caller may write.
@@ -920,6 +931,27 @@ export const ROUTES: readonly RouteSpec[] = [
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'deleteHostLimits',
+  },
+  // The maintenance drain (host failover §6.5, plan 4c D1): a host setting beside the limits, under
+  // the same rule (any admin drains, a settings admin undrains), so the same flavor: the installer
+  // bearer can undrain while the identity provider is down.
+  {
+    method: 'PUT',
+    path: '/v1/hosts/{host}/drain',
+    auth: 'admin',
+    sessionScoped: false,
+    // No body is a drain with the default grace (parseHostDrain).
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'putHostDrain',
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/hosts/{host}/drain',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'deleteHostDrain',
   },
   // The egress proxy's audit events from the host's journal, into sandboxes' logs.
   {

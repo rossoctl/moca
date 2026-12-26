@@ -46,7 +46,26 @@ export function relayCurrent(o: BuildOwner): boolean {
 
 export type LiveResult = 'ok' | 'stale' | 'missing';
 export type MoveResult = 'moved' | 'live' | 'stale' | 'missing' | 'reset';
+export type ReleaseResult = 'moved' | 'live' | 'stale' | 'missing';
 export type OrphanResult = 'marked' | 'already' | 'live' | 'stale' | 'missing';
+/** One build of a releaseMany: its record must name `fromHost` at `epoch`. */
+export interface ReleaseItem {
+  buildId: string;
+  fromHost: string;
+  epoch: number;
+}
+/** One build of a moveMany: move's fromEpoch and expectOrphanAt, for its own record. */
+export interface MoveItem {
+  buildId: string;
+  fromEpoch: number;
+  expectOrphanAt: number;
+}
+/** moveMany's answer: every build moved, or the first that refused it and its answer. */
+export type MoveManyResult =
+  { result: 'moved' } | { result: Exclude<MoveResult, 'moved'>; buildId: string };
+/** releaseMany's answer: every build moved, or the first that refused it and its answer. */
+export type ReleaseManyResult =
+  { result: 'moved' } | { result: Exclude<ReleaseResult, 'moved'>; buildId: string };
 
 /** Every record that parses, and the ids of those that do not: one bad field costs only itself. */
 export interface AllOwners {
@@ -110,10 +129,70 @@ export interface BuildOwners {
     liveMs: number,
     expectOrphanAt: number,
   ): Promise<MoveResult>;
+  /**
+   * move for several builds as one unit (the builds one worker carries, final review I1): every item
+   * is checked as move checks it, against its own fromEpoch and expectOrphanAt, in the order given,
+   * and either all move to {host: toHost, epoch: fromEpoch + 1} or none does. The first item refused
+   * decides the answer, with its build id; malformed and same-host throw as releaseMany's do. An
+   * empty list or a build listed twice throws RangeError. Nothing is written but on 'moved'.
+   */
+  moveMany(
+    items: readonly MoveItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<MoveManyResult>;
+  /**
+   * The ownership release of a drained host's build (§6.5): {host: toHost, epoch: epoch + 1}, every
+   * other field removed (as move), iff the record's host is fromHost, its epoch is `epoch`, and
+   * liveAt is absent or nowMs - liveAt >= liveMs. No orphanAt is needed or checked: the release
+   * rests on the host's attested stop, not on a T_fence wait. Checks in order: no record 'missing';
+   * host not fromHost or epoch differs 'stale'; toHost the record's host throws RangeError; marker
+   * fresh 'live'; else 'moved'. Stale before the throw, as move's. Nothing is written on any answer
+   * but 'moved'.
+   */
+  release(
+    buildId: string,
+    fromHost: string,
+    epoch: number,
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseResult>;
+  /**
+   * release for several builds as one unit (§6.5: the builds one worker carries, which a drain stops
+   * together): every item is checked as release checks it, in the order given, and either all move
+   * to {host: toHost, epoch: epoch + 1} or none does. The first item refused decides the answer,
+   * with its build id; a malformed record throws MalformedOwnerRecord for its build, and toHost an
+   * item's owner throws RangeError (stale before the throw, per item, as release). An empty list or
+   * a build listed twice throws RangeError. Nothing is written on any answer but 'moved'.
+   */
+  releaseMany(
+    items: readonly ReleaseItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseManyResult>;
 }
 
 /** One hash; field = build id, value = JSON BuildOwner. */
 export const OWNER_KEY = 'sbx:build-owner';
+
+/**
+ * The times a guarded write compares, refused unless finite: NaN compares false, so a NaN now or
+ * liveMs would read every marker as lapsed and skip the live guard.
+ */
+function finiteTimes(op: string, times: Record<string, number>): void {
+  for (const [k, v] of Object.entries(times))
+    if (!Number.isFinite(v)) throw new RangeError(`${op}: ${k} must be a finite number, got ${v}`);
+}
+
+/** releaseMany's list refused unless it names at least one build, each once. */
+function distinctItems(op: string, items: readonly { buildId: string }[]): void {
+  if (items.length === 0) throw new RangeError(`${op}: no build given`);
+  const ids = new Set(items.map((x) => x.buildId));
+  if (ids.size !== items.length) throw new RangeError(`${op}: a build is listed twice`);
+}
 
 function sameHost(buildId: string, host: string): RangeError {
   return new RangeError(`build ${buildId} cannot move to ${host}: it is already its owner`);
@@ -170,6 +249,7 @@ export class MemoryBuildOwners implements BuildOwners {
     atMs: number,
     liveMs: number,
   ): Promise<OrphanResult> {
+    finiteTimes('markOrphan', { atMs, liveMs });
     const r = this.recs.get(buildId);
     if (!r) return 'missing';
     if (r.epoch !== epoch) return 'stale';
@@ -204,14 +284,64 @@ export class MemoryBuildOwners implements BuildOwners {
     liveMs: number,
     expectOrphanAt: number,
   ): Promise<MoveResult> {
-    const r = this.recs.get(buildId);
-    if (!r) return 'missing';
-    if (r.epoch !== fromEpoch) return 'stale';
-    if (r.host === toHost) throw sameHost(buildId, toHost);
-    if (r.orphanAt === undefined || r.orphanAt !== expectOrphanAt) return 'reset';
-    if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return 'live';
-    this.recs.set(buildId, { host: toHost, epoch: fromEpoch + 1 });
-    return 'moved';
+    finiteTimes('move', { nowMs, liveMs, expectOrphanAt });
+    return (await this.moveMany([{ buildId, fromEpoch, expectOrphanAt }], toHost, nowMs, liveMs))
+      .result;
+  }
+
+  async moveMany(
+    items: readonly MoveItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<MoveManyResult> {
+    finiteTimes('moveMany', { nowMs, liveMs });
+    for (const x of items) finiteTimes('moveMany', { expectOrphanAt: x.expectOrphanAt });
+    distinctItems('moveMany', items);
+    for (const { buildId, fromEpoch, expectOrphanAt } of items) {
+      const r = this.recs.get(buildId);
+      if (!r) return { result: 'missing', buildId };
+      if (r.epoch !== fromEpoch) return { result: 'stale', buildId };
+      if (r.host === toHost) throw sameHost(buildId, toHost);
+      if (r.orphanAt === undefined || r.orphanAt !== expectOrphanAt)
+        return { result: 'reset', buildId };
+      if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return { result: 'live', buildId };
+    }
+    for (const { buildId, fromEpoch } of items)
+      this.recs.set(buildId, { host: toHost, epoch: fromEpoch + 1 });
+    return { result: 'moved' };
+  }
+
+  async release(
+    buildId: string,
+    fromHost: string,
+    epoch: number,
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseResult> {
+    finiteTimes('release', { nowMs, liveMs });
+    return (await this.releaseMany([{ buildId, fromHost, epoch }], toHost, nowMs, liveMs)).result;
+  }
+
+  async releaseMany(
+    items: readonly ReleaseItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseManyResult> {
+    finiteTimes('releaseMany', { nowMs, liveMs });
+    distinctItems('releaseMany', items);
+    for (const { buildId, fromHost, epoch } of items) {
+      const r = this.recs.get(buildId);
+      if (!r) return { result: 'missing', buildId };
+      if (r.host !== fromHost || r.epoch !== epoch) return { result: 'stale', buildId };
+      if (r.host === toHost) throw sameHost(buildId, toHost);
+      if (r.liveAt !== undefined && nowMs - r.liveAt < liveMs) return { result: 'live', buildId };
+    }
+    for (const { buildId, epoch } of items)
+      this.recs.set(buildId, { host: toHost, epoch: epoch + 1 });
+    return { result: 'moved' };
   }
 }
 
@@ -317,21 +447,54 @@ redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(o))
 return 'ok'
 `;
 
-// KEYS: hash. ARGV: build id, fromEpoch, toHost, nowMs, liveMs, expectOrphanAt.
-// 'same_host' is the wrapper's RangeError. 'reset': the record's orphanAt is gone or another one. The new record carries no liveAt or liveEpoch: the old
-// host's marker does not hold off the new owner's attach. Nor orphanAt: the new owner is not gone.
+// KEYS: hash. ARGV: toHost, nowMs, liveMs, then (build id, fromEpoch, expectOrphanAt) per build.
+// Every build is checked before any is written, and the first refused answers {verdict, build id}.
+// 'same_host' is the wrapper's RangeError. 'reset': the record's orphanAt is gone or another one.
+// The new records carry no liveAt or liveEpoch: the old host's marker does not hold off the new
+// owner's attach. Nor orphanAt: the new owner is not gone.
 const MOVE = `${DECODE}
-local v = redis.call('HGET', KEYS[1], ARGV[1])
-if not v then return 'missing' end
-local o = dec(v)
-if not o then return 'malformed' end
-local from = tonumber(ARGV[2])
-if o.epoch ~= from then return 'stale' end
-if o.host == ARGV[3] then return 'same_host' end
-if o.orphanAt == nil or o.orphanAt ~= tonumber(ARGV[6]) then return 'reset' end
-if o.liveAt ~= nil and tonumber(ARGV[4]) - o.liveAt < tonumber(ARGV[5]) then return 'live' end
-redis.call('HSET', KEYS[1], ARGV[1], cjson.encode({ host = ARGV[3], epoch = from + 1 }))
-return 'moved'
+local now, liveMs = tonumber(ARGV[2]), tonumber(ARGV[3])
+local n = (#ARGV - 3) / 3
+for k = 0, n - 1 do
+  local id, from, exp = ARGV[4 + 3 * k], tonumber(ARGV[5 + 3 * k]), tonumber(ARGV[6 + 3 * k])
+  local v = redis.call('HGET', KEYS[1], id)
+  if not v then return { 'missing', id } end
+  local o = dec(v)
+  if not o then return { 'malformed', id } end
+  if o.epoch ~= from then return { 'stale', id } end
+  if o.host == ARGV[1] then return { 'same_host', id } end
+  if o.orphanAt == nil or o.orphanAt ~= exp then return { 'reset', id } end
+  if o.liveAt ~= nil and now - o.liveAt < liveMs then return { 'live', id } end
+end
+for k = 0, n - 1 do
+  redis.call('HSET', KEYS[1], ARGV[4 + 3 * k],
+    cjson.encode({ host = ARGV[1], epoch = tonumber(ARGV[5 + 3 * k]) + 1 }))
+end
+return { 'moved' }
+`;
+
+// KEYS: hash. ARGV: toHost, nowMs, liveMs, then (build id, fromHost, epoch) per build. The ownership
+// release (§6.5): MOVE's write and live guard, keyed on the owner and its epoch instead of an orphan
+// mark, for every build or none: all are checked before any is written, and the first refused
+// answers {verdict, build id}. The new records are MOVE's: no marker, no version mark, no orphanAt.
+const RELEASE = `${DECODE}
+local now, liveMs = tonumber(ARGV[2]), tonumber(ARGV[3])
+local n = (#ARGV - 3) / 3
+for k = 0, n - 1 do
+  local id, from, e = ARGV[4 + 3 * k], ARGV[5 + 3 * k], tonumber(ARGV[6 + 3 * k])
+  local v = redis.call('HGET', KEYS[1], id)
+  if not v then return { 'missing', id } end
+  local o = dec(v)
+  if not o then return { 'malformed', id } end
+  if o.host ~= from or o.epoch ~= e then return { 'stale', id } end
+  if o.host == ARGV[1] then return { 'same_host', id } end
+  if o.liveAt ~= nil and now - o.liveAt < liveMs then return { 'live', id } end
+end
+for k = 0, n - 1 do
+  redis.call('HSET', KEYS[1], ARGV[4 + 3 * k],
+    cjson.encode({ host = ARGV[1], epoch = tonumber(ARGV[6 + 3 * k]) + 1 }))
+end
+return { 'moved' }
 `;
 
 /** The production BuildOwners: one hash, one Lua script per operation, so each check-and-write is atomic. */
@@ -396,6 +559,7 @@ export class RedisBuildOwners implements BuildOwners {
     atMs: number,
     liveMs: number,
   ): Promise<OrphanResult> {
+    finiteTimes('markOrphan', { atMs, liveMs });
     return (await this.verdict(buildId, MARK_ORPHAN, [
       String(epoch),
       String(atMs),
@@ -415,15 +579,61 @@ export class RedisBuildOwners implements BuildOwners {
     liveMs: number,
     expectOrphanAt: number,
   ): Promise<MoveResult> {
-    const out = await this.verdict(buildId, MOVE, [
-      String(fromEpoch),
-      toHost,
-      String(nowMs),
-      String(liveMs),
-      String(expectOrphanAt),
-    ]);
-    if (out === 'same_host') throw sameHost(buildId, toHost);
-    return out as MoveResult;
+    finiteTimes('move', { nowMs, liveMs, expectOrphanAt });
+    return (await this.moveMany([{ buildId, fromEpoch, expectOrphanAt }], toHost, nowMs, liveMs))
+      .result;
+  }
+
+  async moveMany(
+    items: readonly MoveItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<MoveManyResult> {
+    finiteTimes('moveMany', { nowMs, liveMs });
+    for (const x of items) finiteTimes('moveMany', { expectOrphanAt: x.expectOrphanAt });
+    distinctItems('moveMany', items);
+    const args = [toHost, String(nowMs), String(liveMs)];
+    for (const x of items) args.push(x.buildId, String(x.fromEpoch), String(x.expectOrphanAt));
+    return this.many<MoveResult>(MOVE, args, toHost);
+  }
+
+  async release(
+    buildId: string,
+    fromHost: string,
+    epoch: number,
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseResult> {
+    finiteTimes('release', { nowMs, liveMs });
+    return (await this.releaseMany([{ buildId, fromHost, epoch }], toHost, nowMs, liveMs)).result;
+  }
+
+  async releaseMany(
+    items: readonly ReleaseItem[],
+    toHost: string,
+    nowMs: number,
+    liveMs: number,
+  ): Promise<ReleaseManyResult> {
+    finiteTimes('releaseMany', { nowMs, liveMs });
+    distinctItems('releaseMany', items);
+    const args = [toHost, String(nowMs), String(liveMs)];
+    for (const x of items) args.push(x.buildId, x.fromHost, String(x.epoch));
+    return this.many<ReleaseResult>(RELEASE, args, toHost);
+  }
+
+  /** A multi-build script's {verdict, build id}, with 'malformed' and 'same_host' thrown. */
+  private async many<R extends string>(
+    script: string,
+    args: string[],
+    toHost: string,
+  ): Promise<{ result: 'moved' } | { result: Exclude<R, 'moved'>; buildId: string }> {
+    const [out, buildId] = (await this.run(script, args)) as [string, string?];
+    if (out === 'moved') return { result: 'moved' };
+    if (out === 'malformed') throw malformed(buildId!);
+    if (out === 'same_host') throw sameHost(buildId!, toHost);
+    return { result: out as Exclude<R, 'moved'>, buildId: buildId! };
   }
 }
 

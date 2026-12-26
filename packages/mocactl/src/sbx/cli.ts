@@ -55,6 +55,7 @@ import {
   SBX_EXIT,
   type SbxCtx,
 } from './commands.js';
+import { cmdAdminDrain, cmdAdminFailover, cmdAdminUndrain } from './admin-failover.js';
 import { cmdDoctor, installedClaudeVersion } from './doctor.js';
 import { type ExecFactory } from './exec.js';
 import { cmdCodex, type CodexDeps } from './codex.js';
@@ -696,6 +697,27 @@ admins only:
                                                  lapse by itself (each
                                                  change prints old -> new, and fails if the value
                                                  changed between its read and its write)
+  mocactl sbx admin failover [--host H] [--json] crash takeover and drains, as the sweep would
+                                                 decide now on the answering replica: per host its
+                                                 last report, shared root, whether it is lost, its
+                                                 fence terms (missing ones named), its drain and
+                                                 the builds it owns; per build its owner and epoch,
+                                                 its state (owned, orphaned, stuck, draining, held,
+                                                 malformed, undecided), the wait left and why.
+                                                 --host: that host and its builds only (admins
+                                                 only; a read, changes nothing)
+  mocactl sbx admin drain HOST [--grace S] [--reason TEXT] [--json]
+                                                 drain HOST for maintenance: no new build is placed
+                                                 there, and each build it owns moves to another
+                                                 host as soon as one can take it (a build none can
+                                                 take keeps running there; admin failover says
+                                                 why). --grace: how long a draining worker lets
+                                                 the commands in flight finish, 0 to 3600 s
+                                                 (default 300; a worker already asked keeps its
+                                                 first grace). --reason: the operator's words,
+                                                 kept with the drain. Any admin
+  mocactl sbx admin undrain HOST [--json]        HOST takes new builds again (builds already moved
+                                                 stay); an admin named in the settings only
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
@@ -750,7 +772,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   settings: 'the settings that apply to you, and who changes each',
   policy: "the deployment's template policy, and an admin's write of it",
   hosts: 'per KVM host: slots, memory, disk',
-  admin: 'read the settings, enroll subjects, and grant or revoke the admin role',
+  admin: 'settings, subjects and the admin role; failover; drain a host',
 };
 
 /** SBX_USAGE's note on where the control plane comes from, for `login --help` and `logout --help`. */
@@ -1372,6 +1394,7 @@ const SBX_OPTIONS = {
   'no-browser': { type: 'boolean' },
   'test-user': { type: 'string' },
   host: { type: 'string', multiple: true },
+  grace: { type: 'string' },
   kind: { type: 'string' },
   preset: { type: 'string' },
   'renew-every': { type: 'string' },
@@ -1625,8 +1648,9 @@ async function sbxMainWith(
     io.err(`sbx: --wait only applies to templates activate and templates retire\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.reason !== undefined && !retiring) {
-    io.err(`sbx: --reason only applies to templates retire\n${usage}`);
+  const draining = command === 'admin' && arg === 'drain';
+  if (values.reason !== undefined && !retiring && !draining) {
+    io.err(`sbx: --reason only applies to templates retire and admin drain\n${usage}`);
     return SBX_EXIT.usage;
   }
   if (values.reason !== undefined && values.build !== undefined) {
@@ -1736,10 +1760,33 @@ async function sbxMainWith(
     io.err(`sbx: credentials scope needs --all (every sandbox again)\n${usage}`);
     return SBX_EXIT.usage;
   }
-  const credFlag = (['host', 'kind', 'preset'] as const).find((f) => values[f] !== undefined);
+  // `admin failover --host H`: one host's view; `--host` is otherwise credentials add's.
+  const failoverView = command === 'admin' && arg === 'failover';
+  if (failoverView && (values.host?.length ?? 0) > 1) {
+    io.err(`sbx: admin failover takes one --host\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  const credFlag = (['host', 'kind', 'preset'] as const).find(
+    (f) => values[f] !== undefined && !(f === 'host' && failoverView),
+  );
   if (credFlag && !(command === 'credentials' && arg === 'add')) {
     io.err(`sbx: --${credFlag} only applies to credentials add\n${usage}`);
     return SBX_EXIT.usage;
+  }
+  if (values.grace !== undefined && !(command === 'admin' && arg === 'drain')) {
+    io.err(`sbx: --grace only applies to admin drain\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  let graceSeconds: number | undefined;
+  if (values.grace !== undefined) {
+    const raw = values.grace.trim();
+    graceSeconds = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isSafeInteger(graceSeconds) || graceSeconds > 3600) {
+      io.err(
+        `sbx: --grace must be whole seconds, 0 to 3600 (got '${sanitizeRemote(values.grace)}')\n${usage}`,
+      );
+      return SBX_EXIT.usage;
+    }
   }
   if (values['no-move-allow'] && values['no-agent-config']) {
     io.err(
@@ -1909,7 +1956,8 @@ async function sbxMainWith(
     // The targeted verbs' arguments are their own: parsePolicyVerb checks them.
     (policySub !== undefined && !applying && policySub !== 'edit') ||
     (command === 'admin'
-      ? (arg === 'settings' && extra.length === 0) ||
+      ? ((arg === 'settings' || arg === 'failover') && extra.length === 0) ||
+        ((arg === 'drain' || arg === 'undrain') && extra.length === 1) ||
         (arg === 'subjects' &&
           (extra.length === 0 ||
             (['enroll', 'unenroll', 'grant', 'revoke'].includes(extra[0]!) && extra.length === 2)))
@@ -2397,6 +2445,13 @@ async function sbxMainWith(
       return cmdTemplates(ctx);
     case 'admin':
       if (arg === 'settings') return cmdAdminSettings(ctx);
+      if (arg === 'failover') return cmdAdminFailover(ctx, values.host?.[0]);
+      if (arg === 'drain')
+        return cmdAdminDrain(ctx, extra[0]!, {
+          ...(graceSeconds !== undefined ? { graceSeconds } : {}),
+          ...(values.reason !== undefined ? { reason: values.reason } : {}),
+        });
+      if (arg === 'undrain') return cmdAdminUndrain(ctx, extra[0]!);
       if (extra.length === 0) return cmdSubjects(ctx);
       return cmdSubjectChange(
         ctx,

@@ -110,6 +110,13 @@ export interface HostView {
    * whose workers are never asked to make room.
    */
   preempt?: boolean;
+  /**
+   * An admin drains the host for maintenance (host failover §6.5, plan 4c D2): it is no candidate
+   * for a new unpinned build. A build pinned to it (its owner, or its builder with no record) is
+   * still placed there, since it can run nowhere else until it is released, and one it runs stays.
+   * Absent or false: not draining.
+   */
+  draining?: boolean;
 }
 
 /** What a host's agent reports of its starts (§6.5). */
@@ -122,11 +129,12 @@ export interface HostStart {
 
 /**
  * Why a wanted build is not placed: no host holds it (not_held), every holder is at its
- * activeLimit (no_slot), a holder under its limit has no memory for it (memory), or every holder
- * reports its memory file wrong (memfile_mismatch). An `unavailable` build may also be placed,
+ * activeLimit (no_slot), a holder under its limit has no memory for it (memory), every holder
+ * reports its memory file wrong (memfile_mismatch), or an unpinned build's every holder is draining
+ * (holders_draining: only an undrain places it, host failover §6.5). An `unavailable` build may also be placed,
  * with a worker its host can't start (WorkerFailureReason, Placement.failed).
  */
-export type Unplaced = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch';
+export type Unplaced = 'not_held' | 'no_slot' | 'memory' | 'memfile_mismatch' | 'holders_draining';
 
 /**
  * Why a placed build's worker won't start without someone acting, from its host's last refusal
@@ -574,7 +582,12 @@ export function place(
       placed.set(build.buildId, runs.id);
       continue;
     }
-    const underLimit = sound.filter((h) => used.get(h.id)! < h.activeLimit);
+    // A draining host starts no unpinned build (D2); a pinned one has no other host to go to.
+    // A wanted answer computed just before the drain landed may still start one there: it is
+    // then a build the host runs and owns, which the drain releases as any other (Task 3, D5).
+    const underLimit = sound.filter(
+      (h) => used.get(h.id)! < h.activeLimit && (pin !== undefined || h.draining !== true),
+    );
     const cost = costMib(build);
     // How many of the host's grace candidates must give way for this build (0: none), or null
     // when it does not fit even with all of them gone. A grace candidate holds a slot, and its
@@ -599,7 +612,15 @@ export function place(
         (a, b) => a.k - b.k || used.get(a.h.id)! - used.get(b.h.id)! || (a.h.id < b.h.id ? -1 : 1),
       );
     if (free.length === 0) {
-      unplaced.set(build.buildId, underLimit.length > 0 ? 'memory' : 'no_slot');
+      // Every holder draining is no wait a lease's end clears: only an undrain does.
+      unplaced.set(
+        build.buildId,
+        underLimit.length > 0
+          ? 'memory'
+          : pin === undefined && sound.every((h) => h.draining === true)
+            ? 'holders_draining'
+            : 'no_slot',
+      );
       continue;
     }
     const to = free[0]!.h;

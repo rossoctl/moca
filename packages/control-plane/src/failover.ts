@@ -11,7 +11,8 @@ import {
   type SharedRoot,
   type SharedRootState,
 } from './host-fence.js';
-import { heldBy } from './host-handlers.js';
+import { heldBy, workerIdOf } from './host-handlers.js';
+import type { HostDrainRecord } from './host-limits.js';
 import type { TemplateDoc } from './template-catalog.js';
 
 /**
@@ -57,6 +58,20 @@ export const FAILOVER_REFUSALS = [
 ] as const;
 export type FailoverRefusal = (typeof FAILOVER_REFUSALS)[number];
 
+/**
+ * A drain's close bound past its grace, s (plan 4c D7): the leases' sync (20), the shared root's
+ * syncfs (30), the unit's stop (30) and an agent pass (10). A released build's move is due by the
+ * drain's since + graceSeconds + this.
+ */
+export const DRAIN_CLOSE_S = 90;
+/** The Retry-After of a draining build's 503, s: the move usually lands within an agent pass. */
+export const DRAIN_RETRY_S = 5;
+/**
+ * Every `stuck` of a `503 host_unavailable` and every `takeoverStuck`: the sweep's refusals, and
+ * `drain_overdue`, a drained build whose move is past its due time with no release (plan 4c D7).
+ */
+export const HOST_UNAVAILABLE_STUCK = [...FAILOVER_REFUSALS, 'drain_overdue'] as const;
+
 export type Decision =
   /** `root`: the owner is lost by its own report (stale or unreachable), not by its silence. */
   | { kind: 'mark'; buildId: string; epoch: number; root?: SharedRootState }
@@ -67,9 +82,16 @@ export type Decision =
   | { kind: 'wait'; buildId: string; until: number }
   | { kind: 'stuck'; buildId: string; reason: FailoverRefusal };
 
-/** What readiness and the mint's 503 (Task 5) read for a build: its last wait or stuck decision. */
+/**
+ * What readiness and the mint's 503 read for a build: its last wait or stuck decision; or `drain`,
+ * released by its draining `host` (plan 4c D7), its move due by `until` (epoch ms: grace +
+ * DRAIN_CLOSE_S past the drain's since or this process's first release of it, the later; setDrain).
+ * A held build has none.
+ */
 export type FailoverState =
-  { kind: 'wait'; until: number } | { kind: 'stuck'; reason: FailoverRefusal };
+  | { kind: 'wait'; until: number }
+  | { kind: 'stuck'; reason: FailoverRefusal }
+  | { kind: 'drain'; until: number; host: string };
 
 /**
  * A fresh-host view as the target rule reads it, from the in-memory registry (deps.hosts): its last
@@ -90,12 +112,17 @@ export interface HostLive {
  * report), the record's otherwise (another replica may have heard a later one), read as
  * sharedRootState does.
  */
-function rootOf(rec: HostRecord, live: HostLive | undefined): SharedRootState | undefined {
+export function rootOf(
+  rec: HostRecord | undefined,
+  live: HostLive | undefined,
+): SharedRootState | undefined {
+  if (rec === undefined) return live?.sharedRoot?.state;
   return live !== undefined && live.at > rec.at ? live.sharedRoot?.state : sharedRootState(rec);
 }
 
 /** A shared root its own host reports it cannot write through: the host is lost (D12). */
-const lostRoot = (s: SharedRootState | undefined): boolean => s === 'stale' || s === 'unreachable';
+export const lostRoot = (s: SharedRootState | undefined): boolean =>
+  s === 'stale' || s === 'unreachable';
 
 /**
  * The sweep's process memory, held in deps.failover: each build's last wait or stuck decision, and
@@ -106,6 +133,8 @@ export class FailoverMemory {
   /** Hosts logged as unknown (no record, or a malformed one), and malformed owner records. */
   readonly loggedHosts = new Set<string>();
   readonly loggedOwners = new Set<string>();
+  /** Drained builds logged overdue (past their until with no release), while their state stands. */
+  readonly loggedOverdue = new Set<string>();
   /**
    * When this process's sweep started, epoch ms (startFailoverSweep, or the first tick): no host
    * reads as silent until HOST_SILENT_S after it, since this process could not hear the hosts before.
@@ -126,6 +155,7 @@ export class FailoverMemory {
   set(buildId: string, s: FailoverState): boolean {
     const old = this.states.get(buildId);
     this.states.set(buildId, s);
+    if (s.kind !== 'drain') this.firstReleaseS.delete(buildId);
     return (
       !old ||
       old.kind !== s.kind ||
@@ -134,11 +164,81 @@ export class FailoverMemory {
   }
   delete(buildId: string): void {
     this.states.delete(buildId);
+    this.loggedOverdue.delete(buildId);
+    this.firstReleaseS.delete(buildId);
+  }
+  /**
+   * The drain's release moved the build off its owner at `fromEpoch` (releaseOwnership): setDrain
+   * sets no drain state for a release decided at that epoch (a sweep tick or a wanted answer that
+   * read the record before the move), so the moved build does not answer `503 draining` until the
+   * next tick. Kept until a tick reads the record at another epoch (prune) or the record goes.
+   */
+  released(buildId: string, fromEpoch: number): void {
+    this.releasedFrom.set(buildId, fromEpoch);
+  }
+  /** Forgets the release marks a read of the records (owners) has caught up with. */
+  prune(owners: ReadonlyMap<string, { epoch: number }>): void {
+    for (const [id, e] of [...this.releasedFrom])
+      if (owners.get(id)?.epoch !== e) this.releasedFrom.delete(id);
   }
   /** Forgets every build but these: one whose record is gone has no state. */
   retain(buildIds: ReadonlySet<string>): void {
-    for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.states.delete(id);
+    for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.delete(id);
+    for (const id of [...this.releasedFrom.keys()])
+      if (!buildIds.has(id)) this.releasedFrom.delete(id);
   }
+  /**
+   * Forgets every drain state of `host`'s but `keep`'s: all of them at its undrain, so its builds
+   * answer as before at once; those its wanted answer no longer releases (held again, moved).
+   */
+  dropDrains(host: string, keep: ReadonlySet<string> = new Set()): void {
+    for (const [id, s] of [...this.states])
+      if (s.kind === 'drain' && s.host === host && !keep.has(id)) this.delete(id);
+  }
+  /**
+   * Sets a released build's drain state (plan 4c D7). Its move is due DRAIN_CLOSE_S past the grace
+   * from when the worker can first have been asked: the drain's since, or, later, when this process
+   * first released the build (a build held, then released late, or a drain failure retried by an
+   * edit, is not born overdue). That first release is kept while the state stays `drain`, and
+   * forgotten with it (moved, held, undrained, drain_failed, orphaned); a restart forgets it too,
+   * and the new process counts from its own first release. `force`: the sweep's own decision,
+   * which replaces a wait or stuck the crash path no longer holds; else (the wanted answer) the
+   * crash path's state wins until the sweep decides again. Nothing, false, for a release decided at
+   * `r.epoch` when the build was released off that epoch since (released). True when the kind
+   * changed.
+   */
+  setDrain(
+    buildId: string,
+    host: string,
+    r: { since: number; graceS: number; epoch?: number },
+    nowMs: number,
+    force = false,
+  ): boolean {
+    if (r.epoch !== undefined && this.releasedFrom.get(buildId) === r.epoch) return false;
+    const old = this.states.get(buildId);
+    if (!force && old && old.kind !== 'drain') return false;
+    const first = this.firstReleaseS.get(buildId) ?? Math.floor(nowMs / 1000);
+    const changed = this.set(buildId, {
+      kind: 'drain',
+      until: this.drainUntil(buildId, r, nowMs),
+      host,
+    });
+    this.firstReleaseS.set(buildId, first);
+    return changed;
+  }
+  /**
+   * The `until` setDrain would set for a released build now, epoch ms, writing nothing (the
+   * operator view's): DRAIN_CLOSE_S past the grace from the later of the drain's since and this
+   * process's first release of the build (now, if none).
+   */
+  drainUntil(buildId: string, r: { since: number; graceS: number }, nowMs: number): number {
+    const first = this.firstReleaseS.get(buildId) ?? Math.floor(nowMs / 1000);
+    return (Math.max(r.since, first) + r.graceS + DRAIN_CLOSE_S) * 1000;
+  }
+  /** buildId -> when this process first released it, epoch s, while its state is `drain`. */
+  private readonly firstReleaseS = new Map<string, number>();
+  /** buildId -> the owner epoch a drain's release moved it off (released). */
+  private readonly releasedFrom = new Map<string, number>();
 }
 
 /**
@@ -162,10 +262,23 @@ export function unknownHosts(owners: Map<string, BuildOwner>, hosts: HostRecords
  * issued its worker token. A copy still in progress, or failed and not landed, is not held, so
  * the host is no target. Of those, only one whose shared root is ok by its newer report (rootOf;
  * plan 4b D12): recovering, stale, unreachable and unknown are not, nor no sharedRoot beside
- * `freezeS`. Ties: fewest workers running, then the host id. `target_shared_root_not_ok` when
+ * `freezeS`. A draining host (`draining`, plan 4c D2) is never one: it is giving its builds away.
+ * Ties: fewest workers running, then the host id. `target_shared_root_not_ok` when
  * some host qualifies but for its shared root, `no_failover_target` when none does.
  */
-function targetOf(
+export function targetOf(
+  ...a: Parameters<typeof targetsOf>
+): { to: string } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
+  const t = targetsOf(...a);
+  return 'stuck' in t ? t : { to: t.to[0]! };
+}
+
+/**
+ * Every move target targetOf could pick, best first (targetOf's is the first): the rules and the
+ * order are targetOf's, and the order is the same for every build (fewest workers running, then the
+ * host id), so the targets of several builds keep it when intersected (drainDecisions).
+ */
+export function targetsOf(
   buildId: string,
   owner: string,
   docs: readonly TemplateDoc[],
@@ -173,7 +286,8 @@ function targetOf(
   records: Map<string, HostRecord>,
   nowMs: number,
   silentS: number,
-): { to: string } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
+  draining: ReadonlySet<string>,
+): { to: string[] } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
   const builds = docs.flatMap((d) =>
     d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
   );
@@ -188,6 +302,7 @@ function targetOf(
       const rec = records.get(id);
       return (
         id !== owner &&
+        !draining.has(id) &&
         h.shared &&
         nowMs - h.at * 1000 < silentS * 1000 &&
         rec?.shared === true &&
@@ -201,7 +316,26 @@ function targetOf(
   const ok = held.filter((h) => rootOf(records.get(h.id)!, live.get(h.id)) === 'ok');
   if (ok.length === 0) return { stuck: 'target_shared_root_not_ok' };
   ok.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { to: ok[0]!.id };
+  return { to: ok.map((h) => h.id) };
+}
+
+/**
+ * The crash path's unit of a build: its owner and the worker a registered build of it names (the
+ * first such), so the builds one worker carries on one owner share it; a build with no registered
+ * entry is its own.
+ */
+export function unitsOf(
+  docs: readonly TemplateDoc[],
+  owners: Map<string, BuildOwner>,
+): (buildId: string) => string {
+  const workerOf = new Map<string, string>();
+  for (const d of docs)
+    for (const b of d.builds)
+      if (b.status === 'registered' && !workerOf.has(b.buildId)) workerOf.set(b.buildId, b.worker);
+  return (buildId) => {
+    const w = workerOf.get(buildId);
+    return w === undefined ? `build ${buildId}` : `${owners.get(buildId)?.host} ${w}`;
+  };
 }
 
 /**
@@ -234,8 +368,21 @@ function targetOf(
  *   target, `stuck` `no_failover_target` with none, or `target_shared_root_not_ok` when the only
  *   candidates' shared roots are not ok; then `wait` until orphanAt + T_fence, or
  *   `move` once nowMs has reached it.
+ * - The builds one worker carries on one owner are decided as one (final review I1): stuck together,
+ *   waiting together until each one's wait is over, and moving together to one target they all
+ *   have (`no_failover_target` when there is none), which the sweep moves in one step (moveMany).
  */
-export function orphanDecisions(i: {
+export function orphanDecisions(i: Parameters<typeof orphanPlan>[0]): Decision[] {
+  return orphanPlan(i).decisions;
+}
+
+/**
+ * orphanDecisions, with `targets`: for each orphaned build whose wait or move found targets, the
+ * target its worker's builds would move to now, the best they all have (null when they have none in
+ * common), as the sweep's moveMany would take them; in the start-up grace, as it would once the
+ * grace ends. The operator view shows it (failover-view.ts).
+ */
+export function orphanPlan(i: {
   owners: Map<string, BuildOwner>;
   hosts: HostRecords;
   docs: TemplateDoc[];
@@ -245,10 +392,30 @@ export function orphanDecisions(i: {
   liveS: number;
   marginS: number;
   startedMs: number;
-}): Decision[] {
+  /** The draining hosts (HostRegistry.draining): none is a move target. */
+  draining: ReadonlySet<string>;
+}): { decisions: Decision[]; targets: Map<string, string | null> } {
   const out: Decision[] = [];
   const unknown = unknownHosts(i.owners, i.hosts);
+  // Every target-found orphaned build's targets, in the grace too: the view's target per unit.
+  const found = new Map<string, string[]>();
+  const noTarget = new Set<string>();
   const fence = fenceOf(i.hosts, i.marginS);
+  // The builds whose target was found: their wait or move is decided per worker, below.
+  const pending: {
+    at: number;
+    buildId: string;
+    epoch: number;
+    orphanAt?: number;
+    until: number;
+    targets: string[];
+  }[] = [];
+  // A build's stuck reason in the orphaned branch, for its worker's other builds.
+  const stuckOf = new Map<string, FailoverRefusal>();
+  const stuck = (buildId: string, reason: FailoverRefusal) => {
+    out.push({ kind: 'stuck', buildId, reason });
+    stuckOf.set(buildId, reason);
+  };
   for (const [buildId, o] of i.owners) {
     if (unknown.has(o.host)) continue;
     const rec = i.hosts.records.get(o.host)!;
@@ -266,32 +433,386 @@ export function orphanDecisions(i: {
       out.push({ kind: 'mark', buildId, epoch: o.epoch, ...(silent ? {} : { root }) });
     const orphanAt = o.orphanAt ?? i.nowMs;
     if (!fence.ok) {
-      out.push({ kind: 'stuck', buildId, reason: fence.reason });
+      stuck(buildId, fence.reason);
       continue;
     }
     // A lapsed marker means the old worker was dropped only if its relay has the live-lost drop.
     if (!relayCurrent(o)) {
-      out.push({ kind: 'stuck', buildId, reason: 'relay_too_old' });
+      stuck(buildId, 'relay_too_old');
       continue;
     }
     const until = orphanAt + fence.fenceS * 1000;
+    const target = targetsOf(
+      buildId,
+      o.host,
+      i.docs,
+      i.live,
+      i.hosts.records,
+      i.nowMs,
+      i.silentS,
+      i.draining,
+    );
+    if ('stuck' in target) noTarget.add(buildId);
+    else found.set(buildId, target.to);
     if (graced) {
       out.push({ kind: 'wait', buildId, until });
       continue;
     }
-    const target = targetOf(buildId, o.host, i.docs, i.live, i.hosts.records, i.nowMs, i.silentS);
     if ('stuck' in target) {
-      out.push({ kind: 'stuck', buildId, reason: target.stuck });
+      stuck(buildId, target.stuck);
       continue;
     }
-    const { to } = target;
-    if (o.orphanAt === undefined || i.nowMs < until) out.push({ kind: 'wait', buildId, until });
-    else out.push({ kind: 'move', buildId, epoch: o.epoch, to, orphanAt: o.orphanAt });
+    // A placeholder, replaced below.
+    pending.push({
+      at: out.push({ kind: 'wait', buildId, until }) - 1,
+      buildId,
+      epoch: o.epoch,
+      ...(o.orphanAt !== undefined ? { orphanAt: o.orphanAt } : {}),
+      until,
+      targets: target.to,
+    });
   }
-  return out;
+  // One worker can carry two builds (drainDecisions): they move together, to one host, in one step
+  // (the sweep's moveMany), or the worker could run on two hosts with no epoch between them. So the
+  // builds one worker carries on one owner: any stuck, all stuck with its reason; no target they all
+  // have, all `no_failover_target`; any not ready (its own T_fence wait not over, just marked, or not
+  // orphaned at all: its worker may still be attached), all wait, to the latest wait among them;
+  // else all move to the best common target, each against its own epoch and orphanAt.
+  const unitOf = unitsOf(i.docs, i.owners);
+  const members = new Map<string, string[]>();
+  for (const [buildId, o] of i.owners)
+    if (!unknown.has(o.host)) {
+      const u = unitOf(buildId);
+      members.set(u, [...(members.get(u) ?? []), buildId]);
+    }
+  const byUnit = new Map<string, typeof pending>();
+  for (const p of pending) {
+    const u = unitOf(p.buildId);
+    byUnit.set(u, [...(byUnit.get(u) ?? []), p]);
+  }
+  for (const [u, ps] of byUnit) {
+    const all = members.get(u)!;
+    const held = all.map((id) => stuckOf.get(id)).find((r) => r !== undefined);
+    let common = ps[0]!.targets;
+    for (const p of ps) common = common.filter((h) => p.targets.includes(h));
+    const ready =
+      all.length === ps.length && ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until);
+    const until = Math.max(...ps.map((p) => p.until));
+    for (const p of ps)
+      out[p.at] =
+        held !== undefined
+          ? { kind: 'stuck', buildId: p.buildId, reason: held }
+          : common.length === 0
+            ? { kind: 'stuck', buildId: p.buildId, reason: 'no_failover_target' }
+            : ready
+              ? {
+                  kind: 'move',
+                  buildId: p.buildId,
+                  epoch: p.epoch,
+                  to: common[0]!,
+                  orphanAt: p.orphanAt!,
+                }
+              : { kind: 'wait', buildId: p.buildId, until };
+  }
+  const targets = new Map<string, string | null>();
+  const foundBy = new Map<string, string[]>();
+  for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
+  for (const [u, ids] of foundBy) {
+    // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
+    const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
+    let common = blocked ? [] : found.get(ids[0]!)!;
+    for (const id of ids) common = common.filter((h) => found.get(id)!.includes(h));
+    for (const id of ids) targets.set(id, common[0] ?? null);
+  }
+  return { decisions: out, targets };
+}
+
+/**
+ * Why a build on a draining host is held running rather than released (plan 4c D3), in the order
+ * drainDecisions checks them: crash takeover off (SH_FAILOVER) or worker tokens off (only an
+ * epoch-carrying token fences the old host's attach); the build's worker not the one its handle
+ * names (`static_worker`: registered with tokens off); no attach of the build epoch-checked by a
+ * relay of this release since its record was made or moved (`relay_unchecked`, relayCurrent, as
+ * the crash path's `relay_too_old`): an operator-installed worker on a static relay token is named
+ * from its handle too, but the relay admits it by that token with no epoch, so it would not refuse
+ * the old host's attach after the move, and a static session writes no liveV mark; the agent's
+ * `drain_failed` for it since the drain was last set; the host
+ * not shared, or its agent unable to drain (no `limits.drain`); the host's own shared root not ok
+ * by its newer report; no move target, or targets whose shared root is not ok (targetOf). Last,
+ * after every build's own decision, `worker_shared`: another build carries the same worker and is
+ * not released with it, so draining the worker would stop that build too; then `no_common_target`:
+ * the builds one worker carries each have a target, but no host is a target of all of them, and
+ * they move together or not at all (one worker id never runs on two hosts). A drain never stops a
+ * build it cannot move.
+ */
+export const DRAIN_HOLDS = [
+  'failover_off',
+  'worker_tokens_off',
+  'static_worker',
+  'relay_unchecked',
+  'drain_failed',
+  'not_shared',
+  'agent_too_old',
+  'shared_root_not_ok',
+  'no_failover_target',
+  'target_shared_root_not_ok',
+  'worker_shared',
+  'no_common_target',
+] as const;
+export type DrainHold = (typeof DRAIN_HOLDS)[number];
+
+/**
+ * Every `reason` of a `409 release_refused` (plan 4c D5): a hold (DRAIN_HOLDS), the host not
+ * draining or silent to this process, a fresh live marker, or a record that is not the one the
+ * agent was asked to release (`stale`, `missing`).
+ */
+export const RELEASE_REFUSALS = [
+  ...DRAIN_HOLDS,
+  'not_draining',
+  'host_silent',
+  'live',
+  'stale',
+  'missing',
+] as const;
+export type ReleaseRefusal = (typeof RELEASE_REFUSALS)[number];
+
+export type DrainDecision =
+  /**
+   * Released: the agent drains `worker` and reports `released` at `epoch`, the record's owner epoch
+   * as read; `to` is the target as decided now (the handler decides again on the report), the same
+   * for every build of `worker`;
+   * `graceS` and `since` (epoch s) are the drain's.
+   */
+  | {
+      kind: 'release';
+      buildId: string;
+      worker: string;
+      epoch: number;
+      to: string;
+      graceS: number;
+      since: number;
+    }
+  /** Held: `detail` is the agent's own reason, for a `drain_failed`. */
+  | { kind: 'hold'; buildId: string; reason: DrainHold; detail?: string };
+
+/**
+ * Release or hold (plan 4c D3), for each registered, host-managed build whose ownership record
+ * names the draining `host` and that the host holds (its in-memory view's `holds`): released iff
+ * failover and worker tokens are on, the host is shared and its agent can drain, its shared root is
+ * ok by its newer report (rootOf; no persisted record: the view's), and a move target exists
+ * (targetOf, never a draining host). Otherwise held, with the first condition that fails. Pure:
+ * the wanted answer (for the asking host), the `released` report and the view decide with it. A
+ * silent host gets no decision: its callers never call it for one (its builds follow the crash
+ * path).
+ */
+export function drainDecisions(i: {
+  host: string;
+  drain: HostDrainRecord;
+  owners: Map<string, BuildOwner>;
+  hosts: HostRecords;
+  docs: readonly TemplateDoc[];
+  live: ReadonlyMap<string, HostLive>;
+  draining: ReadonlySet<string>;
+  nowMs: number;
+  silentS: number;
+  failover: boolean;
+  workerTokens: boolean;
+  drainCapable: boolean;
+  /** The agent's `drain_failed` reports since the drain was last set (HostState.drainFailed). */
+  drainFailed: Readonly<Record<string, { reason: string }>>;
+}): DrainDecision[] {
+  const out: DrainDecision[] = [];
+  const mine = i.live.get(i.host);
+  const seen = new Set<string>();
+  const targets = new Map<string, string[]>();
+  for (const d of i.docs)
+    for (const b of d.builds) {
+      const buildId = b.buildId;
+      if (b.status !== 'registered' || !hostManaged(b) || seen.has(buildId)) continue;
+      const o = i.owners.get(buildId);
+      if (o?.host !== i.host || mine?.holds[buildId] === undefined) continue;
+      seen.add(buildId);
+      const hold = (reason: DrainHold) => out.push({ kind: 'hold', buildId, reason });
+      const failed = i.drainFailed[buildId];
+      if (!i.failover) hold('failover_off');
+      else if (!i.workerTokens) hold('worker_tokens_off');
+      else if (b.handle === undefined || b.worker !== workerIdOf(d.id, b.handle))
+        hold('static_worker');
+      else if (!relayCurrent(o)) hold('relay_unchecked');
+      else if (failed)
+        out.push({ kind: 'hold', buildId, reason: 'drain_failed', detail: failed.reason });
+      else if (!mine.shared) hold('not_shared');
+      else if (!i.drainCapable) hold('agent_too_old');
+      else if (rootOf(i.hosts.records.get(i.host), mine) !== 'ok') hold('shared_root_not_ok');
+      else {
+        const t = targetsOf(
+          buildId,
+          i.host,
+          i.docs,
+          i.live,
+          i.hosts.records,
+          i.nowMs,
+          i.silentS,
+          i.draining,
+        );
+        if ('stuck' in t) hold(t.stuck);
+        else {
+          targets.set(buildId, t.to);
+          out.push({
+            kind: 'release',
+            buildId,
+            worker: b.worker,
+            epoch: o.epoch,
+            to: t.to[0]!,
+            graceS: i.drain.graceSeconds,
+            since: i.drain.since,
+          });
+        }
+      }
+    }
+  // One worker can carry two builds (two of one template whose handles agree in the characters
+  // its id keeps): it is drained only when every build it carries, in any state, is released with
+  // it, or the drain would stop a held build under its sandboxes (and its id could then run on two
+  // hosts with no epoch between them).
+  const released = new Set(out.filter((x) => x.kind === 'release').map((x) => x.buildId));
+  const tainted = new Set<string>();
+  for (const d of i.docs)
+    for (const b of d.builds) if (!released.has(b.buildId)) tainted.add(b.worker);
+  const kept = out.map((x): DrainDecision =>
+    x.kind === 'release' && tainted.has(x.worker)
+      ? { kind: 'hold', buildId: x.buildId, reason: 'worker_shared' }
+      : x,
+  );
+  // A worker's builds are released as one unit (the report releases them together, releaseMany), so
+  // to one host: the best of the targets they all have, in targetsOf's order; none in common, all
+  // held.
+  const common = new Map<string, string[]>();
+  for (const x of kept)
+    if (x.kind === 'release') {
+      const t = targets.get(x.buildId)!;
+      const c = common.get(x.worker);
+      common.set(x.worker, c ? c.filter((h) => t.includes(h)) : t);
+    }
+  return kept.map((x): DrainDecision => {
+    if (x.kind !== 'release') return x;
+    const to = common.get(x.worker)![0];
+    return to === undefined
+      ? { kind: 'hold', buildId: x.buildId, reason: 'no_common_target' }
+      : { ...x, to };
+  });
+}
+
+/**
+ * Draining `host`'s decisions now (plan 4c D3), from what this process knows: none unless it drains
+ * and this process heard its inventory within HOST_SILENT_S (a silent host's builds follow the
+ * crash path); else drainDecisions', each build released or held. The sweep, the wanted answer
+ * (drainReleasesFor) and the operator view decide with it, so all three say the same.
+ */
+export function drainDecisionsFor(
+  deps: CpDeps,
+  host: string,
+  i: {
+    owners: Map<string, BuildOwner>;
+    hosts: HostRecords;
+    docs: readonly TemplateDoc[];
+    live: ReadonlyMap<string, HostLive>;
+    nowMs: number;
+  },
+): DrainDecision[] {
+  const st = deps.hosts?.get(host);
+  if (!st?.drain || !deps.hosts) return [];
+  if (i.nowMs - st.at * 1000 > HOST_SILENT_S * 1000) return [];
+  return drainDecisions({
+    host,
+    drain: st.drain,
+    ...i,
+    draining: deps.hosts.draining(),
+    silentS: HOST_SILENT_S,
+    failover: deps.config.failover === true,
+    workerTokens: deps.config.workerTokens === true,
+    drainCapable: st.limits.drain === true,
+    drainFailed: st.drainFailed ?? {},
+  });
+}
+
+/**
+ * The releases draining `host` is asked for now: drainDecisionsFor's `release`s. The wanted answer
+ * and the sweep decide with it, so both list the same builds.
+ */
+export function drainReleasesFor(
+  deps: CpDeps,
+  host: string,
+  i: Parameters<typeof drainDecisionsFor>[2],
+): Extract<DrainDecision, { kind: 'release' }>[] {
+  return drainDecisionsFor(deps, host, i).filter((d) => d.kind === 'release');
+}
+
+/**
+ * One tick's decisions, as the sweep makes them and the operator view shows them (plan 4c D10),
+ * pure on what was read: the crash path's (orphanDecisions; none with SH_FAILOVER off, as the
+ * sweep then decides nothing), and every draining host's (drainDecisionsFor), by host. `orphaned`:
+ * the builds the crash path decides (any decision but a clear); its decisions win, so no drain
+ * decision applies to them (plan 4c D7). Unreachable together today (a draining host that is
+ * silent or lost by its report releases nothing), so kept as the rule, not left to that.
+ * `startedMs`: the sweep's start (FailoverMemory.startedMs), from which its start-up grace runs.
+ */
+export function failoverDecisions(
+  deps: CpDeps,
+  i: {
+    owners: Map<string, BuildOwner>;
+    hosts: HostRecords;
+    docs: TemplateDoc[];
+    live: ReadonlyMap<string, HostLive>;
+    nowMs: number;
+    startedMs: number;
+  },
+): {
+  orphans: Decision[];
+  orphaned: Set<string>;
+  drains: Map<string, DrainDecision[]>;
+  /** orphanPlan's targets: each orphaned build's unit target now. */
+  targets: Map<string, string | null>;
+} {
+  const plan =
+    deps.config.failover === true
+      ? orphanPlan({
+          ...i,
+          silentS: HOST_SILENT_S,
+          liveS: deps.config.ownerLiveS ?? DEFAULT_OWNER_LIVE_S,
+          marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
+          draining: deps.hosts?.draining() ?? new Set(),
+        })
+      : { decisions: [], targets: new Map<string, string | null>() };
+  const orphans = plan.decisions;
+  const orphaned = new Set(orphans.filter((d) => d.kind !== 'clear').map((d) => d.buildId));
+  const drains = new Map<string, DrainDecision[]>();
+  for (const host of deps.hosts?.draining() ?? [])
+    drains.set(
+      host,
+      drainDecisionsFor(deps, host, i).filter((d) => !orphaned.has(d.buildId)),
+    );
+  return { orphans, orphaned, drains, targets: plan.targets };
+}
+
+/** The fresh-host views the failover rules read (HostLive), from the in-memory host registry. */
+export function hostLives(deps: CpDeps): Map<string, HostLive> {
+  return new Map<string, HostLive>(
+    (deps.hosts?.all() ?? []).map(([id, h]) => [
+      id,
+      {
+        at: h.at,
+        holds: h.holds,
+        running: h.running.length,
+        shared: h.limits.shared === true,
+        ...(h.sharedRoot ? { sharedRoot: h.sharedRoot } : {}),
+      },
+    ]),
+  );
 }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** Epoch ms as an ISO time to the second, as the 503s and the sweep's lines write it. */
+export const isoOfMs = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
  * One sweep tick: read the owners, the host records and the catalog, decide, and apply each
@@ -317,42 +838,66 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
     }
   const hosts = await fenceStore.all();
   const docs = (await deps.templates?.list()) ?? [];
-  const live = new Map<string, HostLive>(
-    (deps.hosts?.all() ?? []).map(([id, h]) => [
-      id,
-      {
-        at: h.at,
-        holds: h.holds,
-        running: h.running.length,
-        shared: h.limits.shared === true,
-        ...(h.sharedRoot ? { sharedRoot: h.sharedRoot } : {}),
-      },
-    ]),
-  );
+  const live = hostLives(deps);
   for (const h of unknownHosts(all.owners, hosts))
     if (!mem.loggedHosts.has(h)) {
       mem.loggedHosts.add(h);
       console.error(`failover: host ${h} has no readable report; no decision for its builds`);
     }
   mem.retain(new Set(all.owners.keys()));
-  const decisions = orphanDecisions({
+  mem.prune(all.owners);
+  // The crash path's decisions win: a build it marks, waits on, finds stuck or moves is not drained
+  // (plan 4c D7, failoverDecisions).
+  const {
+    orphans: decisions,
+    orphaned,
+    drains: byHost,
+  } = failoverDecisions(deps, {
     owners: all.owners,
     hosts,
     docs,
     live,
     nowMs,
-    silentS: HOST_SILENT_S,
-    liveS,
-    marginS: deps.config.failoverMarginS ?? DEFAULT_FAILOVER_MARGIN_S,
     startedMs: mem.startedMs,
   });
-  const decided = new Set(decisions.map((d) => d.buildId));
-  for (const id of all.owners.keys()) if (!decided.has(id)) mem.delete(id);
+  const drains = new Map<string, Extract<DrainDecision, { kind: 'release' }> & { host: string }>();
+  for (const [host, ds] of byHost)
+    for (const r of ds) if (r.kind === 'release') drains.set(r.buildId, { ...r, host });
+  for (const id of all.owners.keys()) if (!orphaned.has(id) && !drains.has(id)) mem.delete(id);
+  // Set before any write below, never deleted and set again: a mint between two awaits of this tick
+  // must still find the state.
+  for (const [buildId, r] of drains) {
+    // The sweep's own decision: it replaces a wait or stuck the crash path no longer holds.
+    const changed = mem.setDrain(buildId, r.host, r, nowMs, true);
+    const s = mem.state(buildId);
+    // None: released since this tick read its record (FailoverMemory.released).
+    if (s?.kind !== 'drain') continue;
+    const until = s.until;
+    if (changed)
+      console.error(
+        `failover: build ${buildId} is being drained off ${r.host}; due to move by ${isoOfMs(until)}`,
+      );
+    if (nowMs > until && !mem.loggedOverdue.has(buildId)) {
+      mem.loggedOverdue.add(buildId);
+      console.error(
+        `failover: build ${buildId}'s drain off ${r.host} is overdue: due by ${isoOfMs(until)}, not released`,
+      );
+    }
+  }
   // A build whose mark this tick did not land (owner live again, record moved) keeps no state.
   const unmarked = new Set<string>();
+  // A worker's moves are one step (orphanDecisions decides them together, to one target).
+  const unitOf = unitsOf(docs, all.owners);
+  const moves = new Map<string, Extract<Decision, { kind: 'move' }>[]>();
+  for (const d of decisions)
+    if (d.kind === 'move')
+      moves.set(unitOf(d.buildId), [...(moves.get(unitOf(d.buildId)) ?? []), d]);
   for (const d of decisions) {
+    const group = d.kind === 'move' ? moves.get(unitOf(d.buildId)) : undefined;
+    if (group && group[0] !== d) continue;
     try {
-      await apply(deps, mem, d, all.owners.get(d.buildId)!, nowMs, liveMs, unmarked);
+      if (group) await moveUnit(deps, mem, group, all.owners.get(d.buildId)!.host, nowMs, liveMs);
+      else await apply(deps, mem, d, all.owners.get(d.buildId)!, nowMs, liveMs, unmarked);
     } catch (e) {
       console.error(`failover: build ${d.buildId}: ${d.kind} failed: ${errText(e)}`);
       if (d.kind === 'mark') unmarked.add(d.buildId);
@@ -386,7 +931,8 @@ async function apply(
     }
     case 'clear':
       await owners.clearOrphan(d.buildId, d.epoch);
-      mem.delete(d.buildId);
+      // A build the drain released keeps its drain state (set by the tick before this write).
+      if (mem.state(d.buildId)?.kind !== 'drain') mem.delete(d.buildId);
       console.error(`failover: build ${d.buildId} no longer orphaned (owner ${o.host})`);
       return;
     case 'wait':
@@ -401,36 +947,54 @@ async function apply(
         console.error(`failover: build ${d.buildId} cannot fail over: ${s.reason}`);
       return;
     }
-    case 'move': {
-      // Against the orphanAt the wait ran from: a re-attach and a clean detach since this tick's read
-      // leave no marker but no orphanAt either, and the store answers 'reset' (nothing moves).
-      const r = await owners.move(d.buildId, d.epoch, d.to, nowMs, liveMs, d.orphanAt);
-      if (r !== 'moved') {
-        // Every other answer means the record is not the one decided on: the next tick recomputes
-        // its state from the record as it is, so none is kept (no imminent wait for a moved build).
-        mem.delete(d.buildId);
-        console.error(
-          r === 'reset'
-            ? `failover: build ${d.buildId} not moved: its orphan mark was cleared since it was read; the wait starts again`
-            : `failover: build ${d.buildId} move to ${d.to} answered ${r}; retrying next tick`,
-        );
-        return;
-      }
-      mem.delete(d.buildId);
-      const afterS = Math.floor((nowMs - d.orphanAt) / 1000);
-      console.error(
-        `failover: build ${d.buildId} moved from ${o.host} to ${d.to} at epoch ${d.epoch + 1} after ${afterS} s`,
-      );
-      await auditBestEffort(deps, 'failover', d.buildId, {
-        subject: 'control-plane',
-        decision: 'build_moved',
-        buildId: d.buildId,
-        host: d.to,
-        fromHost: o.host,
-        ownerEpoch: d.epoch + 1,
-      });
-      return;
-    }
+  }
+}
+
+/**
+ * One worker's crash moves (orphanDecisions: all ready, one target), in one moveMany: each record
+ * against its own epoch and the orphanAt its wait ran from, all moved or none. A re-attach and a
+ * clean detach since this tick's read leave no marker but no orphanAt either, and the store answers
+ * 'reset' (nothing moves). Any answer but 'moved' means a record is not the one decided on: the next
+ * tick recomputes every state from the records as they are, so none is kept.
+ */
+async function moveUnit(
+  deps: CpDeps,
+  mem: FailoverMemory,
+  ds: Extract<Decision, { kind: 'move' }>[],
+  fromHost: string,
+  nowMs: number,
+  liveMs: number,
+): Promise<void> {
+  const to = ds[0]!.to;
+  const r = await deps.buildOwners!.moveMany(
+    ds.map((d) => ({ buildId: d.buildId, fromEpoch: d.epoch, expectOrphanAt: d.orphanAt })),
+    to,
+    nowMs,
+    liveMs,
+  );
+  for (const d of ds) mem.delete(d.buildId);
+  if (r.result !== 'moved') {
+    const also = ds.length > 1 ? ` (with ${ds.length - 1} other build(s) of its worker)` : '';
+    console.error(
+      r.result === 'reset'
+        ? `failover: build ${r.buildId} not moved${also}: its orphan mark was cleared since it was read; the wait starts again`
+        : `failover: build ${r.buildId} move to ${to}${also} answered ${r.result}; retrying next tick`,
+    );
+    return;
+  }
+  for (const d of ds) {
+    const afterS = Math.floor((nowMs - d.orphanAt) / 1000);
+    console.error(
+      `failover: build ${d.buildId} moved from ${fromHost} to ${to} at epoch ${d.epoch + 1} after ${afterS} s`,
+    );
+    await auditBestEffort(deps, 'failover', d.buildId, {
+      subject: 'control-plane',
+      decision: 'build_moved',
+      buildId: d.buildId,
+      host: to,
+      fromHost,
+      ownerEpoch: d.epoch + 1,
+    });
   }
 }
 

@@ -10,7 +10,9 @@
  * The Ceph settings come from the operator (SBX_CEPH_*): `sessionTimeoutS`, `sessionAutocloseS`,
  * `blocklistOnTimeout`. The worker's terms come from `microvm-worker -fence-times`: `selfFenceS`,
  * `detectS`, `flushS`, `fsyncS`, and `freezeS` (plan 4b D7: how long after a thaw the freeze watch
- * cuts the shared root). Seconds, whole or not.
+ * cuts the shared root). The host's own: `stopWatchS` (plan 4c D11, T_watch), how long after a
+ * shared worker stops (SIGSTOP, ptrace, a frozen cgroup) the host's stopped-worker watch has killed
+ * it and started the cut, sent only while the watch runs. Seconds, whole or not.
  */
 export interface FenceReport {
   sessionTimeoutS?: number;
@@ -21,6 +23,7 @@ export interface FenceReport {
   detectS?: number;
   flushS?: number;
   freezeS?: number;
+  stopWatchS?: number;
 }
 
 /**
@@ -64,8 +67,12 @@ export interface HostRecords {
 export interface HostFenceStore {
   /** Replaces the host's record. */
   put(host: string, rec: HostRecord): Promise<void>;
-  /** Every host's record; a value that does not parse is named in `malformed`, never dropped unseen. */
-  all(): Promise<HostRecords>;
+  /**
+   * Every host's record; a value that does not parse is named in `malformed`, never dropped unseen.
+   * `quiet`: log nothing (the operator view's read), so the once-per-host malformed line stays the
+   * sweep's to say.
+   */
+  all(opts?: { quiet?: boolean }): Promise<HostRecords>;
 }
 
 /** One hash; field = host id, value = JSON HostRecord. */
@@ -79,6 +86,7 @@ const NUMBER_FIELDS = [
   'detectS',
   'flushS',
   'freezeS',
+  'stopWatchS',
 ] as const;
 
 /**
@@ -219,7 +227,7 @@ export class RedisHostFenceStore implements HostFenceStore {
     await this.redis.hSet(this.key, host, JSON.stringify(rec));
   }
 
-  async all(): Promise<HostRecords> {
+  async all(opts: { quiet?: boolean } = {}): Promise<HostRecords> {
     const raw = await this.redis.hGetAll(this.key);
     const records = new Map<string, HostRecord>();
     const malformed: string[] = [];
@@ -229,7 +237,7 @@ export class RedisHostFenceStore implements HostFenceStore {
       else malformed.push(host);
     }
     // fenceOf refuses while any is malformed; its next inventory rewrites a live host's field.
-    const fresh = malformed.filter((h) => !this.logged.has(h));
+    const fresh = opts.quiet ? [] : malformed.filter((h) => !this.logged.has(h));
     for (const h of fresh) this.logged.add(h);
     if (fresh.length > 0)
       console.error(
@@ -253,7 +261,8 @@ export type Fence = { ok: true; fenceS: number } | { ok: false; reason: FenceRef
 /**
  * `T_fence`, seconds, over every host's last fence report, the lost host's own included (§6.4):
  *
- *   fenceS = max(T_ceph + max(freezeS), max(detectS) + max(fsyncS) + max(selfFenceS) + max(flushS))
+ *   fenceS = max(T_ceph + max(freezeS),
+ *                max(detectS) + max(fsyncS) + max(selfFenceS) + max(max(flushS), max(stopWatchS)))
  *            + marginS
  *
  * with `T_ceph` = max(sessionAutocloseS) (spec change 4) and each max over the hosts. The Ceph side
@@ -264,6 +273,15 @@ export type Fence = { ok: true; fenceS: number } | { ok: false; reason: FenceRef
  * bounded by `T_fsync` (§6.7). A host that keeps CephFS but loses the relay can so write for
  * `T_detect + T_fsync` before `T_self` even starts. At the defaults that side is 40 + 30 + 60 + 60
  * = 190 s, under the Ceph side's 300 + 6, so the default is max(306, 190) + 30 = 336 s.
+ *
+ * `stopWatchS` (plan 4c D11) stands beside `flushS`, not after it: a worker that stops instead of
+ * fencing (at the latest when its fence would have begun) writes until the host's watch kills it
+ * and starts the cut, at most `stopWatchS` later, as a fence's writes end within `flushS`. Its
+ * default, 20 s (SBX_SHARED_STOPPED_S 10 plus twice the agent's 5 s heartbeat window), and its
+ * largest, 40, are under the worker's 60 s `flushS`, so it changes no number (host-fence.test.ts
+ * pins this against both sources). A counted host without it (no watch, or a watch whose heartbeat
+ * is not fresh) is `incomplete`, as for any missing term (plan 4c Ruling 4): the stopped-worker limit is
+ * open on that host.
  *
  * A host counts when its record is `shared` or carries a fence block. One that is neither (no
  * SBX_SHARED) is not counted: its builds are never orphaned, and it is no target. Every unknown
@@ -289,7 +307,8 @@ export function fenceOf({ records, malformed }: HostRecords, marginS: number): F
   if (full.some((f) => f.fsyncS >= f.sessionTimeoutS))
     return { ok: false, reason: 'fsync_not_below_timeout' };
   const max = (k: (typeof NUMBER_FIELDS)[number]) => Math.max(...full.map((f) => f[k]));
-  const worker = max('detectS') + max('fsyncS') + max('selfFenceS') + max('flushS');
+  const worker =
+    max('detectS') + max('fsyncS') + max('selfFenceS') + Math.max(max('flushS'), max('stopWatchS'));
   const ceph = max('sessionAutocloseS') + max('freezeS');
   return { ok: true, fenceS: Math.max(ceph, worker) + marginS };
 }

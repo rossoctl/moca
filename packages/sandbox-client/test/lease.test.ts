@@ -66,6 +66,25 @@ describe('leaseNotice (spec §5 copy)', () => {
     ).toMatch(/last end\. Stopped: a \(pid 1\), b \(pid 2\)\.$/);
   });
 
+  it('says a host_drained end kept every file, and does not say the sandbox moved (host failover §6.5)', () => {
+    expect(leaseNotice(ev({ state: 'end', reason: 'host_drained' }), AT)).toBe(
+      "[sandbox] the sandbox's host was drained for maintenance (host_drained, 14:02). " +
+        '/tmp, installs outside /workspace and background processes are gone. Every file is kept.',
+    );
+    expect(
+      leaseNotice(
+        ev({ state: 'end', reason: 'host_drained', processes: ['a (pid 1)', 'b (pid 2)'] }),
+        AT,
+      ),
+    ).toMatch(/Every file is kept\. Stopped: a \(pid 1\), b \(pid 2\)\.$/);
+  });
+
+  it('keeps the generic line for a reason it does not know (an older client sees host_drained so)', () => {
+    expect(leaseNotice(ev({ state: 'end', reason: 'host_vanished' }), AT)).toBe(
+      '[sandbox] guest restarted (host_vanished, 14:02): /tmp, installs outside /workspace and background processes are gone',
+    );
+  });
+
   it('rounds the minutes left of an expiring lease up, to at least 1', () => {
     const expiring = (leftMs: number) =>
       leaseNotice(ev({ state: 'expiring', reason: 'max_duration', endsByUnixMs: AT + leftMs }), AT);

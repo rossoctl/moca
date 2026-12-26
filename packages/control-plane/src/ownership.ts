@@ -457,6 +457,8 @@ export class OwnershipIndex {
     /** On a `build_moved`: the owner the build moved from, and the ownership epoch it moved to. */
     fromHost?: string;
     ownerEpoch?: number;
+    /** On a `build_moved`: `drain` for a draining host's ownership release (plan 4c D5); absent for a crash move. */
+    cause?: string;
     /** The gating rule ids a policy refusal failed, comma-separated (spec §8.1). */
     rules?: string;
     decision: string;
@@ -507,6 +509,7 @@ export class OwnershipIndex {
           ...(entry.host ? { host: entry.host } : {}),
           ...(entry.fromHost ? { fromHost: entry.fromHost } : {}),
           ...(entry.ownerEpoch !== undefined ? { ownerEpoch: String(entry.ownerEpoch) } : {}),
+          ...(entry.cause ? { cause: entry.cause } : {}),
           ...(entry.rules ? { rules: entry.rules } : {}),
           ...(entry.reason ? { reason: entry.reason } : {}),
           ...(entry.outcome ? { outcome: entry.outcome } : {}),

@@ -36,8 +36,16 @@ import {
 } from './commands.js';
 import { formatRelative } from '../views/format.js';
 import { dryRun } from './dry-run.js';
-import { mintWaitOf, openExec, type ExecFactory } from './exec.js';
-import { UNAVAILABLE } from './unavailable.js';
+import {
+  gaveUp,
+  hostUnavailableText,
+  hostUnavailableWaits,
+  mintWaitOf,
+  openExec,
+  retryWaitMs,
+  type ExecFactory,
+} from './exec.js';
+import { takeoverText, UNAVAILABLE } from './unavailable.js';
 import { noticingExec } from './notices.js';
 import { baselineAtHead } from './push.js';
 
@@ -959,6 +967,21 @@ function reasonText(r: SbxBuild['reason']): string {
 }
 
 /**
+ * A build's takeover as its readiness says it (`takeoverAt`, `takeoverStuck`, `takeoverDraining`),
+ * or undefined from a control plane that sends none.
+ */
+const takeover = (
+  b: Pick<SbxBuild, 'takeoverAt' | 'takeoverStuck' | 'takeoverDraining'>,
+): { until?: number; stuck?: string; draining?: boolean } | undefined =>
+  b.takeoverAt === undefined && b.takeoverStuck === undefined
+    ? undefined
+    : {
+        ...(b.takeoverAt !== undefined ? { until: b.takeoverAt } : {}),
+        ...(b.takeoverStuck !== undefined ? { stuck: b.takeoverStuck } : {}),
+        ...(b.takeoverDraining ? { draining: true } : {}),
+      };
+
+/**
  * The reasons `activate --wait` stops on: the worker will not start without someone acting (a
  * memory file of the wrong size needs a rebuild). An install_failed build is waited on, since its
  * host tries the install again.
@@ -1736,9 +1759,11 @@ export async function seedSandbox(
 
 /**
  * `templates activate ID [--build B] [--lease S] [--wait [--timeout S]]` (§6.3): take or renew the
- * caller's lease. Without --wait, the lease answer. With it, a `409 no_active_slot` is retried after
- * its Retry-After, and the build is read until it is `active`, saying why it waits; any other
- * refusal fails at once, as does a build read unavailable because its worker is not installed or
+ * caller's lease. Without --wait, the lease answer. With it, a `409 no_active_slot` and a `503
+ * host_unavailable` (host failover §6.4, §6.5: a takeover, or a drain's move) are retried after
+ * their Retry-After, and the build is read until it is `active`, saying why it waits (a build read
+ * `host_unavailable` with its takeover in words, never a stop); any other refusal fails at once
+ * (host_unavailable without --wait in words, gaveUp), as does a build read unavailable because its worker is not installed or
  * failed to start, or whose memory file is the wrong size (CANNOT_START; install_failed is waited on). A wait past --timeout exits 5. Without --timeout the limit is
  * ACTIVATE_TIMEOUT_S, raised once the build is read queued in its host's start line to what the
  * line implies (sizedActivateTimeoutS), saying so; --timeout always wins.
@@ -1762,22 +1787,38 @@ export async function cmdActivate(
       said = why;
     };
     let lease;
+    // The time slept counts even when the clock does not move it (as create's and the mint's).
+    let slept = 0;
     for (;;) {
       try {
         lease = await c.api.activateTemplate(id, body);
         break;
       } catch (err) {
-        if (!(opts.wait && err instanceof ApiError && err.code === 'no_active_slot')) throw err;
+        if (!(err instanceof ApiError)) throw err;
+        const lost = hostUnavailableWaits(err);
+        if (lost && !opts.wait)
+          throw gaveUp(
+            err,
+            c.rt.now(),
+            `template ${sanitizeRemote(id)}'s host`,
+            'run it again with --wait to wait for it',
+          );
+        if (!(opts.wait && (lost || err.code === 'no_active_slot'))) throw err;
         say(
-          err.reason === 'memory'
-            ? 'no host holding it has the memory for its worker now'
-            : err.reason === 'not_held'
-              ? 'its host has not listed the new build yet (at its next inventory)'
-              : 'no active slot: every host holding it is at its limit with leased builds',
+          lost
+            ? sanitizeRemote(hostUnavailableText(err, c.rt.now(), 'its host'))
+            : err.reason === 'memory'
+              ? 'no host holding it has the memory for its worker now'
+              : err.reason === 'not_held'
+                ? 'its host has not listed the new build yet (at its next inventory)'
+                : 'no active slot: every host holding it is at its limit with leased builds',
         );
-        const left = end - c.rt.now();
-        if (left <= 0) return timedOut(c, `an active slot for ${id}`, timeoutS);
-        await c.rt.sleep(Math.min(Math.max(1, err.retryAfterS ?? 30) * 1000, left), c.signal);
+        const left = end - Math.max(start + slept, c.rt.now());
+        if (left <= 0)
+          return timedOut(c, lost ? `${id}'s host` : `an active slot for ${id}`, timeoutS);
+        const waitMs = retryWaitMs(err, left);
+        await c.rt.sleep(waitMs, c.signal);
+        slept += waitMs;
         if (c.signal?.aborted) throw err;
       }
     }
@@ -1844,8 +1885,14 @@ export async function cmdActivate(
         }
       }
       if (b) {
-        const why =
-          b.readiness === 'unavailable' && b.readinessReason
+        // The takeover or the drain's move, in words (host failover §6.4, §6.5): a wait.
+        const lost =
+          b.readiness === 'unavailable' && b.readinessReason === 'host_unavailable'
+            ? takeover(b)
+            : undefined;
+        const why = lost
+          ? `unavailable: ${sanitizeRemote(takeoverText(lost, c.rt.now(), 'its host'))}`
+          : b.readiness === 'unavailable' && b.readinessReason
             ? UNAVAILABLE[b.readinessReason]
             : b.readiness === 'activating' && b.queued
               ? // A system-wide build waiting while room is made has no place in a start line (§7.1).

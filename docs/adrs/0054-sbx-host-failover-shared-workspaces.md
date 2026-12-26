@@ -112,6 +112,58 @@ worker process alone (a `SIGSTOP` or a debugger) leaves its VMs writing, so oper
 stop or trace a shared worker, and detecting it from the host is plan 4c's, with the maintenance
 drain. Status stays Proposed.
 
+### Amended (spec v0.15, 2026-12-26): host failover plan 4c
+
+Plan 4c builds the operations half: the maintenance drain, an operator view, the client's waits at
+create and activation, and the host's watch for a stopped worker. What it decided, and why:
+
+- **A drain releases ownership with an epoch-checked move on the host's attested stop, with no
+  fence wait.** The drain is a host setting, kept with the host's narrowing in the template store
+  (any admin sets it; only an admin named in the settings clears it, since a drain only takes
+  capacity away). For each build it can move, the control plane lists it in the draining host's
+  wanted state; the host agent asks the worker to drain over its control socket, stops it, checks
+  that the process exited cleanly and its cgroups are empty, and reports the release. The control
+  plane checks every condition again and moves the record to the target at the next epoch in one
+  script, refused while any relay holds a live session. One step, with no intermediate mark: a mark
+  followed by a later move would leave a window for an attach through a relay that does not read
+  it. The worker's drained answer means its pool was closed and the shared root synced with storage
+  healthy; storage in doubt during the drain is a fence (exit 76), never a drained answer. Only a
+  drain releases ownership; idle stops, displacement and preemption keep it.
+- **A drain never stops a worker it cannot move.** A build with no target, on a host whose agent or
+  shared root cannot drain, or one no relay of this release has epoch-checked yet, is held running
+  with its reason, shown in the operator view. Stopping it would make its sandboxes unavailable
+  until someone acts.
+- **The relay does not change.** The worker refuses new work once asked, and the mint, the create
+  and the activation answer `503 host_unavailable` with `draining: true` from the first wanted
+  answer that lists the build, so no new token points at the draining worker. A per-Exec relay flag
+  would need the drain state on the Exec path and would still race an Exec already forwarded; the
+  pool's lock is the one place where "admitted before the drain or refused after" is decidable.
+- **A drained lease ends `host_drained`, and its notice says every file is kept,** only after the
+  guest's sync and the host's fsync both returned; one whose sync did not return is left open and
+  ends `host_moved`, whose notice promises only the last end.
+- **The host watches for a stopped shared worker and cuts under it, so the v0.14 known limit is
+  closed.** A host-namespace loop that never touches the mount kills a shared worker that stays
+  stopped (`SIGSTOP`, a debugger, a frozen cgroup) for 10 s by default, with its VMs, and cuts the
+  shared mount in the worker fence's order. Its bound is the setting plus twice its heartbeat's
+  5 s window, 20 s by default, and joins the takeover wait as the larger of it and the fence's flush
+  bound, not a sum: no number changes (336 s default, 220 s target, 195 s with the frame). A shared
+  host whose agent does not report the bound, with a fresh heartbeat, keeps failover off for the
+  whole deployment. A legitimate trace of a shared worker (a debugger, a core dump, a checkpoint)
+  is killed after the bound, and a false stop cuts the mount for every shared worker on the host.
+
+**One replica per template store.** The template store has one writer, so a deployment with it runs
+one control-plane replica (its Deployment recreates the pod rather than rolling it), and the drain
+is decided there. A second replica would first need a store all replicas share, and it would then
+meet this: the draining 503 comes from each replica's own memory, and a replica that has not heard the draining host's inventory sets no drain state (it cannot
+tell a release from a hold without the host's view and its drain failures), so its mints rely on
+the worker's `worker_stopping:` refusal and the client's re-mint until the move lands. A
+control-plane restart forgets a host's drain failures (each failed build is listed again, and the
+agent re-sends its failure) and counts the move's due time again from its own first release.
+
+What remains: the two-host live run of a drain is deferred to the failover release gate, with the
+crash acceptance; the default template stays on its hosts until it is copied builds. Status stays
+Proposed.
+
 ## Consequences
 
 - Users keep their sandboxes and files across host maintenance and crashes. A crash costs minutes
@@ -129,7 +181,9 @@ drain. Status stays Proposed.
   relay and the control plane. Its kernel could keep writing back dirty pages after a `syncfs` that
   timed out, and a host that froze and thawed into that partition self-fenced only after the thaw,
   past the move. Plan 4b closes both (the amendment above, spec §6.4), leaving the narrowed
-  in-flight residual and the worker-only freeze.
+  in-flight residual and the worker-only freeze, which plan 4c's watch closes.
+- A drain moves only builds another host already holds; one with no target, and every
+  static-token worker, stays on the drained host and keeps running.
 - The relay must be upgraded before the control plane's failover is turned on: only a relay with
   the 60 s live-lost drop makes a lapsed live marker mean the old worker stopped. Its live writes
   mark the ownership record, and a build without the mark does not move (`relay_too_old`). That

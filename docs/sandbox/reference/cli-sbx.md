@@ -541,6 +541,27 @@ admins only:
                                                  lapse by itself (each
                                                  change prints old -> new, and fails if the value
                                                  changed between its read and its write)
+  mocactl sbx admin failover [--host H] [--json] crash takeover and drains, as the sweep would
+                                                 decide now on the answering replica: per host its
+                                                 last report, shared root, whether it is lost, its
+                                                 fence terms (missing ones named), its drain and
+                                                 the builds it owns; per build its owner and epoch,
+                                                 its state (owned, orphaned, stuck, draining, held,
+                                                 malformed, undecided), the wait left and why.
+                                                 --host: that host and its builds only (admins
+                                                 only; a read, changes nothing)
+  mocactl sbx admin drain HOST [--grace S] [--reason TEXT] [--json]
+                                                 drain HOST for maintenance: no new build is placed
+                                                 there, and each build it owns moves to another
+                                                 host as soon as one can take it (a build none can
+                                                 take keeps running there; admin failover says
+                                                 why). --grace: how long a draining worker lets
+                                                 the commands in flight finish, 0 to 3600 s
+                                                 (default 300; a worker already asked keeps its
+                                                 first grace). --reason: the operator's words,
+                                                 kept with the drain. Any admin
+  mocactl sbx admin undrain HOST [--json]        HOST takes new builds again (builds already moved
+                                                 stay); an admin named in the settings only
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with

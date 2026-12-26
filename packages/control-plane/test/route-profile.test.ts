@@ -55,6 +55,8 @@ const SHARED = [
   'GET /v1/policy',
   // Effective settings spec: an admin's read of the settings.
   'GET /v1/admin/settings',
+  // Host failover plan 4c D10: the operator view of crash takeover and the drain.
+  'GET /v1/admin/failover',
   'PUT /v1/policy',
   // #1206: the policy write's dry run.
   'POST /v1/policy/dry-run',
@@ -80,6 +82,9 @@ const SHARED = [
   'GET /v1/hosts',
   'PUT /v1/hosts/{host}/limits',
   'DELETE /v1/hosts/{host}/limits',
+  // The maintenance drain (plan 4c).
+  'PUT /v1/hosts/{host}/drain',
+  'DELETE /v1/hosts/{host}/drain',
   // The egress proxy's events into sandboxes' logs.
   'POST /v1/hosts/{host}/egress',
 ];

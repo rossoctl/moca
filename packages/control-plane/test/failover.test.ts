@@ -1,13 +1,16 @@
 import { nextTurn, until } from '@moca/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { MemoryBuildOwners, type BuildOwner } from '../src/build-owner.js';
+import { LIVE_V, MemoryBuildOwners, type BuildOwner } from '../src/build-owner.js';
 import {
+  DRAIN_HOLDS,
+  drainDecisions,
   FAILOVER_SWEEP_MS,
   FailoverMemory,
   HOST_SILENT_S,
   orphanDecisions,
   startFailoverSweep,
   sweepFailover,
+  targetOf,
   type HostLive,
 } from '../src/failover.js';
 import {
@@ -16,7 +19,7 @@ import {
   type HostRecord,
   type SharedRoot,
 } from '../src/host-fence.js';
-import { HostRegistry, type HostState } from '../src/host-handlers.js';
+import { HostRegistry, workerIdOf, type HostState } from '../src/host-handlers.js';
 import {
   TEMPLATE_DOC_SCHEMA,
   type TemplateBuild,
@@ -26,7 +29,7 @@ import { makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 const BUILD = `sha256:${'a'.repeat(64)}`;
 const NOW_S = NOW_MS / 1000;
-/** The defaults give T_fence = max(300 + 6, 40 + 30 + 60 + 60) + 30 = 336 s. */
+/** The defaults give T_fence = max(300 + 6, 40 + 30 + 60 + max(60, 20)) + 30 = 336 s. */
 const FENCE: Required<FenceReport> = {
   sessionTimeoutS: 60,
   sessionAutocloseS: 300,
@@ -36,6 +39,7 @@ const FENCE: Required<FenceReport> = {
   detectS: 40,
   flushS: 60,
   freezeS: 6,
+  stopWatchS: 20,
 };
 const FENCE_MS = 336_000;
 const LIVE_S = 90;
@@ -103,6 +107,7 @@ function input(
     live?: Record<string, HostLive>;
     nowMs?: number;
     startedMs?: number;
+    draining?: string[];
   } = {},
 ) {
   // The owner's relay has the live-lost drop (relayCurrent): liveV 2, its liveVAt the record's liveAt.
@@ -125,6 +130,7 @@ function input(
     marginS: 30,
     // A sweep running for an hour: past its start-up grace.
     startedMs: over.startedMs ?? NOW_MS - 3_600_000,
+    draining: new Set(over.draining ?? []),
   };
 }
 
@@ -157,6 +163,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
       detectS: 0,
       flushS: 0,
       freezeS: 0,
+      stopWatchS: 0,
     };
     const records = { 'host-a': shared(NOW_S - 61, zero), 'host-b': shared(NOW_S, zero) };
     expect(orphanDecisions({ ...input({ records }), marginS: 0 })).toEqual([
@@ -380,6 +387,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
         const orphanAt = NOW_MS - 10 * FENCE_MS;
         for (const [reason, fence] of [
           ['incomplete', { ...FENCE, freezeS: undefined }],
+          ['incomplete', { ...FENCE, stopWatchS: undefined }],
           ['blocklist_off', { ...FENCE, blocklistOnTimeout: false }],
         ] as const) {
           const records = {
@@ -649,6 +657,45 @@ describe('orphanDecisions (host failover §6.4)', () => {
       ).toBe('host-c');
     });
 
+    it('a draining host is never the target (plan 4c D2); another holder takes the build', () => {
+      expect(why({ draining: ['host-b'] })).toBe('no_failover_target');
+      // host-b would win the tie (fewer running); draining, host-c is picked.
+      const copies = { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S } };
+      const over = {
+        docs: [docOf({ copies })],
+        records: records('host-b', 'host-c'),
+        live: { 'host-b': view(), 'host-c': view({ running: 3 }) },
+      };
+      expect(target(over)).toBe('host-b');
+      expect(target({ ...over, draining: ['host-b'] })).toBe('host-c');
+      // The exported rule itself, as drainDecisions and the release call it.
+      const i = input({ ...over, draining: ['host-b'] });
+      expect(
+        targetOf(
+          BUILD,
+          'host-a',
+          i.docs,
+          i.live,
+          i.hosts.records,
+          NOW_MS,
+          HOST_SILENT_S,
+          i.draining,
+        ),
+      ).toEqual({ to: 'host-c' });
+      expect(
+        targetOf(
+          BUILD,
+          'host-a',
+          i.docs,
+          i.live,
+          i.hosts.records,
+          NOW_MS,
+          HOST_SILENT_S,
+          new Set(['host-b', 'host-c']),
+        ),
+      ).toEqual({ stuck: 'no_failover_target' });
+    });
+
     it('ties go to the fewest workers running, then the host id', () => {
       const copies = { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S }, 'host-d': { at: NOW_S } };
       const docs = [docOf({ copies })];
@@ -859,8 +906,8 @@ describe('the failover sweep', () => {
     await s.owners.markOrphan(BUILD, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
     const { d, clock, inventoryB } = plane(s);
     await inventoryB();
-    const move = s.owners.move.bind(s.owners);
-    s.owners.move = async (...a) => {
+    const move = s.owners.moveMany.bind(s.owners);
+    s.owners.moveMany = async (...a) => {
       await s.owners.live(BUILD, 'host-a', 0, clock.ms);
       return move(...a);
     };
@@ -870,6 +917,56 @@ describe('the failover sweep', () => {
     expect(lines()).toContain(
       `failover: build ${BUILD} not moved: its orphan mark was cleared since it was read; the wait starts again`,
     );
+  });
+
+  it('moves the two builds of one worker in one step, or neither (final review I1)', async () => {
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    const twin = async (raceOther: boolean) => {
+      const s = stores();
+      const a = s.docs[0]!;
+      s.docs = [
+        {
+          ...a,
+          builds: [
+            a.builds[0]!,
+            { ...a.builds[0]!, buildId: OTHER, copies: { 'host-b': { at: NOW_S } } },
+          ],
+        },
+      ];
+      await crashed(s);
+      await s.owners.ensure(OTHER, 'host-a');
+      await s.owners.live(OTHER, 'host-a', 0, NOW_MS - 3_600_000);
+      await s.owners.clearLive(OTHER, 'host-a', 0);
+      for (const id of [BUILD, OTHER])
+        await s.owners.markOrphan(id, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
+      const { d, hosts } = plane(s);
+      hosts.set('host-b', hostState(NOW_S, { [BUILD]: 't1', [OTHER]: 't1' }));
+      await s.fence.put('host-b', shared(NOW_S));
+      if (raceOther) {
+        // OTHER re-attached and detached cleanly after the read: its orphanAt is gone.
+        const moveMany = s.owners.moveMany.bind(s.owners);
+        s.owners.moveMany = async (...m) => {
+          await s.owners.live(OTHER, 'host-a', 0, NOW_MS);
+          await s.owners.clearLive(OTHER, 'host-a', 0);
+          return moveMany(...m);
+        };
+      }
+      await sweepFailover(d);
+      return { s, d };
+    };
+    {
+      const { s, d } = await twin(false);
+      expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
+      expect(await s.owners.get(OTHER)).toEqual({ host: 'host-b', epoch: 1 });
+      expect(audits(d).map((l) => l.buildId)).toEqual([BUILD, OTHER]);
+    }
+    {
+      const { s, d } = await twin(true);
+      expect((await s.owners.get(BUILD))!.host).toBe('host-a');
+      expect((await s.owners.get(OTHER))!.host).toBe('host-a');
+      expect(audits(d)).toEqual([]);
+      expect(d.failover!.state(BUILD)).toBeUndefined();
+    }
   });
 
   it("a won move refuses the old owner's live write (stale)", async () => {
@@ -1070,8 +1167,8 @@ describe('the failover sweep', () => {
     await s.owners.markOrphan(BUILD, 0, NOW_MS - FENCE_MS, LIVE_S * 1000);
     const { d, clock, inventoryB } = plane(s);
     await inventoryB();
-    const move = s.owners.move.bind(s.owners);
-    s.owners.move = async (...a) => {
+    const move = s.owners.moveMany.bind(s.owners);
+    s.owners.moveMany = async (...a) => {
       // The tick's snapshot is already read: the owner's worker re-attaches, serves, detaches cleanly.
       await s.owners.live(BUILD, 'host-a', 0, clock.ms);
       await s.owners.clearLive(BUILD, 'host-a', 0);
@@ -1090,7 +1187,7 @@ describe('the failover sweep', () => {
       lines().filter((l) => l.includes('not moved: its orphan mark was cleared since it was read')),
     ).toHaveLength(1);
     // The next tick marks it anew: the wait runs from now, not from the first detach.
-    s.owners.move = move;
+    s.owners.moveMany = move;
     clock.ms = NOW_MS + 15_000;
     await inventoryB();
     await sweepFailover(d);
@@ -1195,6 +1292,24 @@ describe('the failover sweep', () => {
     );
   });
 
+  it("a draining target in the host registry is passed over: the sweep reads the registry's drains", async () => {
+    const s = stores();
+    await crashed(s);
+    const { d, clock, hosts, inventoryB } = plane(s);
+    hosts.setDrain('host-b', { graceSeconds: 300, by: 'github:1', since: NOW_S });
+    await inventoryB();
+    await sweepFailover(d);
+    clock.ms = NOW_MS + FENCE_MS;
+    await inventoryB();
+    await sweepFailover(d);
+    expect((await s.owners.get(BUILD))!.host).toBe('host-a');
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'stuck', reason: 'no_failover_target' });
+    // Undrained, it is the target again.
+    hosts.setDrain('host-b', undefined);
+    await sweepFailover(d);
+    expect(await s.owners.get(BUILD)).toEqual({ host: 'host-b', epoch: 1 });
+  });
+
   it('a build with no live write from a relay at this release is marked and stuck relay_too_old; it never moves', async () => {
     const s = stores();
     await s.owners.ensure(BUILD, 'host-a');
@@ -1296,5 +1411,638 @@ describe('the failover sweep', () => {
     vi.advanceTimersByTime(FAILOVER_SWEEP_MS);
     await nextTurn();
     expect(calls).toBe(2);
+  });
+});
+
+describe('orphanDecisions: one worker, two builds (final review I1)', () => {
+  // BUILD and OTHER, one template, one worker (t1_b1), both owned by the silent host-a and marked.
+  const OTHER = `sha256:${'e'.repeat(64)}`;
+  const orphanAt = NOW_MS - FENCE_MS;
+  const both = { [BUILD]: 't1', [OTHER]: 't1' };
+  type Copies = TemplateBuild['copies'];
+  function twins(
+    o: {
+      copiesA?: Copies;
+      copiesB?: Copies;
+      live?: Record<string, HostLive>;
+      other?: Partial<BuildOwner>;
+    } = {},
+  ) {
+    const base = input({
+      owner: { orphanAt },
+      records: { 'host-a': shared(NOW_S - 400), 'host-b': shared(NOW_S), 'host-c': shared(NOW_S) },
+      live: o.live ?? {
+        'host-b': view({ holds: both }),
+        'host-c': view({ holds: both, running: 3 }),
+      },
+    });
+    const a = docOf({ copies: o.copiesA ?? { 'host-b': { at: NOW_S }, 'host-c': { at: NOW_S } } });
+    base.docs = [
+      {
+        ...a,
+        builds: [
+          a.builds[0]!,
+          { ...a.builds[0]!, buildId: OTHER, copies: o.copiesB ?? { 'host-c': { at: NOW_S } } },
+        ],
+      },
+    ];
+    base.owners.set(OTHER, { host: 'host-a', epoch: 4, liveV: 2, orphanAt, ...o.other });
+    return orphanDecisions(base);
+  }
+  const at = { at: NOW_S };
+
+  it('moves both to a host that has both, not to the best host for one of them', () => {
+    // host-b runs nothing and has BUILD's copy, but not OTHER's: both go to host-c.
+    expect(twins()).toEqual([
+      { kind: 'move', buildId: BUILD, epoch: 0, to: 'host-c', orphanAt },
+      { kind: 'move', buildId: OTHER, epoch: 4, to: 'host-c', orphanAt },
+    ]);
+  });
+
+  it('holds both stuck when no host has both (no_failover_target)', () => {
+    expect(twins({ copiesA: { 'host-b': at }, copiesB: { 'host-c': at } })).toEqual([
+      { kind: 'stuck', buildId: BUILD, reason: 'no_failover_target' },
+      { kind: 'stuck', buildId: OTHER, reason: 'no_failover_target' },
+    ]);
+  });
+
+  it("moves neither while one's own T_fence wait is not over: both wait for the later one", () => {
+    const later = orphanAt + 5_000;
+    expect(twins({ other: { orphanAt: later } })).toEqual([
+      { kind: 'wait', buildId: BUILD, until: later + FENCE_MS },
+      { kind: 'wait', buildId: OTHER, until: later + FENCE_MS },
+    ]);
+    // Just marked this tick (no orphanAt yet): the same.
+    expect(twins({ other: { orphanAt: undefined } }).filter((d) => d.kind !== 'mark')).toEqual([
+      { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+      { kind: 'wait', buildId: OTHER, until: NOW_MS + FENCE_MS },
+    ]);
+  });
+
+  it('moves neither while the other is stuck (its reason for both), or not orphaned at all', () => {
+    expect(twins({ other: { liveV: undefined } })).toEqual([
+      { kind: 'stuck', buildId: BUILD, reason: 'relay_too_old' },
+      { kind: 'stuck', buildId: OTHER, reason: 'relay_too_old' },
+    ]);
+    // OTHER's marker is fresh: its worker, which BUILD's is, may still be attached.
+    expect(
+      twins({
+        other: { orphanAt: undefined, liveAt: NOW_MS - 1, liveVAt: NOW_MS - 1, liveEpoch: 4 },
+      }),
+    ).toEqual([{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }]);
+  });
+});
+
+describe('drainDecisions: release or hold, per build (plan 4c D3)', () => {
+  /** host-a drains BUILD, which it owns at epoch 3 and holds; host-b is fresh and holds a copy. */
+  const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
+  type Over = {
+    owner?: Partial<BuildOwner> | null;
+    records?: Record<string, HostRecord>;
+    live?: Record<string, HostLive>;
+    docs?: TemplateDoc[];
+    draining?: string[];
+    failover?: boolean;
+    workerTokens?: boolean;
+    drainCapable?: boolean;
+    drainFailed?: Record<string, { reason: string }>;
+  };
+  /** The build's epoch-fenced worker id: the one its handle names (workerIdOf). */
+  const HANDLE = `b-${'1'.repeat(26)}`;
+  const FENCED = workerIdOf('t1', HANDLE);
+  const fenced = (over: Partial<TemplateBuild> = {}) => docOf({ worker: FENCED, ...over });
+  function dIn(over: Over = {}) {
+    // A relay of this release made the build's last live write (relayCurrent), its session gone.
+    const owner =
+      over.owner === null
+        ? undefined
+        : { host: 'host-a', epoch: 3, liveV: LIVE_V, liveVAt: NOW_MS - 60_000, ...over.owner };
+    return {
+      host: 'host-a',
+      drain: DRAIN,
+      owners: new Map<string, BuildOwner>(owner ? [[BUILD, owner]] : []),
+      hosts: {
+        records: new Map(
+          // host-a's persisted record a second older than its view: the view is the newer report.
+          Object.entries(over.records ?? { 'host-a': shared(NOW_S - 1), 'host-b': shared(NOW_S) }),
+        ),
+        malformed: [],
+      },
+      docs: over.docs ?? [fenced()],
+      live: new Map(Object.entries(over.live ?? { 'host-a': view(), 'host-b': view() })),
+      draining: new Set(over.draining ?? ['host-a']),
+      drainFailed: over.drainFailed ?? {},
+      nowMs: NOW_MS,
+      silentS: HOST_SILENT_S,
+      failover: over.failover ?? true,
+      workerTokens: over.workerTokens ?? true,
+      drainCapable: over.drainCapable ?? true,
+    };
+  }
+  const holdOf = (over: Over) => {
+    const ds = drainDecisions(dIn(over));
+    expect(ds).toHaveLength(1);
+    return ds[0]!.kind === 'hold' ? ds[0]!.reason : ds[0]!.kind;
+  };
+  const STALE: SharedRoot = { state: 'stale', since: NOW_S - 5 };
+
+  it('releases a build the draining host owns and holds, to the target, with its epoch and the grace', () => {
+    expect(drainDecisions(dIn())).toEqual([
+      {
+        kind: 'release',
+        buildId: BUILD,
+        worker: FENCED,
+        epoch: 3,
+        to: 'host-b',
+        graceS: 120,
+        since: NOW_S - 10,
+      },
+    ]);
+  });
+
+  it('names the first failing condition, in order (each row also breaks every later one)', () => {
+    const noTarget = { 'host-a': view({ sharedRoot: STALE }) };
+    const failed = { [BUILD]: { reason: 'cgroup_left' } };
+    const unfenced = [docOf({ worker: 'sbx_t1_3d3e705ff379' })];
+    const rows: [Over, (typeof DRAIN_HOLDS)[number]][] = [
+      [
+        {
+          failover: false,
+          workerTokens: false,
+          docs: unfenced,
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'failover_off',
+      ],
+      [
+        {
+          workerTokens: false,
+          docs: unfenced,
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'worker_tokens_off',
+      ],
+      [
+        {
+          docs: unfenced,
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'static_worker',
+      ],
+      [
+        {
+          owner: { liveV: undefined },
+          drainFailed: failed,
+          drainCapable: false,
+          live: { 'host-a': view({ shared: false }) },
+        },
+        'relay_unchecked',
+      ],
+      [
+        { drainFailed: failed, drainCapable: false, live: { 'host-a': view({ shared: false }) } },
+        'drain_failed',
+      ],
+      [
+        { drainCapable: false, live: { 'host-a': view({ shared: false, sharedRoot: STALE }) } },
+        'not_shared',
+      ],
+      [{ drainCapable: false, live: noTarget }, 'agent_too_old'],
+      [{ live: noTarget }, 'shared_root_not_ok'],
+      [{ live: { 'host-a': view() } }, 'no_failover_target'],
+      [
+        {
+          records: { 'host-a': shared(NOW_S - 1), 'host-b': shared(NOW_S - 1) },
+          live: {
+            'host-a': view(),
+            'host-b': view({ sharedRoot: { state: 'recovering', since: NOW_S } }),
+          },
+        },
+        'target_shared_root_not_ok',
+      ],
+    ];
+    for (const [over, reason] of rows) expect(holdOf(over)).toBe(reason);
+    // worker_shared and no_common_target are judged after every build's own decision (below).
+    expect(
+      [...new Set(rows.map(([, r]) => r)), 'worker_shared', 'no_common_target'].sort(),
+    ).toEqual([...DRAIN_HOLDS].sort());
+  });
+
+  it('holds a build whose worker is not the one its handle names: no epoch fences it (static_worker)', () => {
+    // A worker registered with tokens off (sbx_<template>_<digest12>), an operator-installed one on
+    // static relay tokens, a build with no handle: the relay would not refuse the old host's attach.
+    for (const b of [{ worker: 'sbx_t1_3d3e705ff379' }, { worker: 't1_b1' }, { handle: undefined }])
+      expect(holdOf({ docs: [fenced(b)] })).toBe('static_worker');
+    expect(holdOf({ docs: [fenced()] })).toBe('release');
+  });
+
+  it('holds a build no relay epoch-checked since its record was made or moved (relay_unchecked)', () => {
+    // An operator-installed worker on a static relay token, named from its handle: the relay admits
+    // it by that token alone, and writes no liveV mark.
+    expect(holdOf({ owner: { liveV: undefined, liveVAt: undefined } })).toBe('relay_unchecked');
+    // An older relay's mark, or an older relay's liveAt written after this release's mark.
+    expect(holdOf({ owner: { liveV: 1 } })).toBe('relay_unchecked');
+    expect(holdOf({ owner: { liveAt: NOW_MS - 1000 } })).toBe('relay_unchecked');
+    expect(holdOf({ owner: {} })).toBe('release');
+  });
+
+  it("holds a build the agent failed to drain, with the agent's reason, until the drain is set again", () => {
+    const ds = drainDecisions(
+      dIn({ drainFailed: { [BUILD]: { reason: 'unit_failed: exit-code/76' } } }),
+    );
+    expect(ds).toEqual([
+      { kind: 'hold', buildId: BUILD, reason: 'drain_failed', detail: 'unit_failed: exit-code/76' },
+    ]);
+    // Another build's failure holds nothing here.
+    expect(holdOf({ drainFailed: { 'sha256:other': { reason: 'no_answer' } } })).toBe('release');
+  });
+
+  it('holds every release whose worker another build carries that is not released too (worker_shared)', () => {
+    // Two builds of t1 whose handles agree in the 12 hex characters a worker id keeps: one worker.
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    const twin = (over: Partial<TemplateBuild>) => ({
+      ...fenced().builds[0]!,
+      handle: `b-${'1'.repeat(12)}${'2'.repeat(14)}`,
+      buildId: OTHER,
+      ...over,
+    });
+    const docs = (over: Partial<TemplateBuild>) => [
+      { ...fenced(), builds: [fenced().builds[0]!, twin(over)] },
+    ];
+    const mark = { liveV: LIVE_V, liveVAt: NOW_MS - 60_000 };
+    const owners = (b: BuildOwner) =>
+      new Map([
+        [BUILD, { host: 'host-a', epoch: 3, ...mark }],
+        [OTHER, { ...mark, ...b }],
+      ]);
+    const holdsBoth = view({ holds: { [BUILD]: 't1', [OTHER]: 't1' } });
+    const run = (o: Over, other: BuildOwner) => {
+      const i = dIn({ live: { 'host-a': holdsBoth, 'host-b': holdsBoth }, ...o });
+      i.owners = owners(other);
+      return drainDecisions(i).map((d) => [d.buildId, d.kind === 'hold' ? d.reason : d.kind]);
+    };
+    // Both released: the worker goes with both.
+    expect(run({ docs: docs({}) }, { host: 'host-a', epoch: 1 })).toEqual([
+      [BUILD, 'release'],
+      [OTHER, 'release'],
+    ]);
+    // The twin is held (its own drain failed): the release becomes a hold.
+    expect(
+      run(
+        { docs: docs({}), drainFailed: { [OTHER]: { reason: 'no_answer' } } },
+        { host: 'host-a', epoch: 1 },
+      ),
+    ).toEqual([
+      [BUILD, 'worker_shared'],
+      [OTHER, 'drain_failed'],
+    ]);
+    // The twin is owned by another host, or retired (not judged at all): held too.
+    expect(run({ docs: docs({}) }, { host: 'host-b', epoch: 1 })).toEqual([
+      [BUILD, 'worker_shared'],
+    ]);
+    expect(run({ docs: docs({ status: 'retired' }) }, { host: 'host-a', epoch: 1 })).toEqual([
+      [BUILD, 'worker_shared'],
+    ]);
+  });
+
+  it('releases the builds one worker carries to one target they all have, or holds them all (no_common_target)', () => {
+    // Final review C1: the report releases a worker's builds as one unit, so to one host.
+    const OTHER = `sha256:${'e'.repeat(64)}`;
+    const twin = (copies: TemplateBuild['copies']) => ({
+      ...fenced().builds[0]!,
+      handle: `b-${'1'.repeat(12)}${'2'.repeat(14)}`,
+      buildId: OTHER,
+      copies,
+    });
+    const both = { [BUILD]: 't1', [OTHER]: 't1' };
+    const mark = { liveV: LIVE_V, liveVAt: NOW_MS - 60_000 };
+    const run = (
+      copiesA: TemplateBuild['copies'],
+      copiesB: TemplateBuild['copies'],
+      live: Record<string, HostLive>,
+    ) => {
+      const i = dIn({
+        docs: [{ ...fenced(), builds: [fenced({ copies: copiesA }).builds[0]!, twin(copiesB)] }],
+        records: { 'host-a': shared(NOW_S - 1), 'host-b': shared(NOW_S), 'host-c': shared(NOW_S) },
+        live: { 'host-a': view({ holds: both }), ...live },
+      });
+      i.owners = new Map([
+        [BUILD, { host: 'host-a', epoch: 3, ...mark }],
+        [OTHER, { host: 'host-a', epoch: 1, ...mark }],
+      ]);
+      return drainDecisions(i).map((d) => [d.buildId, d.kind === 'hold' ? d.reason : d.to]);
+    };
+    const at = { at: NOW_S };
+    // host-b is BUILD's best target (no worker running) but has no copy of OTHER: both go to host-c.
+    expect(
+      run(
+        { 'host-b': at, 'host-c': at },
+        { 'host-c': at },
+        {
+          'host-b': view({ holds: both }),
+          'host-c': view({ holds: both, running: 3 }),
+        },
+      ),
+    ).toEqual([
+      [BUILD, 'host-c'],
+      [OTHER, 'host-c'],
+    ]);
+    // Both hosts hold both: the best of them, for both.
+    expect(
+      run(
+        { 'host-b': at, 'host-c': at },
+        { 'host-b': at, 'host-c': at },
+        {
+          'host-b': view({ holds: both, running: 2 }),
+          'host-c': view({ holds: both, running: 1 }),
+        },
+      ),
+    ).toEqual([
+      [BUILD, 'host-c'],
+      [OTHER, 'host-c'],
+    ]);
+    // Each has a target, none in common: both held.
+    expect(
+      run(
+        { 'host-b': at },
+        { 'host-c': at },
+        {
+          'host-b': view({ holds: both }),
+          'host-c': view({ holds: both }),
+        },
+      ),
+    ).toEqual([
+      [BUILD, 'no_common_target'],
+      [OTHER, 'no_common_target'],
+    ]);
+  });
+
+  it("holds on any shared root of the host's but ok, by its newer report", () => {
+    for (const state of ['stale', 'unreachable', 'recovering', 'unknown'] as const)
+      expect(
+        holdOf({
+          live: { 'host-a': view({ sharedRoot: { state, since: NOW_S } }), 'host-b': view() },
+        }),
+      ).toBe('shared_root_not_ok');
+    // No sharedRoot at all (an older agent's record and view): not ok either.
+    expect(
+      holdOf({
+        records: { 'host-a': shared(NOW_S, FENCE, null), 'host-b': shared(NOW_S) },
+        live: { 'host-a': view({ sharedRoot: undefined }), 'host-b': view() },
+      }),
+    ).toBe('shared_root_not_ok');
+    // A stale record with a newer ok view is ok; an ok view older than a stale record is not.
+    expect(
+      holdOf({ records: { 'host-a': shared(NOW_S - 30, FENCE, STALE), 'host-b': shared(NOW_S) } }),
+    ).toBe('release');
+    expect(
+      holdOf({
+        records: { 'host-a': shared(NOW_S + 1, FENCE, STALE), 'host-b': shared(NOW_S) },
+      }),
+    ).toBe('shared_root_not_ok');
+  });
+
+  it('never picks a draining host, or the draining host itself, as the target', () => {
+    expect(holdOf({ draining: ['host-a', 'host-b'] })).toBe('no_failover_target');
+  });
+
+  it('lists only the builds the host owns by its record and holds', () => {
+    expect(drainDecisions(dIn({ owner: { host: 'host-b' } }))).toEqual([]);
+    expect(drainDecisions(dIn({ owner: null }))).toEqual([]);
+    expect(
+      drainDecisions(dIn({ live: { 'host-a': view({ holds: {} }), 'host-b': view() } })),
+    ).toEqual([]);
+    expect(drainDecisions(dIn({ docs: [docOf({ status: 'retired' })] }))).toEqual([]);
+    // Not host-managed (a declared build's id is no manifest hash): no ownership to release, even
+    // with a record and a holding that name it.
+    const i = dIn({ docs: [docOf({ buildId: 't1-declared' })] });
+    i.owners = new Map([['t1-declared', { host: 'host-a', epoch: 3 }]]);
+    i.live = new Map([
+      ['host-a', view({ holds: { 't1-declared': 't1' } })],
+      ['host-b', view({ holds: { 't1-declared': 't1' } })],
+    ]);
+    expect(drainDecisions(i)).toEqual([]);
+  });
+});
+
+describe("the sweep's drain state (plan 4c D7)", () => {
+  let errors: MockInstance<typeof console.error>;
+  const lines = () => errors.mock.calls.map((c) => String(c[0]));
+  beforeEach(() => {
+    errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => errors.mockRestore());
+
+  const HANDLE = `b-${'1'.repeat(26)}`;
+  const DRAIN = { graceSeconds: 120, by: 'github:admin', since: NOW_S - 10 };
+  /** max(the drain's since, its first release here: now) + grace + DRAIN_CLOSE_S (90), epoch ms. */
+  const UNTIL = (NOW_S + 120 + 90) * 1000;
+  const DRAINING = { kind: 'drain', until: UNTIL, host: 'host-a' };
+
+  /**
+   * host-a owns BUILD (its epoch-fenced worker, a relay of this release checked an attach of it,
+   * since detached), holds it and drains; host-b holds a copy. Both report now: shared, root ok,
+   * their agents able to drain. Failover and worker tokens on; the sweep past its grace unless
+   * `restarted`.
+   */
+  async function drainingPlane(o: { restarted?: boolean } = {}) {
+    const owners = new MemoryBuildOwners();
+    const fence = new MemoryHostFenceStore();
+    const docs = [docOf({ worker: workerIdOf('t1', HANDLE), handle: HANDLE })];
+    await owners.ensure(BUILD, 'host-a');
+    await owners.live(BUILD, 'host-a', 0, NOW_MS - 3_600_000);
+    await owners.clearLive(BUILD, 'host-a', 0);
+    const clock = { ms: NOW_MS };
+    const failover = new FailoverMemory();
+    failover.startedMs = o.restarted ? NOW_MS : NOW_MS - 3_600_000;
+    // A restarted process knows the drains from the hosts store before any inventory.
+    const hosts = new HostRegistry([], undefined, [['host-a', DRAIN]]);
+    const d: TestDeps = makeDeps({
+      config: { failover: true, workerTokens: true, ownerLiveS: LIVE_S, failoverMarginS: 30 },
+      buildOwners: owners,
+      hostFence: fence,
+      failover,
+      templates: { list: async () => docs, get: async () => null },
+      hosts,
+      now: () => clock.ms,
+    });
+    /** A host's inventory now, in memory and in Redis. */
+    const report = async (host: string, r: { root?: SharedRoot; drain?: boolean } = {}) => {
+      const at = Math.floor(clock.ms / 1000);
+      const st = hostState(at, { [BUILD]: 't1' });
+      hosts.set(host, {
+        ...st,
+        limits: { ...st.limits, drain: r.drain ?? true },
+        sharedRoot: r.root ?? OK,
+      });
+      await fence.put(host, shared(at, FENCE, r.root ?? OK));
+    };
+    if (!o.restarted) {
+      await report('host-a');
+      await report('host-b');
+    }
+    return { d, clock, hosts, owners, fence, report };
+  }
+
+  it('a released build gets the drain state, until its first release + grace + 90 s; a held one has none', async () => {
+    const { d, report } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    expect(lines()).toContain(
+      `failover: build ${BUILD} is being drained off host-a; due to move by 2025-09-04T15:36:50Z`,
+    );
+    // Held (its agent cannot drain): no state, so it answers as before (ruling 2).
+    await report('host-a', { drain: false });
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+  });
+
+  it('due from when this process first released it, never before the drain began; a hold forgets that', async () => {
+    const { d, clock, report } = await drainingPlane();
+    const tick = async (ms: number, drain = true) => {
+      clock.ms = ms;
+      await report('host-a', { drain });
+      await report('host-b');
+      await sweepFailover(d);
+    };
+    // Held for an hour, then released: due an hour later than the drain's since would say.
+    await tick(NOW_MS, false);
+    await tick(NOW_MS + 3_600_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 3_600_000 });
+    await tick(NOW_MS + 3_700_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 3_600_000 });
+    // Held again, then released again: due from the new release.
+    await tick(NOW_MS + 3_800_000, false);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    await tick(NOW_MS + 3_900_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 3_900_000 });
+    // A drain whose since is later than the first release (an undrain and a new drain): from since.
+    const later = { ...DRAIN, since: NOW_S + 4000 };
+    d.hosts!.setDrain('host-a', later);
+    await tick(NOW_MS + 3_950_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: (NOW_S + 4000 + 210) * 1000 });
+    // An orphan's wait in between forgets it too.
+    d.failover!.set(BUILD, { kind: 'wait', until: 1 });
+    d.hosts!.setDrain('host-a', DRAIN);
+    await tick(NOW_MS + 5_000_000);
+    expect(d.failover!.state(BUILD)).toEqual({ ...DRAINING, until: UNTIL + 5_000_000 });
+  });
+
+  it('with SH_FAILOVER off, no state', async () => {
+    const { d } = await drainingPlane();
+    d.config = { ...d.config, failover: false };
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+  });
+
+  it('an undrain clears it at the next tick; dropDrains clears it at once, for that host only', async () => {
+    const { d, hosts } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    hosts.setDrain('host-a', undefined);
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    hosts.setDrain('host-a', DRAIN);
+    await sweepFailover(d);
+    d.failover!.set('other', { kind: 'drain', until: UNTIL, host: 'host-c' });
+    d.failover!.set('waiting', { kind: 'wait', until: UNTIL });
+    d.failover!.dropDrains('host-a');
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect(d.failover!.state('other')).toEqual({ kind: 'drain', until: UNTIL, host: 'host-c' });
+    expect(d.failover!.state('waiting')).toEqual({ kind: 'wait', until: UNTIL });
+  });
+
+  it("a draining host gone silent: the crash path's wait with the full T_fence, never the drain", async () => {
+    const { d, clock, owners, report } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    // host-a stops reporting; host-b goes on.
+    clock.ms = NOW_MS + 61_000;
+    await report('host-b');
+    await sweepFailover(d);
+    expect((await owners.get(BUILD))!.orphanAt).toBe(NOW_MS + 61_000);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 61_000 + FENCE_MS });
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: NOW_MS + 61_000 + FENCE_MS });
+  });
+
+  it('a draining host this process has not heard from for HOST_SILENT_S, though another replica has: no state (its holds and drain failures here are stale)', async () => {
+    const { d, clock, fence, report } = await drainingPlane();
+    clock.ms = NOW_MS + HOST_SILENT_S * 1000 + 1;
+    // Another replica heard host-a now: its persisted record is fresh, so it is not orphaned.
+    await fence.put('host-a', shared(Math.floor(clock.ms / 1000)));
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect((await d.buildOwners!.get(BUILD))!.orphanAt).toBeUndefined();
+  });
+
+  it('a draining host that reports its root stale is held, not drained: no state while a relay holds the build live, then the wait', async () => {
+    const { d, clock, owners, report } = await drainingPlane();
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    const stale: SharedRoot = { state: 'stale', since: NOW_S };
+    expect(await owners.live(BUILD, 'host-a', 0, NOW_MS)).toBe('ok');
+    await report('host-a', { root: stale });
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    expect((await owners.get(BUILD))!.orphanAt).toBeUndefined();
+    // The marker lapses: lost by its own report, the crash path owns it.
+    clock.ms = NOW_MS + LIVE_S * 1000;
+    await report('host-a', { root: stale });
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual({ kind: 'wait', until: clock.ms + FENCE_MS });
+  });
+
+  it('a leftover orphan mark on a draining host that reports: the mark is cleared and the drain state stands throughout', async () => {
+    const { d, owners } = await drainingPlane();
+    expect(await owners.markOrphan(BUILD, 0, NOW_MS - 1000, 0)).toBe('marked');
+    d.failover!.set(BUILD, DRAINING as never);
+    const clear = owners.clearOrphan.bind(owners);
+    const during: unknown[] = [];
+    vi.spyOn(owners, 'clearOrphan').mockImplementation(async (id, e) => {
+      during.push(d.failover!.state(BUILD));
+      return clear(id, e);
+    });
+    await sweepFailover(d);
+    expect(during).toEqual([DRAINING]);
+    expect((await owners.get(BUILD))!.orphanAt).toBeUndefined();
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+  });
+
+  it('after a restart: no state before the draining host reports, the drain state from its first inventory, in the grace too', async () => {
+    const { d, report } = await drainingPlane({ restarted: true });
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toBeUndefined();
+    await report('host-a');
+    await report('host-b');
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    expect(d.failover!.settled).toBe(false);
+  });
+
+  it('past its until with no release the state stands, logged overdue once', async () => {
+    const { d, clock, report } = await drainingPlane();
+    await sweepFailover(d);
+    clock.ms = UNTIL;
+    await report('host-a');
+    await report('host-b');
+    await sweepFailover(d);
+    const overdue = (l: string) => l.includes('overdue');
+    expect(lines().filter(overdue)).toEqual([]);
+    clock.ms = UNTIL + 1;
+    await sweepFailover(d);
+    await sweepFailover(d);
+    expect(d.failover!.state(BUILD)).toEqual(DRAINING);
+    expect(lines().filter(overdue)).toEqual([
+      `failover: build ${BUILD}'s drain off host-a is overdue: due by 2025-09-04T15:36:50Z, not released`,
+    ]);
   });
 });

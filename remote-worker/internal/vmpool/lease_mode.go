@@ -95,15 +95,18 @@ func (m *Mode) UnmarshalText(b []byte) error {
 type LeaseEndReason string
 
 const (
-	LeaseEndIdle           LeaseEndReason = "idle"
-	LeaseEndMaxDuration    LeaseEndReason = "max_duration"
-	LeaseEndGraceLimit     LeaseEndReason = "grace_limit"
-	LeaseEndKeepaliveLost  LeaseEndReason = "keepalive_lost"
-	LeaseEndReset          LeaseEndReason = "reset"
-	LeaseEndModeChange     LeaseEndReason = "mode_change"
-	LeaseEndMemoryReclaim  LeaseEndReason = "memory_reclaim"
-	LeaseEndWorkerRestart  LeaseEndReason = "worker_restart"
-	LeaseEndHostMoved      LeaseEndReason = "host_moved" // open on another host, adopted here (host failover §7)
+	LeaseEndIdle          LeaseEndReason = "idle"
+	LeaseEndMaxDuration   LeaseEndReason = "max_duration"
+	LeaseEndGraceLimit    LeaseEndReason = "grace_limit"
+	LeaseEndKeepaliveLost LeaseEndReason = "keepalive_lost"
+	LeaseEndReset         LeaseEndReason = "reset"
+	LeaseEndModeChange    LeaseEndReason = "mode_change"
+	LeaseEndMemoryReclaim LeaseEndReason = "memory_reclaim"
+	LeaseEndWorkerRestart LeaseEndReason = "worker_restart"
+	LeaseEndHostMoved     LeaseEndReason = "host_moved" // open on another host, adopted here (host failover §7)
+	// LeaseEndHostDrained: a maintenance drain ended it after the guest's sync and the host's
+	// fsync both returned (host failover §6.5, drain.go), so every file is kept.
+	LeaseEndHostDrained    LeaseEndReason = "host_drained"
 	LeaseEndTeardownFailed LeaseEndReason = "teardown_failed"
 	LeaseEndAgentDead      LeaseEndReason = "agent_dead"
 	LeaseEndSandboxDeleted LeaseEndReason = "sandbox_deleted"
@@ -348,6 +351,11 @@ func (p *pool) setModeLocked(key string, m Mode, epoch uint64) (endLease, stopTr
 	}
 	if s.Known && epoch < s.Epoch {
 		return false, false, refusal(RefuseStaleMode, "SetMode for %q: epoch %d is below the stored %d", key, epoch, s.Epoch)
+	}
+	if from := s.Mode; p.maint != nil && m != ModePerExec && (!s.Known || m > from) {
+		// A maintenance drain refuses an upgrade as it refuses a lease start (drain.go); a
+		// downgrade only takes work away.
+		return false, false, refusal(RefuseDraining, drainingDetail)
 	}
 	wasLevel2 := s.Known && s.Mode == ModeLeaseProcesses
 	if !s.Known {

@@ -5,12 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HANDLERS } from '../src/handlers.js';
+import { FailoverMemory } from '../src/failover.js';
 import { HostRegistry, hostViewsOf } from '../src/host-handlers.js';
 import { INSTALLER_SUBJECT } from '../src/identity.js';
 import {
+  DRAIN_GRACE_DEFAULT_S,
   HostLimitsStore,
   limitsLifted,
   narrowLimits,
+  parseHostDrain,
   parseHostLimits,
 } from '../src/host-limits.js';
 import { MembersStore } from '../src/members.js';
@@ -63,7 +66,7 @@ function setup(
       },
     }),
     hostLimits,
-    hosts: new HostRegistry(hostLimits.all()),
+    hosts: new HostRegistry(hostLimits.all(), undefined, hostLimits.allDrains()),
     config: {
       routeProfile: 'sandbox',
       templateHosts: HOSTS,
@@ -448,5 +451,301 @@ describe('PUT/DELETE /v1/hosts/{host}/limits and GET /v1/hosts (#1210)', () => {
       value: { activeLimit: 1, autoInstall: false },
       source: 'store:hosts.json',
     });
+  });
+});
+
+describe('PUT/DELETE /v1/hosts/{host}/drain: the maintenance drain (host failover §6.5, plan 4c D1)', () => {
+  const NOW_S = Math.floor(NOW_MS / 1000);
+  const putDrain = (d: TestDeps, body: unknown, p: TokenClaims = admin, host = HOST) =>
+    HANDLERS.putHostDrain!(ctx({ principal: p, params: { host }, body }), d);
+  const delDrain = (d: TestDeps, p: TokenClaims = admin, host = HOST) =>
+    HANDLERS.deleteHostDrain!(ctx({ principal: p, params: { host } }), d);
+  const drainAudits = (d: TestDeps) =>
+    d.logLines.filter((l) => String(l.decision ?? '').startsWith('host_drain_'));
+  const hostRecords = async (d: TestDeps) =>
+    (await d.provenance!.export(['hosts'])).records.filter((r) => r.stream === 'hosts');
+  /** A wanted wake that counts its fires. */
+  const wake = (d: TestDeps) => {
+    const w = { fired: 0, fire: () => void w.fired++ };
+    d.wantedWake = w as never;
+    return w;
+  };
+
+  it('parseHostDrain: the grace defaults to 300 s, every key is known, the reason is short and plain', () => {
+    expect(DRAIN_GRACE_DEFAULT_S).toBe(300);
+    expect(parseHostDrain({})).toEqual({ drain: { graceSeconds: 300 }, problems: [] });
+    expect(parseHostDrain(undefined)).toEqual({ drain: { graceSeconds: 300 }, problems: [] });
+    expect(parseHostDrain({ graceSeconds: 0, reason: 'kernel update' })).toEqual({
+      drain: { graceSeconds: 0, reason: 'kernel update' },
+      problems: [],
+    });
+    expect(parseHostDrain({ graceSeconds: 3600, reason: 'x'.repeat(200) }).problems).toEqual([]);
+    // Counted in code points, as openapi's maxLength: 200 astral characters are 400 UTF-16 units.
+    expect(parseHostDrain({ reason: '\u{1F527}'.repeat(200) }).problems).toEqual([]);
+    expect(parseHostDrain({ reason: '\u{1F527}'.repeat(201) }).problems).not.toEqual([]);
+    for (const bad of [
+      [],
+      'drain',
+      { grace: 10 },
+      { graceSeconds: -1 },
+      { graceSeconds: 3601 },
+      { graceSeconds: 1.5 },
+      { graceSeconds: '300' },
+      { reason: '' },
+      { reason: 'x'.repeat(201) },
+      { reason: 'two\nlines' },
+      { reason: 'bell\u0007' },
+      { reason: 'del\u007f' },
+      { reason: 7 },
+    ])
+      expect(parseHostDrain(bad).problems, JSON.stringify(bad)).not.toEqual([]);
+  });
+
+  it('an admin drains: the drain is stored with who and when, recorded, audited, and wakes the held reads', async () => {
+    const d = setup();
+    const w = wake(d);
+    const r = (await putDrain(d, {})).body as Body;
+    expect(r.record).toMatch(/^sha256:/);
+    expect(r).toMatchObject({
+      id: HOST,
+      drain: { graceSeconds: 300, by: admin.sub, since: NOW_S },
+    });
+    expect(r.drain).not.toHaveProperty('reason');
+    expect(d.hostLimits!.drain(HOST)).toEqual({ graceSeconds: 300, by: admin.sub, since: NOW_S });
+    expect(d.hosts!.drain(HOST)).toEqual({ graceSeconds: 300, by: admin.sub, since: NOW_S });
+    expect(w.fired).toBe(1);
+    expect(drainAudits(d)).toEqual([
+      expect.objectContaining({ subject: admin.sub, host: HOST, decision: 'host_drain_set' }),
+    ]);
+    // GET /v1/hosts shows it; the limits are untouched.
+    expect((await list(d))[0]).toMatchObject({
+      id: HOST,
+      limits: null,
+      drain: { graceSeconds: 300, by: admin.sub, since: NOW_S },
+    });
+    const recs = await hostRecords(d);
+    expect(recs.map((x) => [x.kind, x.subject, x.body])).toEqual([
+      ['host', admin.sub, { host: HOST, drain: { graceSeconds: 300 }, before: null }],
+    ]);
+  });
+
+  it('a repeat writes nothing; a changed grace or reason is a change, and keeps when the drain began', async () => {
+    const d = setup();
+    await putDrain(d, { graceSeconds: 120, reason: 'kernel update' });
+    const w = wake(d);
+    const again = (await putDrain(d, { graceSeconds: 120, reason: 'kernel update' })).body as Body;
+    expect(again.record).toBeNull();
+    expect(w.fired).toBe(0);
+    expect(drainAudits(d)).toHaveLength(1);
+    // Later, by an admin by an API grant: a change of grace is no undrain.
+    d.now = () => NOW_MS + 60_000;
+    const changed = (await putDrain(d, { graceSeconds: 600 }, granted)).body as Body;
+    expect(changed.record).toMatch(/^sha256:/);
+    expect(changed.drain).toEqual({ graceSeconds: 600, by: granted.sub, since: NOW_S });
+    expect(w.fired).toBe(1);
+    expect((await hostRecords(d)).map((x) => x.body)).toEqual([
+      { host: HOST, drain: { graceSeconds: 120, reason: 'kernel update' }, before: null },
+      {
+        host: HOST,
+        drain: { graceSeconds: 600 },
+        before: { graceSeconds: 120, reason: 'kernel update' },
+      },
+    ]);
+  });
+
+  it('any admin drains; only an admin named in the settings undrains (Ruling 3, as lifting a narrowing)', async () => {
+    const d = setup();
+    await putDrain(d, { reason: 'disk swap' }, granted);
+    expect(d.hostLimits!.drain(HOST)).toMatchObject({ by: granted.sub, reason: 'disk swap' });
+    const w = wake(d);
+    const err = await delDrain(d, granted).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'forbidden' });
+    expect(String((err as Error).message)).toMatch(/SH_ADMIN_SUBJECTS/);
+    expect(d.hostLimits!.drain(HOST)).toBeDefined();
+    expect(d.hosts!.drain(HOST)).toBeDefined();
+    expect(w.fired).toBe(0);
+    expect(drainAudits(d).map((l) => l.decision)).toEqual(['host_drain_set']);
+    const r = (await delDrain(d, admin)).body as Body;
+    expect(r.record).toMatch(/^sha256:/);
+    expect(r.drain).toBeNull();
+    expect(d.hostLimits!.drain(HOST)).toBeUndefined();
+    expect(d.hosts!.drain(HOST)).toBeUndefined();
+    expect(w.fired).toBe(1);
+    expect(drainAudits(d)).toEqual([
+      expect.objectContaining({ decision: 'host_drain_set', subject: granted.sub }),
+      expect.objectContaining({ decision: 'host_drain_cleared', subject: admin.sub, host: HOST }),
+    ]);
+    expect((await hostRecords(d)).map((x) => x.body)).toEqual([
+      { host: HOST, drain: { graceSeconds: 300, reason: 'disk swap' }, before: null },
+      { host: HOST, drain: null, before: { graceSeconds: 300, reason: 'disk swap' } },
+    ]);
+    // Nothing left to clear: a no-op, for any admin, as for the limits.
+    expect(((await delDrain(d, granted)).body as Body).record).toBeNull();
+    expect(drainAudits(d)).toHaveLength(2);
+  });
+
+  it("an undrain drops the host's drain states at once (plan 4c D7); an edit, or a refused undrain, keeps them", async () => {
+    const d = setup();
+    const mem = new FailoverMemory();
+    d.failover = mem;
+    await putDrain(d, {}, granted);
+    const DRAINING = { kind: 'drain', until: NOW_MS + 60_000, host: HOST } as const;
+    mem.set('b1', DRAINING);
+    mem.set('b2', { ...DRAINING, host: 'kvm-2' });
+    await putDrain(d, { graceSeconds: 60 }, granted);
+    expect(mem.state('b1')).toEqual(DRAINING);
+    await delDrain(d, granted).catch(() => {});
+    expect(mem.state('b1')).toEqual(DRAINING);
+    await delDrain(d, admin);
+    expect(mem.state('b1')).toBeUndefined();
+    expect(mem.state('b2')).toEqual({ ...DRAINING, host: 'kvm-2' });
+  });
+
+  it('refuses a non-admin before its body is judged, a bad body, a host not configured; clears one left from a removed host', async () => {
+    const d = setup();
+    expect(await codeOf(() => putDrain(d, {}, alice))).toBe('forbidden');
+    expect(await codeOf(() => putDrain(d, { graceSeconds: -1 }, alice))).toBe('forbidden');
+    expect(await codeOf(() => delDrain(d, alice))).toBe('forbidden');
+    expect(await codeOf(() => putDrain(d, { graceSeconds: -1 }))).toBe('invalid_request');
+    expect(await codeOf(() => putDrain(d, { graceSecond: 10 }))).toBe('invalid_request');
+    expect(await codeOf(() => putDrain(d, {}, admin, 'kvm-9'))).toBe('not_found');
+    expect(await codeOf(() => putDrain(d, {}, admin, 'KVM-1'))).toBe('invalid_request');
+    const none = makeDeps({ config: { routeProfile: 'sandbox', templateHosts: HOSTS } });
+    expect(await codeOf(() => putDrain(none, {}))).toBe('invalid_request');
+    expect(d.hostLimits!.drain(HOST)).toBeUndefined();
+    // Drained, then the host removed from SH_TEMPLATE_HOSTS: the drain may be cleared, not set.
+    await putDrain(d, {});
+    const gone = makeDeps({
+      ...d,
+      config: { ...d.config, templateHosts: [{ id: 'kvm-2', token: 'f'.repeat(64) }] },
+    });
+    expect(await codeOf(() => putDrain(gone, { graceSeconds: 5 }))).toBe('not_found');
+    expect(((await delDrain(gone)).body as Body).record).toMatch(/^sha256:/);
+    expect(d.hostLimits!.drain(HOST)).toBeUndefined();
+  });
+
+  it('keeps a drain across a restart, beside the limits, and the host registry has it before the first inventory', async () => {
+    const d = setup();
+    await put(d, { activeLimit: 1 });
+    await putDrain(d, { graceSeconds: 60, reason: 'reboot' });
+    const after = setup({ dir: d.dir });
+    const want = { graceSeconds: 60, reason: 'reboot', by: admin.sub, since: NOW_S };
+    expect(after.hostLimits!.drain(HOST)).toEqual(want);
+    expect(after.hostLimits!.allDrains()).toEqual([[HOST, want]]);
+    expect(after.hosts!.drain(HOST)).toEqual(want);
+    expect(after.hostLimits!.get(HOST)).toMatchObject({ activeLimit: 1 });
+    // Placement's view says so once the host reports, and the narrowing still applies.
+    await inventory(after, { activeLimit: 8 });
+    expect(view(after)).toMatchObject({ draining: true, activeLimit: 1 });
+    // Clearing one keeps the other.
+    await delDrain(after);
+    expect(view(after).draining).toBe(false);
+    expect(JSON.parse(readFileSync(join(d.dir, 'hosts.json'), 'utf8'))).toEqual({
+      hosts: { [HOST]: { limits: { activeLimit: 1, by: admin.sub, since: NOW_S } } },
+    });
+    await del(after);
+    expect(JSON.parse(readFileSync(join(d.dir, 'hosts.json'), 'utf8'))).toEqual({ hosts: {} });
+  });
+
+  it('a host that is not draining is not draining in placement, and an inventory keeps the drain', async () => {
+    const d = setup();
+    await inventory(d, { activeLimit: 8 });
+    expect(view(d).draining).toBe(false);
+    await putDrain(d, {});
+    expect(view(d).draining).toBe(true);
+    await inventory(d, { activeLimit: 8 });
+    expect(view(d).draining).toBe(true);
+    expect(d.hosts!.get(HOST)!.drain).toMatchObject({ graceSeconds: 300 });
+  });
+
+  it('over the real routing path: a PUT with no body drains with the default grace; the installer bearer undrains', async () => {
+    const TOKEN = 'installer-token-0123456789abcdef0123456789abcdef'; // notsecret
+    const d = setup({ installerToken: TOKEN });
+    const server = startControlPlane(d, 0, '127.0.0.1');
+    await new Promise<void>((r) => server.once('listening', () => r()));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const call = (method: string, path: string, body?: unknown) =>
+      new Promise<{ status: number; body: Body }>((resolve, reject) => {
+        const data = body === undefined ? undefined : JSON.stringify(body);
+        const req = http.request(
+          new URL(path, base),
+          {
+            method,
+            headers: {
+              authorization: `Bearer ${TOKEN}`,
+              ...(data ? { 'content-type': 'application/json' } : {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString();
+              resolve({ status: res.statusCode ?? 0, body: text ? JSON.parse(text) : {} });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(data);
+      });
+    try {
+      const drained = await call('PUT', `/v1/hosts/${HOST}/drain`);
+      expect(drained.status).toBe(200);
+      expect(drained.body.drain).toEqual({
+        graceSeconds: 300,
+        by: INSTALLER_SUBJECT,
+        since: NOW_S,
+      });
+      const bad = await call('PUT', `/v1/hosts/${HOST}/drain`, { graceSeconds: 3601 });
+      expect([bad.status, bad.body.error]).toEqual([400, 'invalid_request']);
+      // Drained by an API-granted admin, undrained by the installer (a settings admin).
+      await delDrain(d);
+      await putDrain(d, { reason: 'reboot' }, granted);
+      const cleared = await call('DELETE', `/v1/hosts/${HOST}/drain`);
+      expect(cleared.status).toBe(200);
+      expect(cleared.body.drain).toBeNull();
+      expect(d.hostLimits!.drain(HOST)).toBeUndefined();
+    } finally {
+      server.close();
+    }
+  });
+
+  it('GET /v1/hosts lists a drain left on a host that is neither configured nor reporting', async () => {
+    const d = setup();
+    await putDrain(d, {});
+    const gone = makeDeps({
+      ...d,
+      config: { ...d.config, templateHosts: [{ id: 'kvm-2', token: 'f'.repeat(64) }] },
+    });
+    const hosts = await list(gone);
+    expect(hosts.map((h) => [h.id, h.configured, h.reportedAt, h.drain?.graceSeconds])).toEqual([
+      [HOST, false, null, 300],
+      ['kvm-2', true, null, undefined],
+    ]);
+  });
+
+  it('fails the start on a malformed drain in hosts.json, naming the file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-host-limits-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const good = { graceSeconds: 300, by: 'github:1', since: 1 };
+    for (const drain of [
+      { ...good, graceSeconds: 3601 },
+      { ...good, graceSeconds: -1 },
+      { graceSeconds: 300, since: 1 },
+      { graceSeconds: 300, by: 'github:1' },
+      { ...good, since: -1 },
+      { ...good, since: 1.5 },
+      { ...good, reason: 7 },
+      { ...good, reason: '' },
+      { ...good, extra: 1 },
+      'yes',
+    ]) {
+      writeFileSync(join(dir, 'hosts.json'), JSON.stringify({ hosts: { [HOST]: { drain } } }));
+      expect(() => new HostLimitsStore({ dir, provenance }), JSON.stringify(drain)).toThrow(
+        /hosts\.json is invalid/,
+      );
+    }
+    writeFileSync(join(dir, 'hosts.json'), JSON.stringify({ hosts: { [HOST]: { drain: good } } }));
+    expect(new HostLimitsStore({ dir, provenance }).drain(HOST)).toEqual(good);
   });
 });

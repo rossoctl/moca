@@ -1,0 +1,31 @@
+# deploy/sbx/sbx-shared-watch.service -- the stopped-worker watch (host failover §6.4, plan 4c D11):
+# a shared worker that stays stopped (SIGSTOP, a debugger, a frozen cgroup) for SBX_SHARED_STOPPED_S
+# (default 10 s) has the gate closed, its VMs and itself killed, the shared mount cut and a recovery
+# requested, by SBX_SHARED_STOPPED_S + 10 s. See deploy/sbx/shared-root.sh. Installed, enabled and
+# started by install-host.sh --host-agent when host-agent.env sets SBX_SHARED. The agent reports the
+# watch's bound (fence.stopWatchS) only while this unit is active: without it the control plane reads
+# the host's fence as incomplete, and no build moves anywhere (fail closed).
+#
+# No PrivateTmp=, ProtectHome=, ProtectSystem= or any other namespace option, on purpose: the cut must
+# reach the host's mount namespace, where the workers run, as sbx-shared-recover.service's does.
+[Unit]
+Description=SBX0 shared root: cut it under a shared worker that stays stopped
+# Never given up on: a watch that keeps failing is retried every RestartSec for as long as it fails.
+# Meanwhile its heartbeat is older than the agent's 5 s, so the agent reports no stopWatchS (failover
+# off) until one run lasts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sbx/host-agent.env
+Environment=SBX_ENV_DIR=/etc/sbx
+ExecStart=/usr/local/libexec/sbx-shared-root.sh watch
+# The loop never ends but on a signal: an exit is a failure (2, a bad setting), restarted after 5 s,
+# above the heartbeat's 5 s, so a crash loop never reads fresh. 0 is the watch finding SBX_SHARED
+# unset (the feature off): not restarted.
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1356,7 +1356,7 @@ func main() {
 	// The last start-up step that can fail: nothing after it calls log.Fatalf, so the deferred
 	// stop always runs and removes the socket file.
 	if controlPath != "" {
-		stopControl, err := serveControl(controlPath, pool.DrainIfIdle)
+		stopControl, err := serveControl(controlPath, pool.DrainIfIdle, maintDrainerFor(pool, g, lf, cfg.WorkspaceRoot, realAfter))
 		if err != nil {
 			log.Fatalf("microvm-worker: %v", err)
 		}

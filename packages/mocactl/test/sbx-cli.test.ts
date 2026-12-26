@@ -475,7 +475,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
 
     /** A mint refused 503 host_unavailable (host failover §6.4): a takeover at `until`, or stuck. */
     const lost =
-      (extra: { until?: number; stuck?: string }, retryAfter: string, error = 'host_unavailable') =>
+      (
+        extra: { until?: number; stuck?: string; draining?: boolean },
+        retryAfter: string,
+        error = 'host_unavailable',
+      ) =>
       () => ({
         status: 503,
         body: {
@@ -521,6 +525,26 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
         "sbx: the sandbox's host is unavailable, and no other host can take it over yet: the build's record shows no live write from a relay at this release since it was written (most likely an un-upgraded relay: upgrade it first); waiting 30 s for the template's worker",
         "sbx: the sandbox's host is unavailable, and no other host can take it over yet: every other host holding a verified copy reports its shared root not ok (stale, unreachable, recovering or unknown); waiting 30 s for the template's worker",
       ]);
+    });
+
+    it("waits out a drained build's 503 at the mint, saying it moves rather than that it is taken over", async () => {
+      const { home, env, io } = setup();
+      const m = minting([lost({ draining: true, until: 4102444800 }, '5'), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(k.slept).toEqual([5_000]);
+      expect(io.errs).toContain(
+        "sbx: the sandbox's host is being drained for maintenance; it moves to another host by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
+      );
     });
 
     it('gives up on host_unavailable at the same 10-minute bound', async () => {
@@ -1648,6 +1672,149 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(err).toMatchObject({ status: 409, code: 'template_not_active' });
     // 10 minutes of 30 s waits: the first try and 20 retries.
     expect(cp.calls.length).toBe(21);
+  });
+
+  /** A create refused 503 host_unavailable (host failover §6.4, §6.5): drained, or taken over. */
+  const hostUnavailable = (extra: Record<string, unknown>, retryAfter?: string) => ({
+    status: 503,
+    body: {
+      error: 'host_unavailable',
+      message: "template 'node22' build b1's host is unavailable: retry after the wait",
+      readiness: 'unavailable',
+      reason: 'host_unavailable',
+      ...extra,
+    },
+    ...(retryAfter !== undefined ? { headers: { 'retry-after': retryAfter } } : {}),
+  });
+
+  it('waits out a 503 host_unavailable at the create, sleeping each Retry-After and saying why', async () => {
+    const { home, env, io } = setup();
+    const answers = [
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ until: 900 }, '7'),
+      // No Retry-After: 30 s; 0: at least 1 s.
+      hostUnavailable({ stuck: 'no_failover_target' }),
+      hostUnavailable({ draining: true, until: 600, stuck: 'drain_overdue' }, '0'),
+    ];
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => answers[n++] ?? { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    const s = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(s.id).toBe(SBX);
+    expect(n).toBe(5);
+    expect(slept).toEqual([5_000, 7_000, 30_000, 1_000]);
+    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox'))).toEqual([
+      "sbx: the sandbox's host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z; retrying in 5 s",
+      "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:15:00Z; retrying in 7 s",
+      "sbx: the sandbox's host is unavailable, and no other host can take it over yet: no other host holds a verified copy; retrying in 30 s",
+      "sbx: the sandbox's host is being drained for maintenance; its move, due at 1970-01-01T00:10:00Z, is overdue; retrying in 1 s",
+    ]);
+  });
+
+  it("says a create's wait once while it does not change, as activate does", async () => {
+    const { home, env, io } = setup();
+    const answers = [
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ draining: true, until: 600 }, '5'),
+      hostUnavailable({ until: 900 }, '7'),
+    ];
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => answers[n++] ?? { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(slept).toEqual([5_000, 5_000, 5_000, 7_000]);
+    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox'))).toEqual([
+      "sbx: the sandbox's host is being drained for maintenance; it moves to another host by 1970-01-01T00:10:00Z; retrying in 5 s",
+      "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:15:00Z; retrying in 7 s",
+    ]);
+  });
+
+  it('gives up on host_unavailable at the create after 10 minutes, with the takeover in words', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => hostUnavailable({ until: 1000 }, '360'),
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    rt.sleep = async (ms: number) => void slept.push(ms);
+    // A sleep that moves no clock still spends the budget.
+    rt.now = () => 0;
+    const err = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    ).catch((e: unknown) => e);
+    expect(slept).toEqual([360_000, 240_000]);
+    expect(cp.calls.length).toBe(3);
+    expect(err).toMatchObject({
+      status: 503,
+      code: 'host_unavailable',
+      until: 1000,
+      message:
+        "the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:16:40Z",
+    });
+  });
+
+  it("gives up on a drained build's 503 at the create keeping draining, in the drain's words", async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => hostUnavailable({ draining: true, until: 1000 }, '360'),
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    rt.sleep = async () => {};
+    rt.now = () => 0;
+    const err = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    ).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'host_unavailable',
+      until: 1000,
+      draining: true,
+      message:
+        "the sandbox's host is being drained for maintenance; it moves to another host by 1970-01-01T00:16:40Z",
+    });
+  });
+
+  it('a Ctrl-C during a host_unavailable wait ends the create', async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => hostUnavailable({ draining: true, until: 600 }, '5'),
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const ac = new AbortController();
+    rt.sleep = async () => ac.abort();
+    rt.now = () => 0;
+    const err = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false, signal: ac.signal },
+      { template: 'node22' },
+    ).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'host_unavailable' });
+    expect(cp.calls.length).toBe(1);
   });
 
   it('does not wait on any other refusal of a create', async () => {

@@ -7,6 +7,7 @@ import { KNOWN_FRAME_TYPES } from '../src/api/frames.js';
 import { readSse, toFrame } from '../src/api/sse-parser.js';
 import { json, scriptedFetch } from './helpers/fake-fetch.js';
 import { streamOf } from './helpers/sse.js';
+import { DRAIN_HOLD, STUCK } from '../src/sbx/unavailable.js';
 
 const root = new URL('../../../', import.meta.url);
 const openapi = parse(readFileSync(new URL('docs/api/openapi.yaml', root), 'utf8')) as {
@@ -168,6 +169,11 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
       'handle',
       'status',
       'readiness',
+      // `templates activate --wait` says the takeover while it waits (host failover §6.4, §6.5).
+      'readinessReason',
+      'takeoverAt',
+      'takeoverStuck',
+      'takeoverDraining',
       'capacity',
       'heldBy',
       'shared',
@@ -297,6 +303,29 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   { method: 'delete', path: '/v1/subjects/{subject}/roles/admin' },
   // `sbx admin settings`: the effective settings (admins).
   { method: 'get', path: '/v1/admin/settings', reads: ['schema', 'version', 'policy', 'settings'] },
+  // `sbx admin failover` (host failover plan 4c D10): the operator view (admins).
+  {
+    method: 'get',
+    path: '/v1/admin/failover',
+    reads: [
+      'replica',
+      'failover',
+      'workerTokens',
+      'sweep',
+      'fence',
+      'hosts',
+      'builds',
+      'malformed',
+    ],
+  },
+  // `sbx admin drain|undrain`: the host with its drain, and the record written.
+  {
+    method: 'put',
+    path: '/v1/hosts/{host}/drain',
+    reads: ['id', 'drain', 'record'],
+    sends: ['graceSeconds', 'reason'],
+  },
+  { method: 'delete', path: '/v1/hosts/{host}/drain', reads: ['id', 'drain', 'record'] },
 ];
 
 // The fields of each Sandbox and template `mocactl sbx list` / `templates list` print.
@@ -533,6 +562,24 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     for (const f of ['rule', 'quota']) expect(Object.keys(e.properties)).toContain(f);
   });
 
+  it("host_unavailable's body holds what the waits say, and every stuck reason has words", () => {
+    const e = resolveSchema(openapi.components.schemas.Error);
+    for (const f of ['until', 'stuck', 'draining']) expect(Object.keys(e.properties)).toContain(f);
+    for (const k of e.properties.stuck.enum as string[]) expect(STUCK[k], k).toBeDefined();
+    const b = resolveSchema(openapi.components.schemas.TemplateBuild);
+    for (const k of b.properties.takeoverStuck.enum as string[]) expect(STUCK[k], k).toBeDefined();
+  });
+
+  it("every drain hold a release_refused names has words (the operator view's why)", () => {
+    const refused = openapi.paths['/v1/hosts/{host}/workers/report'].post.responses['409'].content[
+      'application/json'
+    ].schema.allOf[1].properties.reason.enum as string[];
+    // The refusals that are not holds: the release itself was not the one to make.
+    const notHolds = ['not_draining', 'host_silent', 'live', 'stale', 'missing'];
+    for (const k of refused.filter((r) => !notHolds.includes(r)))
+      expect(DRAIN_HOLD[k], k).toBeDefined();
+  });
+
   it('the policy holds the fields sbx policy prints and the dry run reads', () => {
     const p = resolveSchema(openapi.components.schemas.Policy);
     for (const f of [
@@ -563,7 +610,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 40 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 43 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -625,6 +672,9 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.grantAdmin('SUBJ', 1);
     await c.revokeAdmin('SUBJ');
     await c.getAdminSettings();
+    await c.getFailoverView('HOST');
+    await c.putHostDrain('HOST', { graceSeconds: 1 });
+    await c.deleteHostDrain('HOST');
     const seen = calls.map(
       (k) =>
         `${k.method.toLowerCase()} ${new URL(k.url).pathname
@@ -632,7 +682,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
           .replace('/TID', '/{id}')
           .replace('/BID', '/{build}')
           .replace('/TAG', '/{tag}')
-          .replace('/SUBJ', '/{subject}')}`,
+          .replace('/SUBJ', '/{subject}')
+          .replace('/HOST', '/{host}')}`,
     );
     expect(new Set(seen)).toEqual(new Set(SBX_USED.map((u) => `${u.method} ${u.path}`)));
     // A new method on SandboxApiClient must be called above and listed in SBX_USED.
@@ -680,6 +731,9 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'grantAdmin',
         'revokeAdmin',
         'getAdminSettings',
+        'getFailoverView',
+        'putHostDrain',
+        'deleteHostDrain',
       ]),
     );
   });
