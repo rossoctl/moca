@@ -156,7 +156,9 @@ MOCK
 # clock (date +%s, $MOCK_STATE/now-ds in tenths of a second) on by its argument (by 10 s with
 # $MOCK_STATE/slow-sleep: a loaded host, where a poll takes far longer than asked); with
 # $MOCK_STATE/exit-on-sleep-<id>, that worker's slice empties first (its process ended in the wait);
-# with $MOCK_STATE/kill-on-sleep, the process it names is ended (once).
+# with $MOCK_STATE/kill-on-sleep, the process it names is ended (once); each file in
+# $MOCK_STATE/request-on-sleep/ is filed (renamed) into the state directory first, as a request the
+# watch or a worker files meanwhile.
 cat >"$TMP/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$*" >>"$MOCK_LOG"
@@ -168,6 +170,7 @@ for f in "$MOCK_STATE"/exit-on-sleep-*; do
   [[ -e "$f" ]] || continue
   echo 'populated 0' >"$CG/sbx.slice/sbx-${f##*exit-on-sleep-}.slice/cgroup.events"
 done
+for f in "$MOCK_STATE"/request-on-sleep/*; do [[ ! -e "$f" ]] || /bin/mv -f "$f" "$SBX_SHARED_STATE/${f##*/}"; done
 if [[ -f "$MOCK_STATE/kill-on-sleep" ]]; then kill "$(cat "$MOCK_STATE/kill-on-sleep")" 2>/dev/null; rm -f "$MOCK_STATE/kill-on-sleep"; fi
 MOCK
 # mv: the real one; a move onto the gate (ok) first logs how many requests are still there (the
@@ -1173,6 +1176,46 @@ watch_request 999999
 sr recover || fail "recover exited $?"
 [[ "$(state)" == ok ]] || fail "a watch's cut long ended: $(state)"
 pass "recover waits up to SBX_SHARED_CUT_S for a watch's background cut (cutPid) before it detaches and mounts; one still running at the bound is stale, cut_failed"
+
+# A request that lands after step 4's break, while recover waits for another watch's cut, is read
+# again before step 5 and its cut waited for too (review 5060982367): the watch kills a slice before
+# it files its request. Here the first cut ends at the first poll as w2's request (its cut held)
+# lands; the second is alive at the bound, so the run is stale naming it, and nothing is mounted.
+setup
+pid="$(held_cut)"
+watch_request "$pid"
+mv "$MOCK_STATE/held-cut" "$MOCK_STATE/held-cut-1"
+pid2="$(held_cut)"
+mkdir -p "$MOCK_STATE/request-on-sleep"
+printf '{"worker":"w2","reason":"worker_stopped: w2 (T) for 10 s","at":2,"cutPid":%s}' "$pid2" >"$MOCK_STATE/request-on-sleep/recover-watch-w2"
+echo "$pid" >"$MOCK_STATE/kill-on-sleep"
+touch "$MOCK_STATE/slow-sleep"
+sr recover || fail "recover exited $?"
+kill "$pid" "$pid2" 2>/dev/null || true
+[[ "$(state)" == stale && "$(reason stale)" == *"pid $pid2"* ]] || fail "a cut whose request landed mid-wait was not waited for: $(state) $(reason "$(state)" 2>/dev/null)"
+! grep -q '^umount -l\|^mount ' "$MOCK_LOG" || fail "detached or mounted with the second cut running: $(cat "$MOCK_LOG")"
+[[ -f "$SBX_SHARED_STATE/recover-watch-w2" && ! -e "$SBX_SHARED_STATE/recover-w1" ]] || fail "finish dropped the request filed mid-run, or kept one seen at the start: $(ls "$SBX_SHARED_STATE")"
+pass 'recover reads the requests again before it detaches: a watch cut whose request lands after step 4 is waited for'
+
+# A request filed while the run is past its last read (here, during the probe) survives the run, and
+# the path unit fires again on it; so does one filed again under a name seen at the start (a new file:
+# the watch's mv). The requests seen at the start are removed.
+setup
+touch "$MOCK_STATE/request-during-probe"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok ]] || fail "recover: $(state) $(reason "$(state)" 2>/dev/null)"
+[[ -f "$SBX_SHARED_STATE/recover-w9" && ! -e "$SBX_SHARED_STATE/recover-w1" ]] || fail "a request filed mid-run was dropped, or one seen at the start kept: $(ls "$SBX_SHARED_STATE")"
+grep -q '"sharedRoot":"requests_kept".*recover-w9' "$TMP/out" || fail "the kept request is not said: $(cat "$TMP/out")"
+setup
+watch_request 999999
+echo 'populated 1' >"$CG/sbx.slice/sbx-w1.slice/cgroup.events"
+touch "$MOCK_STATE/stuck-w1" "$MOCK_STATE/exit-on-sleep-w1"
+mkdir -p "$MOCK_STATE/request-on-sleep"
+printf '{"worker":"w1","reason":"worker_stopped: w1 (T) for 10 s","at":3,"cutPid":999998}' >"$MOCK_STATE/request-on-sleep/recover-watch-w1"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == ok ]] || fail "recover: $(state) $(reason "$(state)" 2>/dev/null)"
+[[ "$(requests_left)" == 1 ]] && jq -e '.at == 3' "$SBX_SHARED_STATE/recover-watch-w1" >/dev/null || fail "a request filed again under a seen name was dropped: $(ls "$SBX_SHARED_STATE")"
+pass 'recover keeps a request filed during the run, even under a name it saw at the start: the path unit fires again'
 
 # watch --times: SBX_SHARED_STOPPED_S + 2 x 5, the agent's heartbeat freshness window charged twice
 # (20 at the default); a bad setting is exit 2.

@@ -39,8 +39,9 @@
 #      reads only cgroup files: a stat of a dead mount could hang this script too. A process left at
 #      the bound is `stale`, `processes_left: <units>`, and recovery stops;
 #   then wait up to SBX_SHARED_CUT_S, by the clock, for each background cut the stopped-worker watch
-#   started (a request's cutPid; see watch): one still running could cut the fresh mount, so one alive
-#   at the bound is `stale`, cut_failed;
+#   started (a request's cutPid; see watch), the requests read again on each poll and once more
+#   just before step 5: one still running could cut the fresh mount, so one alive at the bound is
+#   `stale`, cut_failed;
 #   5. detach: `umount -l` every mount of the old superblock, the latest first (jail binds, then the
 #      root): a network type, the old source and, when the root was still mounted at the cut, the old
 #      maj:min. All three, since the kernel reuses a freed anonymous number at once (Task 8: a good
@@ -66,10 +67,12 @@
 #   7. probe: write, fsync and read back $SBX_SHARED/.probe-<SBX_HOST_ID>-agent, abandoned after
 #      SBX_SHARED_PROBE_S (default 10, 0-30). A failure is `stale`, probe_failed: the fresh mount does
 #      not write. A late fsync result is never trusted (§6.7);
-#   8. write ok, last; then remove the requests seen before it (all concern the old mount: no shared
+#   8. write ok, last; then remove the requests seen at step 0 (all concern the old mount: no shared
 #      worker runs between the gate's close and its open).
-# Every way out writes its state first and then removes the requests it saw, so the path unit does
-# not fire again on them; but an ok that could not be written (its recovery marker, below) is
+# Every way out writes its state first and then removes the requests there at step 0 (each only
+# while it is the same file: inode and checksum), so the path unit does not fire again on them. One
+# filed since (a watch's request that landed after step 4b's last read, a fence during the probe)
+# is kept, and the path unit runs the recovery again; but an ok that could not be written (its recovery marker, below) is
 # `unreachable`, marker_failed, and keeps them, so the recovery runs again. On a root already `stale`, recover changes nothing but that.
 #
 # Each child that can block in D state on a dead mount (umount, mount, the provisioner's script, the
@@ -159,7 +162,7 @@ refuse() {
   echo "sbx-shared-root: $*" >&2
   if [[ -n "$GATE_ON_REFUSE" ]]; then
     local seen
-    seen="$(requests)"
+    seen="$(seen_requests)"
     set_state unreachable "bad_setting: $*" || true
     drop_seen "$seen"
   fi
@@ -283,18 +286,41 @@ ensure_marker() {
   [[ -f "$STATE/armed" && ! -L "$STATE/armed" ]]
 }
 requests() { local f; for f in "$STATE"/recover-*; do [[ ! -e "$f" ]] || printf '%s\n' "$f"; done; }
-drop_seen() { # drop_seen LIST: remove the request files LIST names (one a line)
-  local f
-  while IFS= read -r f; do [[ -z "$f" ]] || rm -f "$f"; done <<<"$1"
+# request_id FILE: FILE's inode and checksum, `<inode>:<cksum>`. A request filed again under the
+# same name (the watch's mv, a worker's second fence) is a new file, so its id differs.
+request_id() {
+  local i c
+  read -r i _ <<<"$(ls -di "$1" 2>/dev/null)" || return 1
+  read -r c _ <<<"$(cksum <"$1" 2>/dev/null)" || return 1
+  [[ -n "$i" && -n "$c" ]] || return 1
+  printf '%s:%s' "$i" "$c"
 }
-# finish STATE REASON: the outcome, then the requests seen before it are removed; kept when the
-# outcome was ok and could not be written (marker_failed), so the path unit runs the recovery again.
+# seen_requests: every request there is, `<id> <path>` a line, for drop_seen.
+seen_requests() {
+  local f id
+  while IFS= read -r f; do id="$(request_id "$f")" && printf '%s %s\n' "$id" "$f"; done < <(requests)
+}
+# drop_seen LIST: remove the requests LIST names (seen_requests' lines), each only while it is still
+# the file seen: one filed since is kept, and the path unit fires again on it.
+drop_seen() {
+  local id f
+  while read -r id f; do
+    [[ -n "$f" && "$(request_id "$f" || true)" == "$id" ]] && rm -f "$f"
+  done <<<"$1"
+  return 0
+}
+# finish STATE REASON: the outcome, then the requests this recovery saw at its start are removed. A
+# request filed since (a watch's whose cut this run may have missed, a fence during the probe) is
+# kept, and the path unit runs the recovery again. All are kept when the outcome was ok and could not
+# be written (marker_failed), so the recovery runs again.
 finish() {
-  local seen
-  seen="$(requests)"
+  local f kept=''
   set_state "$1" "$2" || return 0
-  drop_seen "$seen"
+  drop_seen "$RUN_SEEN"
+  while IFS= read -r f; do kept="$kept ${f##*/}"; done < <(requests)
+  [[ -z "$kept" ]] || log requests_kept requests "${kept# }" why 'filed during this recovery: the path unit runs it again'
 }
+RUN_SEEN=''
 
 mkdir -p "$STATE"
 
@@ -486,6 +512,8 @@ recover() {
     log skipped why 'the state lock is held (a check probing, or another recovery): the requests stay'
     return 0
   fi
+  # The requests this run handles: those there now. finish removes only these (see it).
+  RUN_SEEN="$(seen_requests)"
   s="$(current_state)"
   if [[ "$s" == stale ]]; then
     finish stale "$(jq -r '.reason // ""' "$STATE/stale" 2>/dev/null || true)"
@@ -557,20 +585,23 @@ recover() {
   # 4b. The watch's cuts (plan 4c D11): a request from sbx-shared-root.sh watch names its background
   # umount -f (cutPid). One still running could land on the fresh mount, so each is waited for, by
   # the clock, up to CUT_S; one alive at the bound is stale, cut_failed, as this run's own hung cut.
+  # The requests are read again on every pass, the last just before step 5: the watch kills a
+  # worker's slice before it starts its cut and files the request, so step 4 can see the slice empty
+  # before the request lands. One that lands after the last read is kept by finish.
   local cpids='' p alive
-  while IFS= read -r f; do
-    p="$(jq -r '.cutPid | numbers' "$f" 2>/dev/null || true)"
-    [[ "$p" =~ ^[1-9][0-9]{0,9}$ ]] && cpids="$cpids $p"
-  done < <(requests)
+  start="$(date +%s)"
+  while :; do
+    while IFS= read -r f; do
+      p="$(jq -r '.cutPid | numbers' "$f" 2>/dev/null || true)"
+      [[ "$p" =~ ^[1-9][0-9]{0,9}$ && " $cpids " != *" $p "* ]] && cpids="$cpids $p"
+    done < <(requests)
+    alive=''
+    for p in $cpids; do ! kill -0 "$p" 2>/dev/null || alive="$alive $p"; done
+    [[ -n "$alive" ]] || break
+    (($(date +%s) - start < CUT_S)) || break
+    sleep 0.2
+  done
   if [[ -n "$cpids" ]]; then
-    start="$(date +%s)"
-    while :; do
-      alive=''
-      for p in $cpids; do ! kill -0 "$p" 2>/dev/null || alive="$alive $p"; done
-      [[ -n "$alive" ]] || break
-      (($(date +%s) - start < CUT_S)) || break
-      sleep 0.2
-    done
     log cut_wait pids "${cpids# }" left "${alive# }"
     if [[ -n "$alive" ]]; then
       finish stale "cut_failed: the watch's cut (umount -f, pid${alive}) did not end within ${CUT_S}s: it could cut the fresh mount"
