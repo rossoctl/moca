@@ -33,6 +33,7 @@ import {
   hostManaged,
   INSTALL_RETRY_S,
   isPersonal,
+  keptActive,
   lastLeaseEnd,
   liveLeases,
   place,
@@ -975,7 +976,7 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
         ? null
         : orphan
           ? 'unavailable'
-          : readinessOf(b, f.nowS, f.placement, f.attached);
+          : readinessOf(b, f.nowS, f.placement, f.attached, keptActive(d).has(b.buildId));
   const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt, orphan);
   // Waiting for a start slot on its host (§6.5): present only on an `activating` build.
   const line = readiness === 'activating' ? f.queue?.byBuild.get(b.buildId) : undefined;
@@ -2909,7 +2910,13 @@ async function refuseWorkerGone(
 ): Promise<void> {
   const { doc, build } = t;
   const facts = await readinessFacts(deps);
-  const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
+  const readiness = readinessOf(
+    build,
+    facts.nowS,
+    facts.placement,
+    facts.attached,
+    keptActive(doc).has(build.buildId),
+  );
   const gone = goneOf(build, readiness, facts.placement, facts.nowS);
   if (gone) throw workerGone(doc.id, build.buildId, gone, nowS);
 }
@@ -3102,7 +3109,13 @@ async function waitForWorker(
   nowS: number,
 ): Promise<void> {
   let facts = await readinessFacts(deps);
-  let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  let now = readinessOf(
+    t.build,
+    facts.nowS,
+    facts.placement,
+    facts.attached,
+    keptActive(t.doc).has(t.build.buildId),
+  );
   // A worker asked to make room still reads active (it is attached and in `run`) until it
   // detaches: a wait, for the start that follows (unattachedBuild).
   if (t.asked && now === 'active') now = 'activating';
@@ -3183,7 +3196,13 @@ export async function requireActive(
   // as on a deployment without host agents.
   if (!hostManaged(t.build)) return;
   let facts = await readinessFacts(deps);
-  const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  const readiness = readinessOf(
+    t.build,
+    facts.nowS,
+    facts.placement,
+    facts.attached,
+    keptActive(t.doc).has(t.build.buildId),
+  );
   // A build orphaned while it waits for a takeover: 503 first, before the active shortcut, the
   // lost host's placement failure and the first-use lease (orphanRefusal, host failover §6.4).
   const lost = await orphanRefusal(deps, t.doc.id, t.build.buildId, readiness !== 'active');

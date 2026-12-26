@@ -1,5 +1,6 @@
 import type { FailoverState } from './failover.js';
 import type { Ask, PreemptInputs } from './preemption.js';
+import { inputsKey } from './replica-set.js';
 import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
@@ -339,10 +340,45 @@ export const endedWithWorker = (b: TemplateBuild): boolean =>
   (b.status === 'retired' || rejectedByAdmin(b)) && b.worker !== '';
 
 /**
+ * The builds of `doc` kept active (host failover plan 5, D5), by build id: the registered,
+ * host-managed members of each replica set (the builds with an index whose inputs, the index
+ * aside, agree: replicaSet) of a built-in or system-wide template that some tag names a member of,
+ * or that no tag names a member of a set made after it. So a set is wanted from its create (staged:
+ * running, and attached once, before its tag moves) until a tag names a newer set, and a set a tag
+ * names is wanted for as long as it does; a tag on a build with no index (the imported default
+ * before the flip) supersedes no set. A set's age is its first member's queue time, any status,
+ * so a replica added later (a larger `n`, a re-queue) does not make it newer. A personal
+ * template's builds are never kept: its owner's leases and allowance decide (none can be replicas,
+ * plan 5 Task 1).
+ */
+export function keptActive(doc: TemplateDoc): Set<string> {
+  const out = new Set<string>();
+  if (isPersonal(doc)) return out;
+  const sets = new Map<string, { at: number; members: string[] }>();
+  for (const b of doc.builds) {
+    if (b.replica === undefined) continue;
+    const inputs = inputsKey(b);
+    if (inputs === undefined) continue;
+    const at = b.queuedAtMs ?? b.createdAt * 1000;
+    const s = sets.get(inputs) ?? { at, members: [] };
+    s.at = Math.min(s.at, at);
+    if (b.status === 'registered' && hostManaged(b)) s.members.push(b.buildId);
+    sets.set(inputs, s);
+  }
+  const tagged = new Set(Object.values(doc.tags));
+  const named = [...sets.values()].filter((s) => s.members.some((id) => tagged.has(id)));
+  for (const s of sets.values())
+    if (named.includes(s) || !named.some((t) => t.at > s.at))
+      for (const id of s.members) out.add(id);
+  return out;
+}
+
+/**
  * The wanted builds in placement order (self-serve templates §7.1): two classes, system-wide
  * builds before personal ones (isPersonal), and within a class their leases' earliest start, then
- * the build id: first leased, first placed, within a class. A declared or imported build is never
- * wanted (hostManaged).
+ * the build id: first leased, first placed, within a class. A build kept active (keptActive, plan 5
+ * D5) is wanted with no lease, at `since` 0: first in its class. A declared or imported build is
+ * never wanted (hostManaged).
  */
 export function wantedBuilds(
   docs: TemplateDoc[],
@@ -350,8 +386,13 @@ export function wantedBuilds(
 ): { doc: TemplateDoc; build: TemplateBuild; since: number }[] {
   const out: { doc: TemplateDoc; build: TemplateBuild; since: number }[] = [];
   for (const doc of docs) {
+    const kept = keptActive(doc);
     for (const build of doc.builds) {
       if (build.status !== 'registered' || !hostManaged(build)) continue;
+      if (kept.has(build.buildId)) {
+        out.push({ doc, build, since: 0 });
+        continue;
+      }
       const live = liveLeases(build, nowS);
       if (live.length === 0) continue;
       out.push({ doc, build, since: Math.min(...live.map((l) => l.since ?? l.until)) });
@@ -533,6 +574,8 @@ export function place(
         if (pin !== undefined && h.id !== pin) continue;
         if (b.worker === '' || !runningBuilds.get(h.id)!.has(b.buildId) || busy.has(b.worker))
           continue;
+        // A build kept active (plan 5, D5) is wanted with no lease: never idle, so never graced.
+        if (wantedIds.has(b.buildId)) continue;
         const until = graceUntil(b, g, nowS);
         if (until === undefined || nowS >= until) continue;
         list.push({ buildId: b.buildId, worker: b.worker, cost: costMib(b), until });
@@ -790,16 +833,18 @@ function charges(
  * is not placed, or when it is placed with a worker its host can't start (Placement.failed); an
  * attached worker is `active` whatever its host said. A system-wide build unplaced but in
  * `p.waiting` (preemption is making room for it, self-serve templates §7.1) is `activating`.
+ * Wanted is a live lease, or `kept`: the build is kept active (keptActive, plan 5 D5).
  */
 export function readinessOf(
   build: TemplateBuild,
   nowS: number,
   p: Placement | null,
   attached: Map<string, number> | null,
+  kept = false,
 ): 'active' | 'activating' | 'deactivating' | 'inactive' | 'unavailable' | 'unknown' {
   if (attached === null) return 'unknown';
   const isAttached = build.worker !== '' && attached.has(build.worker);
-  const wanted = liveLeases(build, nowS).length > 0;
+  const wanted = kept || liveLeases(build, nowS).length > 0;
   if (!p || !hostManaged(build)) return isAttached ? 'active' : 'inactive';
   if (wanted) {
     if (p.waiting.has(build.buildId)) return isAttached ? 'active' : 'activating';

@@ -57,6 +57,7 @@ import {
 import {
   hostManaged,
   INSTALL_RETRY_S,
+  keptActive,
   liveLeases,
   place,
   rejectedByAdmin,
@@ -2768,6 +2769,8 @@ async function wantedAnswer(
   // The held builds this host built (claim.host): the only ones its poll heals a record for.
   const builtHere = new Set<string>();
   for (const d of docs) {
+    // Wanted with no lease (plan 5, D5): stopped here only as a leased build is.
+    const kept = keptActive(d);
     for (const b of d.builds) {
       if (!mine || mine.holds[b.buildId] === undefined || !hostManaged(b)) continue;
       if (b.claim?.host === host) builtHere.add(b.buildId);
@@ -2800,11 +2803,11 @@ async function wantedAnswer(
       }
       if (mine.refused) delete mine.refused[b.buildId];
       if (busy.has(b.worker)) continue;
-      // Stopped when no lease is left (a displaced graced worker re-checked below), or when it runs
-      // here while placement keeps it on another host (one worker id on two hosts): this host's copy
-      // stops. "Runs here" is the union placement reads: a held build marked running, or its worker
-      // in the memory report's runningWorkers.
-      if (liveLeases(b, nowS).length === 0) {
+      // Stopped when no lease is left and it is not kept active (a displaced graced worker
+      // re-checked below), or when it runs here while placement keeps it on another host (one
+      // worker id on two hosts): this host's copy stops. "Runs here" is the union placement reads:
+      // a held build marked running, or its worker in the memory report's runningWorkers.
+      if (!kept.has(b.buildId) && liveLeases(b, nowS).length === 0) {
         if (p.displaced.get(b.buildId) === host) displaced.push(entry);
         else stop.push(entry);
         continue;
@@ -2824,7 +2827,13 @@ async function wantedAnswer(
       for (const e of displaced) {
         const cur = await cat.get(e.template as string);
         const now = cur ? buildById(cur.builds, e.buildId as string) : undefined;
-        if (now && now.status === 'registered' && liveLeases(now, t).length === 0) stop.push(e);
+        if (
+          now &&
+          now.status === 'registered' &&
+          !keptActive(cur!).has(now.buildId) &&
+          liveLeases(now, t).length === 0
+        )
+          stop.push(e);
       }
     });
   }

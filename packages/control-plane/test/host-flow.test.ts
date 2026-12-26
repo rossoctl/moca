@@ -3175,4 +3175,53 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       expect(await codeOf(() => create(d))).not.toBe('host_unavailable');
     });
   });
+  describe('a replica kept active (plan 5, D5): being wanted neither blocks a drain nor runs on a draining host', () => {
+    /** The build made a replica of a system-wide template: kept active, with no lease. */
+    const keep = (d: TestDeps) =>
+      d.templates!.update!(ID, async (cur) => ({
+        ...cur!,
+        systemWide: true,
+        builds: cur!.builds.map((x) => (x.buildId === HASH ? { ...x, replica: 0 } : x)),
+      }));
+
+    it('runs with no lease, is released into `drain` (never run or stop), and runs on the target after the move', async () => {
+      const { d, owners } = await draining({ lease: false });
+      await keep(d);
+      d.hosts!.setDrain('host-1', undefined);
+      // Not draining: wanted with no lease, so in run on its owner, where an unleased build stops.
+      expect(ids((await wanted(d, 'host-1')).run)).toEqual([HASH]);
+      d.hosts!.setDrain('host-1', DRAIN);
+      const w = await wanted(d, 'host-1');
+      expect(ids(w.drain)).toEqual([HASH]);
+      expect(ids(w.run)).not.toContain(HASH);
+      expect(ids(w.stop)).not.toContain(HASH);
+      d.hosts!.get('host-1')!.running = [HASH];
+      expect((await released(d)).body).toEqual({ moved: 'host-2', ownerEpoch: 3 });
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+      expect(ids((await wanted(d, 'host-2')).run)).toEqual([HASH]);
+      const after = await wanted(d, 'host-1');
+      expect(after).not.toHaveProperty('drain');
+      expect(ids(after.run)).not.toContain(HASH);
+    });
+
+    it('held (no target): stays in run with its owner, as a leased held build', async () => {
+      const { d } = await draining({ lease: false });
+      await keep(d);
+      await sharedInventory(d, 'host-2', []);
+      const w = await wanted(d, 'host-1');
+      expect(w).not.toHaveProperty('drain');
+      expect(ids(w.run)).toEqual([HASH]);
+    });
+
+    it('the only other holder draining too: no target, held, and the other draining host is never asked to run it', async () => {
+      const { d } = await draining({ lease: false });
+      await keep(d);
+      d.hosts!.setDrain('host-2', DRAIN);
+      expect(await refusal(released(d))).toBe('no_failover_target');
+      const w1 = await wanted(d, 'host-1');
+      expect(w1).not.toHaveProperty('drain');
+      expect(ids(w1.run)).toEqual([HASH]);
+      expect(ids((await wanted(d, 'host-2')).run)).not.toContain(HASH);
+    });
+  });
 });
