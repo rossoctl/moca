@@ -200,8 +200,14 @@ const start = (d: TestDeps, body: Body, principal = admin) =>
   HANDLERS.startMigration!(ctx({ principal, body }), d);
 const undo = (d: TestDeps, worker = OLD, principal = admin) =>
   HANDLERS.undoMigration!(ctx({ principal, params: { worker } }), d);
+/** An agent's report; its `attempt` is the migration's current one unless the body names one. */
 const report = (d: TestDeps, body: Body, host = 'host-a') =>
-  HANDLERS.hostWorkerReport!(asHost(host, {}, body), d);
+  HANDLERS.hostWorkerReport!(
+    asHost(host, {}, { attempt: d.migrations?.get(body.worker)?.attempt, ...body }),
+    d,
+  );
+const cancel = (d: TestDeps, worker = OLD, principal = admin) =>
+  HANDLERS.cancelMigration!(ctx({ principal, params: { worker } }), d);
 const wanted = async (d: TestDeps, host: string) =>
   (await HANDLERS.hostWanted!(asHost(host), d)).body as Body;
 const mint = (d: TestDeps, id: string) =>
@@ -291,6 +297,7 @@ describe('POST /v1/admin/migrations: the start (plan 5, D8)', () => {
       since: NOW_S,
       by: admin.sub,
       state: 'draining',
+      attempt: 1,
     };
     expect((r.body as Body).migration).toEqual({
       ...m,
@@ -510,6 +517,8 @@ describe('the wanted `migrate` entry (plan 5, D8)', () => {
         ownerEpoch: 0,
         graceSeconds: 30,
         since: NOW_S,
+        attempt: 1,
+        state: 'draining',
         undo: false,
       },
     ]);
@@ -549,9 +558,19 @@ describe("the agent's reports (plan 5, D8)", () => {
     expect(d.logLines.filter((l) => l.decision === 'migration_done')).toHaveLength(1);
     // The 503 ended: the mint goes to the replica.
     expect((await mint(d, s.live)).status).toBe(200);
-    // The entry is off the answer; a repeat of the report is answered as taken.
-    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+    // The entry stays, `done`, until the agent acknowledges it (review M2): a repeat of the
+    // report is answered as taken (keep the files), never a 409.
+    expect((await wanted(d, 'host-a')).migrate).toEqual([
+      expect.objectContaining({ worker: OLD, state: 'done', attempt: 1, undo: false }),
+    ]);
     expect((await report(d, { event: 'migrated', worker: OLD, keys })).body).toEqual({
+      recorded: null,
+    });
+    expect((await report(d, { event: 'migrate_ack', worker: OLD })).body).toEqual({
+      recorded: 'migrate_ack',
+    });
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+    expect((await report(d, { event: 'migrate_ack', worker: OLD })).body).toEqual({
       recorded: null,
     });
     // A per-host template's records fold into `default` (ruling 2).
@@ -711,6 +730,8 @@ describe('undo (plan 5, D10)', () => {
         ownerEpoch: 0,
         graceSeconds: 60,
         since: NOW_S + 10,
+        attempt: 2,
+        state: 'undoing',
         undo: true,
         keys,
       },
@@ -722,6 +743,12 @@ describe('undo (plan 5, D10)', () => {
       (await report(d, { event: 'migrated', worker: OLD, undo: true, keys: [] })).body,
     ).toEqual({ recorded: 'migrated' });
     expect(d.migrations!.get(OLD)?.state).toBe('undone');
+    // Listed, `undone`, until acknowledged: the agent keeps the keys where they now are.
+    expect((await wanted(d, 'host-a')).migrate).toEqual([
+      expect.objectContaining({ state: 'undone', attempt: 2, undo: true }),
+    ]);
+    await report(d, { event: 'migrate_ack', worker: OLD, undo: true });
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
     for (const id of keys)
       expect(await rec(d, id)).toMatchObject({
         template: 'default',
@@ -750,5 +777,95 @@ describe('undo (plan 5, D10)', () => {
     const { d, owners } = await migrated();
     expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
     expect(await refusal(undo(d))).toBe('stale');
+  });
+});
+
+describe('the attempt, the acknowledgement and the cancel (review M2, S2, S4)', () => {
+  it('a `migrated` of a replaced attempt: 409 superseded, nothing changes', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrate_failed', worker: OLD, reason: 'vmm_differs' });
+    await start(d, { worker: OLD });
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'draining', attempt: 2 });
+    expect(
+      await refusal(report(d, { event: 'migrated', worker: OLD, attempt: 1, keys: [s.live] })),
+    ).toBe('superseded');
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'draining', attempt: 2 });
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+    // The other reports of a replaced attempt change nothing either, and are no 409.
+    for (const event of ['migrate_drained', 'migrate_failed', 'migrate_ack'])
+      expect((await report(d, { event, worker: OLD, attempt: 1, reason: 'x' })).body).toEqual({
+        recorded: null,
+      });
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'draining', attempt: 2 });
+    expect(d.migrations!.get(OLD)?.drainedAt).toBeUndefined();
+    // Without an attempt: 400.
+    await expect(
+      HANDLERS.hostWorkerReport!(
+        asHost('host-a', {}, { event: 'migrated', worker: OLD, keys: [] }),
+        d,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+
+  it('migrate_failed while `moved`: 409 moved (keep the files), the rewrite finishes', async () => {
+    const { d, w0 } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    const real = d.sandboxes!.rewriteWorker.bind(d.sandboxes!);
+    let fail = true;
+    d.sandboxes!.rewriteWorker = async (...a) => {
+      if (fail) throw Object.assign(new Error('redis'), { code: 'redis_unavailable' });
+      return real(...a);
+    };
+    await expect(report(d, { event: 'migrated', worker: OLD, keys: [s.live] })).rejects.toThrow();
+    expect(d.migrations!.get(OLD)?.state).toBe('moved');
+    expect(await refusal(report(d, { event: 'migrate_failed', worker: OLD, reason: 'late' }))).toBe(
+      'moved',
+    );
+    expect(d.migrations!.get(OLD)?.state).toBe('moved');
+    expect((await wanted(d, 'host-a')).migrate).toEqual([
+      expect.objectContaining({ state: 'moved' }),
+    ]);
+    fail = false;
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    expect((await rec(d, s.live))!.worker).toBe(w0);
+  });
+
+  it('cancel: `failed` (cancelled) while draining, the entry gone (roll back); `done` again while undoing; refused once moved or not open', async () => {
+    const { d, w0 } = await world();
+    const s = await oldSandboxes(d);
+    await expect(cancel(d)).rejects.toMatchObject({ code: 'not_found' });
+    await start(d, { worker: OLD });
+    await expect(cancel(d, OLD, alice)).rejects.toMatchObject({ code: 'forbidden' });
+    const r = await cancel(d);
+    expect((r.body as Body).migration).toMatchObject({ state: 'failed', reason: 'cancelled' });
+    expect(d.logLines.filter((l) => l.decision === 'migration_cancelled')).toHaveLength(1);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+    expect((await mint(d, s.live)).status).toBe(200);
+    expect(await refusal(cancel(d))).toBe('not_open');
+    // A `migrated` after the cancel: not_open, roll back.
+    expect(await refusal(report(d, { event: 'migrated', worker: OLD, keys: [s.live] }))).toBe(
+      'not_open',
+    );
+    // Moved: too late.
+    await start(d, { worker: OLD });
+    const real = d.sandboxes!.rewriteWorker.bind(d.sandboxes!);
+    let fail = true;
+    d.sandboxes!.rewriteWorker = async (...a) => {
+      if (fail) throw Object.assign(new Error('redis'), { code: 'redis_unavailable' });
+      return real(...a);
+    };
+    await expect(report(d, { event: 'migrated', worker: OLD, keys: [s.live] })).rejects.toThrow();
+    expect(await refusal(cancel(d))).toBe('moved');
+    fail = false;
+    await report(d, { event: 'migrated', worker: OLD, keys: [s.live] });
+    expect(await refusal(cancel(d))).toBe('not_open');
+    // Undoing: the undo is cancelled, the migration done again, its records untouched.
+    await undo(d);
+    const c = await cancel(d);
+    expect((c.body as Body).migration).toMatchObject({ state: 'done', reason: 'cancelled' });
+    expect((await rec(d, s.live))!.worker).toBe(w0);
   });
 });

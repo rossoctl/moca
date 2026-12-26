@@ -62,6 +62,8 @@ export const MIGRATION_REFUSALS = [
   'stale',
   'not_open',
   'moved',
+  // A report of an attempt the migration no longer is (review S4): change nothing for it.
+  'superseded',
 ] as const;
 export type MigrationRefusal = (typeof MIGRATION_REFUSALS)[number];
 
@@ -335,6 +337,8 @@ async function startMigration(
     since: nowS,
     by: p.sub,
     state: 'draining',
+    // A failed or undone migration replaced: the next attempt (review S4).
+    attempt: (before?.attempt ?? 0) + 1,
   };
   const { record, migration } = await s.change(
     worker,
@@ -344,7 +348,7 @@ async function startMigration(
         refuse(cur.state === 'done' ? 'done' : 'open', `${worker}'s migration is ${cur.state}`);
       if (s.all().some((x) => x.host === host && x.worker !== worker && isOpen(x)))
         refuse('host_busy', `host ${host} already migrates another worker`);
-      return m;
+      return { ...m, attempt: (cur?.attempt ?? 0) + 1 };
     },
     p.sub,
   );
@@ -393,13 +397,14 @@ async function undoMigration(
     worker,
     (cur) => {
       if (cur?.state !== 'done') refuse('not_done', `${worker}'s migration is ${cur?.state}`);
-      const { reason: _r, ...rest } = cur;
+      const { reason: _r, drainedAt: _d, ...rest } = cur;
       return {
         ...rest,
         state: 'undoing',
         since: nowS,
         by: p.sub,
         to: { ...cur.to, ownerEpoch: o!.epoch },
+        attempt: cur.attempt + 1,
       };
     },
     p.sub,
@@ -417,24 +422,37 @@ async function undoMigration(
 }
 
 /**
- * The wanted answer's `migrate` for `host` (D8, D10): its open migration, while the agent has a
- * step to take or a report to make (`draining`, `moved`: the agent re-sends `migrated` until it is
- * answered; `undoing`, with the keys to move back). Empty when none.
+ * The wanted answer's `migrate` for `host` (D8, D10, review M2): its migration while the agent has
+ * a step to take, a report to make or an outcome to acknowledge, with its `state` and `attempt`:
+ * `draining`, `moved` (re-send `migrated` until it is answered), `undoing` (with the keys to move
+ * back), and `done` or `undone` until the agent acknowledges that attempt (`migrate_ack`). So once
+ * the agent sent `migrated` the entry never leaves without its outcome: it leaves before only when
+ * the migration failed or was cancelled before `moved`, which is the agent's cue to roll back.
+ * Empty when none.
  */
 export function migrateEntries(deps: CpDeps, host: string): Record<string, unknown>[] {
   return (deps.migrations?.all() ?? [])
-    .filter((m) => m.host === host && isOpen(m))
-    .map((m) => ({
-      worker: m.worker,
-      toWorker: m.to.worker,
-      toBuild: m.to.buildId,
-      ownerEpoch: m.to.ownerEpoch,
-      graceSeconds: m.graceSeconds,
-      since: m.since,
-      undo: m.state === 'undoing',
-      ...(m.state === 'undoing' ? { keys: m.keys ?? [] } : {}),
-    }));
+    .filter((m) => m.host === host && (isOpen(m) || awaitingAck(m)))
+    .map((m) => {
+      const undo = m.state === 'undoing' || m.state === 'undone';
+      return {
+        worker: m.worker,
+        toWorker: m.to.worker,
+        toBuild: m.to.buildId,
+        ownerEpoch: m.to.ownerEpoch,
+        graceSeconds: m.graceSeconds,
+        since: m.since,
+        attempt: m.attempt,
+        state: m.state,
+        undo,
+        ...(m.state === 'undoing' ? { keys: m.keys ?? [] } : {}),
+      };
+    });
 }
+
+/** A `done` or `undone` migration whose attempt the agent has not acknowledged yet. */
+const awaitingAck = (m: Migration): boolean =>
+  (m.state === 'done' || m.state === 'undone') && m.acked !== m.attempt;
 
 /** In flight per store and worker: one rewrite at a time, whoever asks (a report, the resume). */
 const rewrites = new WeakMap<MigrationStore, Map<string, Promise<Migration>>>();
@@ -573,21 +591,29 @@ function parseKeys(v: unknown): string[] {
 const cut = (r: string) => [...r].slice(0, MIGRATE_REASON_MAX).join('');
 
 /**
- * The agent's reports on its migration (D8, D10), POST /v1/hosts/{host}/workers/report with the
- * old worker's id as `worker`:
+ * The agent's reports on its migration (D8, D10; the contract as amended by the Task 8 review, M2
+ * and S4), POST /v1/hosts/{host}/workers/report with the old worker's id as `worker` and the wanted
+ * entry's `attempt`. A report of another attempt changes nothing: `migrated` is refused
+ * `superseded` (do nothing for it), the others answer `recorded: null`.
  * - `migrate_drained`: the old worker (or, undoing, the target's) drained and stopped; kept as
- *   `drainedAt`, once; in any other state, answered `recorded: null` and nothing changes;
- * - `migrated {keys, openLeases?}`: every key moved into the target's root. Accepted while the
- *   migration is `draining` (or `moved`, a repeat), the host heard within HOST_SILENT_S and the
- *   target's ownership record still naming the host at the migration's epoch; then `moved` with the
- *   keys, the rewrite, `done`. The record moved meanwhile: `failed`, `409 migration_refused stale`,
- *   and the agent moves the files back. `migrated {undo: true}`: the same for an undo (`undoing`),
- *   the records of the moved keys rewritten back, `undone`;
+ *   `drainedAt`, once; in any other state, `recorded: null` and nothing changes;
+ * - `migrated {keys, openLeases?}`: every key moved into the target's root. Taken while the
+ *   migration is `draining`, the host heard within HOST_SILENT_S and the target's ownership record
+ *   still naming the host at the entry's epoch; then `moved` with the keys, the rewrite, `done`. A
+ *   repeat while `moved` finishes the rewrite; one once `done` answers `recorded: null`.
+ *   `migrated {undo: true}`: the same for an undo (`undoing`), the moved keys' records rewritten
+ *   back, `undone`. The answers: 200 (or `503 redis_unavailable`, then send it again) means keep
+ *   the files where they now are; `409 migration_refused` with `stale` or `host_silent` (the
+ *   migration is then `failed`, an undo's `done` again) or `not_open` means move them back;
+ *   `superseded` means do nothing;
  * - `migrate_failed {reason}`: the agent rolled back (the files back, the old worker started):
- *   `failed`, and the old worker's sandboxes serve again at once. Undoing: the undo did not
- *   happen, the migration is `done` again with the reason. Refused (`moved`) once the rewrite began:
- *   the records then follow the files that moved.
- * Any `409 migration_refused` tells the agent to roll back what it moved.
+ *   `failed`, and the old worker's sandboxes serve again at once; undoing, the undo did not happen
+ *   and the migration is `done` again. Refused `moved` once the rewrite began: keep the files, the
+ *   records follow them;
+ * - `migrate_ack`: the agent has the `done` or `undone` entry's outcome; the entry leaves the
+ *   answer. Otherwise `recorded: null`.
+ * After sending `migrated`, the agent never rolls back for an entry that left the answer: it sends
+ * the report again and follows the answer.
  */
 export async function migrationReport(
   deps: CpDeps,
@@ -599,14 +625,29 @@ export async function migrationReport(
   const m = s?.get(worker);
   if (!s || !m || m.host !== host)
     throw new CpError('not_found', `no migration of ${worker || 'that worker'} asked of this host`);
-  const event = b.event as 'migrate_drained' | 'migrated' | 'migrate_failed';
+  if (!Number.isSafeInteger(b.attempt) || (b.attempt as number) < 1)
+    throw new CpError('invalid_request', "a migration's report carries its entry's attempt");
+  const event = b.event as 'migrate_drained' | 'migrated' | 'migrate_failed' | 'migrate_ack';
+  const nullAnswer = { status: 200, body: { recorded: null } };
+  if (b.attempt !== m.attempt) {
+    if (event === 'migrated')
+      refuse(
+        'superseded',
+        `attempt ${String(b.attempt)} of ${worker}'s migration is replaced by attempt ${m.attempt}`,
+      );
+    return nullAnswer;
+  }
   const undo = b.undo === true;
   const nowS = seconds(deps);
+  if (event === 'migrate_ack') {
+    if (!awaitingAck(m)) return nullAnswer;
+    await s.change(worker, (cur) => ({ ...cur!, acked: cur!.attempt }), `host:${host}`);
+    return { status: 200, body: { recorded: event } };
+  }
   if (event === 'migrate_drained') {
     // Progress only: one in another state (a repeat after `migrated`, say) changes nothing, and is
     // never a 409, which the agent would read as "move the files back".
-    if (m.state !== (undo ? 'undoing' : 'draining'))
-      return { status: 200, body: { recorded: null } };
+    if (m.state !== (undo ? 'undoing' : 'draining')) return nullAnswer;
     const { record } = await s.change(
       worker,
       (cur) => (cur!.drainedAt !== undefined ? cur! : { ...cur!, drainedAt: nowS }),
@@ -621,32 +662,16 @@ export async function migrationReport(
     if (m.state === 'moved')
       refuse('moved', `${worker}'s files are reported moved and its records are being rewritten`);
     if (m.state === 'draining' || m.state === 'undoing') {
-      const undoing = m.state === 'undoing';
-      await s.change(
-        worker,
-        (cur) =>
-          cur!.state === m.state ? { ...cur!, state: undoing ? 'done' : 'failed', reason } : cur!,
-        `host:${host}`,
-      );
-      // The old worker serves again (or, an undo failed, the target does): its 503 ends now.
-      deps.wantedWake?.fire();
-      await auditBestEffort(deps, 'hostWorkerReport', worker, {
-        subject: `host:${host}`,
-        decision: undoing ? 'migration_undo_failed' : 'migration_failed',
-        worker,
-        host,
-        buildId: m.to.buildId,
-        reason,
-      });
+      await endAttempt(deps, s, m, `host:${host}`, reason);
       return { status: 200, body: { recorded: event } };
     }
     // Already failed, done or undone: a repeat of a report already taken.
-    return { status: 200, body: { recorded: null } };
+    return nullAnswer;
   }
   // migrated
   const want = undo ? 'undoing' : 'draining';
   const done = undo ? 'undone' : 'done';
-  if (m.state === done) return { status: 200, body: { recorded: null } };
+  if (m.state === done) return nullAnswer;
   if (!undo && m.state === 'moved') {
     await finishMigration(deps, s, worker);
     return { status: 200, body: { recorded: event } };
@@ -693,6 +718,68 @@ export async function migrationReport(
 }
 
 /**
+ * An attempt ended before `moved` (the agent's `migrate_failed`, an admin's cancel): a migration
+ * `failed`, an undo `done` again, with the reason; its 503 ends at once (the old worker serves
+ * again, or, an undo ended, the target does), and the entry leaves the answer (an undo's comes back
+ * as `done`, to acknowledge), which tells the agent to roll back.
+ */
+async function endAttempt(
+  deps: CpDeps,
+  s: MigrationStore,
+  m: Migration,
+  subject: string,
+  reason: string,
+): Promise<Migration> {
+  const undoing = m.state === 'undoing';
+  const { migration } = await s.change(
+    m.worker,
+    (cur) =>
+      cur!.state === m.state && cur!.attempt === m.attempt
+        ? { ...cur!, state: undoing ? 'done' : 'failed', reason }
+        : cur!,
+    subject,
+  );
+  deps.wantedWake?.fire();
+  await auditBestEffort(deps, 'migration', m.worker, {
+    subject,
+    decision:
+      reason === 'cancelled'
+        ? 'migration_cancelled'
+        : undoing
+          ? 'migration_undo_failed'
+          : 'migration_failed',
+    worker: m.worker,
+    host: m.host,
+    buildId: m.to.buildId,
+    reason,
+  });
+  return migration;
+}
+
+/**
+ * An admin's cancel (review S2): only before `moved` (`draining`, or an undo's `undoing`). The
+ * migration is `failed` (an undo: `done` again) with reason `cancelled`, and its entry leaves the
+ * answer, so the agent rolls back what it moved. Once `moved`, too late (`moved`): the records
+ * follow the files; undo it once `done`.
+ */
+async function cancelMigration(
+  ctx: RequestCtx,
+  deps: CpDeps,
+): Promise<{ status: number; body: unknown }> {
+  const p = admin(ctx, deps, 'cancelling a migration');
+  const s = store(deps);
+  const worker = ctx.params.worker ?? '';
+  const m = s.get(worker);
+  if (!m) throw new CpError('not_found', `no migration of ${worker}`);
+  if (m.state === 'moved')
+    refuse('moved', `${worker}'s files are reported moved: undo the migration once it is done`);
+  if (m.state !== 'draining' && m.state !== 'undoing')
+    refuse('not_open', `${worker}'s migration is ${m.state}: nothing to cancel`);
+  const migration = await endAttempt(deps, s, m, p.sub, 'cancelled');
+  return { status: 200, body: { migration: view(migration) } };
+}
+
+/**
  * A `migrated` the control plane will not act on: the migration `failed` (an undo: `done` again,
  * its records untouched), and `409 migration_refused`, which tells the agent to move the files back.
  */
@@ -704,22 +791,7 @@ async function failReport(
   reason: 'stale' | 'host_silent',
   why: string,
 ): Promise<never> {
-  const undoing = m.state === 'undoing';
-  await s.change(
-    m.worker,
-    (cur) =>
-      cur!.state === m.state ? { ...cur!, state: undoing ? 'done' : 'failed', reason } : cur!,
-    `host:${host}`,
-  );
-  deps.wantedWake?.fire();
-  await auditBestEffort(deps, 'hostWorkerReport', m.worker, {
-    subject: 'control-plane',
-    decision: undoing ? 'migration_undo_failed' : 'migration_failed',
-    worker: m.worker,
-    host,
-    buildId: m.to.buildId,
-    reason,
-  });
+  await endAttempt(deps, s, m, `host:${host}`, reason);
   return refuse(reason, why);
 }
 
@@ -735,4 +807,6 @@ export const MIGRATION_HANDLERS: Record<string, Handler> = {
   },
 
   undoMigration: async (ctx, deps) => undoMigration(ctx, deps),
+
+  cancelMigration: async (ctx, deps) => cancelMigration(ctx, deps),
 };

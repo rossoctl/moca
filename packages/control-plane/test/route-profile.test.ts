@@ -64,6 +64,7 @@ const SHARED = [
   'POST /v1/admin/migrations',
   'GET /v1/admin/migrations',
   'POST /v1/admin/migrations/{worker}/undo',
+  'POST /v1/admin/migrations/{worker}/cancel',
   'PUT /v1/policy',
   // #1206: the policy write's dry run.
   'POST /v1/policy/dry-run',

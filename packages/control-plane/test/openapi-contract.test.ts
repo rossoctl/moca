@@ -443,15 +443,26 @@ describe('§9.3 test 3 — contract drift', () => {
     const wanted =
       d.paths['/v1/hosts/{host}/wanted'].get.responses['200'].content['application/json'].schema;
     expect(wanted.properties.migrate.items.required.sort()).toEqual(
-      ['graceSeconds', 'ownerEpoch', 'since', 'toBuild', 'toWorker', 'undo', 'worker'].sort(),
+      [
+        'attempt',
+        'graceSeconds',
+        'ownerEpoch',
+        'since',
+        'state',
+        'toBuild',
+        'toWorker',
+        'undo',
+        'worker',
+      ].sort(),
     );
     const report = d.paths['/v1/hosts/{host}/workers/report'].post;
     const body = report.requestBody.content['application/json'].schema;
     expect(body.properties.event.enum).toEqual(
-      expect.arrayContaining(['migrate_drained', 'migrated', 'migrate_failed']),
+      expect.arrayContaining(['migrate_drained', 'migrated', 'migrate_failed', 'migrate_ack']),
     );
     expect(body.properties.keys.type).toBe('array');
     expect(body.properties.worker.type).toBe('string');
+    expect(body.properties.attempt.type).toBe('integer');
     const m = d.components.schemas.Migration;
     expect([...m.properties.state.enum].sort()).toEqual([...MIGRATION_STATES].sort());
     expect([...d.components.schemas.MigrationRefusal.enum].sort()).toEqual(
@@ -460,6 +471,7 @@ describe('§9.3 test 3 — contract drift', () => {
     for (const [path, method] of [
       ['/v1/admin/migrations', 'post'],
       ['/v1/admin/migrations/{worker}/undo', 'post'],
+      ['/v1/admin/migrations/{worker}/cancel', 'post'],
     ] as const)
       expect(
         d.paths[path][method].responses['409'].content['application/json'].schema.allOf[1]

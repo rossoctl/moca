@@ -1600,16 +1600,22 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       event !== 'drain_failed' &&
       event !== 'migrate_drained' &&
       event !== 'migrated' &&
-      event !== 'migrate_failed'
+      event !== 'migrate_failed' &&
+      event !== 'migrate_ack'
     ) {
       throw new CpError(
         'invalid_request',
-        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released, drain_failed, migrate_drained, migrated or migrate_failed',
+        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released, drain_failed, migrate_drained, migrated, migrate_failed or migrate_ack',
       );
     }
     // A migration's reports (plan 5 D8) name the old, declared worker, which no host holds as a
     // build: judged by the migration asked of this host, not by a held build.
-    if (event === 'migrate_drained' || event === 'migrated' || event === 'migrate_failed')
+    if (
+      event === 'migrate_drained' ||
+      event === 'migrated' ||
+      event === 'migrate_failed' ||
+      event === 'migrate_ack'
+    )
       return migrationReport(deps, host, b);
     // A failed install says why (install-host.sh's last error line): the reason is what readiness
     // and the mint pass on, and what a repeat is judged by.

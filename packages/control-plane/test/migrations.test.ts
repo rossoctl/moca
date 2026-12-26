@@ -34,6 +34,7 @@ const M: Migration = {
   since: 1000,
   by: 'github:admin',
   state: 'draining',
+  attempt: 1,
 };
 
 function open() {

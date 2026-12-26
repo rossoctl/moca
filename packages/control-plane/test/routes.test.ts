@@ -91,6 +91,7 @@ describe('the route table', () => {
         'POST /v1/admin/migrations',
         'GET /v1/admin/migrations',
         'POST /v1/admin/migrations/{worker}/undo',
+        'POST /v1/admin/migrations/{worker}/cancel',
         'PUT /v1/policy',
         'POST /v1/policy/dry-run',
         'GET /v1/quota',
@@ -218,6 +219,7 @@ describe('the route table', () => {
       ['POST /v1/admin/migrations', 'admin'],
       ['GET /v1/admin/migrations', 'admin'],
       ['POST /v1/admin/migrations/{worker}/undo', 'admin'],
+      ['POST /v1/admin/migrations/{worker}/cancel', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

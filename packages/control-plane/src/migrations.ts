@@ -61,6 +61,18 @@ export interface Migration {
   reason?: string;
   /** Epoch seconds the agent reported the old worker drained and stopped (`migrate_drained`). */
   drainedAt?: number;
+  /**
+   * The attempt: 1 at the worker's first start, one more at each start (a failed or undone one
+   * replaced) and each undo. The wanted entry carries it and every report must name it, so a late
+   * report of a replaced attempt changes nothing (review S4).
+   */
+  attempt: number;
+  /**
+   * The attempt whose `done` or `undone` the agent acknowledged (`migrate_ack`): until then the
+   * entry stays listed with its state, so the agent never reads its absence as a rollback once it
+   * sent `migrated` (review M2).
+   */
+  acked?: number;
 }
 
 /** A migration's close bound past its grace, s: the drain's 90 and a move pass (plan 5). */
@@ -101,6 +113,8 @@ const KEYS = new Set([
   'keys',
   'reason',
   'drainedAt',
+  'attempt',
+  'acked',
 ]);
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -134,7 +148,9 @@ export function isMigration(v: unknown): v is Migration {
     (v.keys === undefined ||
       (Array.isArray(v.keys) && v.keys.every((k) => typeof k === 'string' && KEY_RE.test(k)))) &&
     (v.reason === undefined || typeof v.reason === 'string') &&
-    (v.drainedAt === undefined || isInt(v.drainedAt, 0, Number.MAX_SAFE_INTEGER))
+    (v.drainedAt === undefined || isInt(v.drainedAt, 0, Number.MAX_SAFE_INTEGER)) &&
+    isInt(v.attempt, 1, Number.MAX_SAFE_INTEGER) &&
+    (v.acked === undefined || isInt(v.acked, 1, Number.MAX_SAFE_INTEGER))
   );
 }
 
@@ -145,6 +161,7 @@ interface MigrationsDoc {
 function isMigrationsDoc(v: unknown): v is MigrationsDoc {
   return (
     isPlainObject(v) &&
+    Object.keys(v).every((k) => k === 'migrations') &&
     isPlainObject(v.migrations) &&
     Object.entries(v.migrations).every(([w, m]) => isMigration(m) && m.worker === w)
   );

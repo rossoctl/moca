@@ -61,7 +61,10 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   `migrate_drained`, `migrated` (`worker`, `keys`, `openLeases`, `undo`) and `migrate_failed` on
   `POST /v1/hosts/{host}/workers/report`, whose `buildId` is no longer required for those. The
   records that name the old worker are rewritten to the target only after `migrated`; an undo
-  rewrites back exactly the keys it moved.
+  rewrites back exactly the keys it moved. Each start and undo is a new `attempt`, which the
+  wanted entry carries with its `state` and every report must name (a `migrated` of a replaced
+  attempt is refused `superseded`); a `done` or `undone` entry stays listed until the agent's
+  `migrate_ack`. `POST /v1/admin/migrations/{worker}/cancel` cancels one before `moved`.
 
 ## 1.67.0
 

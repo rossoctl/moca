@@ -778,6 +778,15 @@ export const ROUTES: readonly RouteSpec[] = [
     operationId: 'undoMigration',
   },
   {
+    method: 'POST',
+    path: '/v1/admin/migrations/{worker}/cancel',
+    auth: 'admin',
+    sessionScoped: false,
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'cancelMigration',
+  },
+  {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first
     // checks inside the handler still bound what any caller may write.
     method: 'PUT',
