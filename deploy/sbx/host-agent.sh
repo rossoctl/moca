@@ -1606,8 +1606,9 @@ drain_if_idle() {
 # sent anyway is refused: `preempt_refused` (code busy, the one code the report takes for it, and a
 # reason naming the setting), with no drain-if-idle and no stop, whatever its unit's state (#1211).
 preemption() {
-  local w b unit
+  local w b unit f
   : >"$WORK/preempted"
+  : >"$WORK/preempt.skipped"
   while IFS=$'\t' read -r w b; do
     [[ "$w" =~ $WORKER_RE && "$b" =~ $BUILD_ID_RE ]] || { error 'a worker or build id to preempt is malformed'; continue; }
     if [[ "$SBX_AGENT_PREEMPT" == 0 ]]; then
@@ -1616,8 +1617,13 @@ preemption() {
       continue
     fi
     # Drained instead (drain_builds, before this): the preempt ask ages out, and the release frees the room.
+    # Said once while it holds: a marker beside the drain files (a dot name, which no drain pass reads).
     if grep -qxF -- "$w" "$WORK/drain.workers" 2>/dev/null; then
-      say "{\"agent\":\"preempt_skipped\",\"worker\":\"$w\",\"why\":\"draining\"}"
+      printf '%s\n' "$w" >>"$WORK/preempt.skipped"
+      if [[ ! -e "$SBX_SRV/drain/.preempt-skipped-$w" ]]; then
+        say "{\"agent\":\"preempt_skipped\",\"worker\":\"$w\",\"why\":\"draining\"}"
+        mkdir -p "$SBX_SRV/drain" && : >"$SBX_SRV/drain/.preempt-skipped-$w" || true
+      fi
       continue
     fi
     unit="sbx-worker@$w.service"
@@ -1637,6 +1643,11 @@ preemption() {
       error "stop $unit failed after it drained: not preempted (its drain undoes itself)"
     fi
   done < <(jq -r 'if (.preempt | type) == "array" then .preempt[] | [.worker, .buildId] | @tsv else empty end' <<<"$1")
+  # A skip that no longer holds is said again the next time it does.
+  for f in "$SBX_SRV"/drain/.preempt-skipped-*; do
+    [[ -e "$f" ]] || continue
+    grep -qxF -- "${f##*/.preempt-skipped-}" "$WORK/preempt.skipped" || rm -f -- "$f"
+  done
 }
 
 # The maintenance drain (host failover §6.5, plan 4c D5): the wanted answer's `drain` lists the
@@ -1650,28 +1661,36 @@ preemption() {
 #     it answers drained (the worker's close step runs on an ask). `draining` is said on a change of
 #     its counts. Drained: `systemctl stop`, then the stop is checked (drain_attest): the unit
 #     inactive, Result success, ExecMainStatus 0 (a fence after the worker's own checks exits 76, a
-#     relay loss 75), NRestarts as when it was first asked, and both cgroups empty (the unit's,
-#     sbx.slice/sbx-<id>.slice/sbx-worker@<id>.service, and every pool-N beside it). Then `released`
-#     {buildId, ownerEpoch} for each of its builds.
-#   - its unit inactive and never asked: released `idle` when both cgroups are empty (the gate is ok:
-#     held otherwise, above).
+#     relay loss 75), NRestarts and InvocationID as when it was first asked, and both cgroups empty
+#     (the unit's, sbx.slice/sbx-<id>.slice/sbx-worker@<id>.service, and every pool-N beside it).
+#     Then `released` {buildId, ownerEpoch} for each of its builds, the gate read again just before.
+#   - its unit inactive and never asked: released `idle` when both cgroups are empty, the gate (read
+#     again) ok, and its last exit clean (success/0) or followed by a cut (cut_since_exit: on a host
+#     with the recovery marker, the gate's ok since later than the unit's InactiveEnterTimestamp, so a
+#     recovery cut the mount and probed it again after the exit).
 #   - asked before, and since then its unit restarted (NRestarts or its InvocationID changed: systemd's
-#     Restart=on-failure starts a fresh worker that is not draining) or ended (a fence, a crash): never
-#     released, idle or not, and the new process never asked: `drain_failed` unit_failed.
+#     Restart=on-failure starts a fresh worker that is not draining): never released, the new process
+#     never asked: `drain_failed` unit_failed: restarted. Ended (a fence, a crash, a stop not ours):
+#     released idle only after a cut since its exit, as above; otherwise unit_failed (an unarmed
+#     host's always).
 #   - anything else is `drain_failed` with a reason: worker_too_old (an HTTP error: an older worker has
 #     no /drain), no_answer (no socket, a timeout, an answer that is not one), unit_failed: <Result>/
-#     <ExecMainStatus> (or `restarted`, `active`, `stop failed`), cgroup_left. Said once (the control
-#     plane holds the build, and lists it in `run` again); the worker is not asked again.
+#     <ExecMainStatus> (or `restarted`, `active`, `stop failed`), cgroup_left. The control plane holds
+#     the build and lists it in `run` again; while it lists it in `drain` still (it restarted and forgot
+#     the failure) the report is sent again every run, the line said once, and the worker not asked
+#     again. A drain whose since or grace is not the failed one's (an undrain and a drain, or an
+#     edited grace; an edit keeps since) is a new attempt, from a fresh NRestarts/InvocationID.
 #   - the release (POST /v1/hosts/<id>/workers/report): 200 moved, said `released`, counted in the
 #     summary ("drained"); 409 release_refused stale or missing, forgotten; any other refusal (live,
 #     a hold) or no answer kept, and sent again next run after the same checks of the stop, until it
 #     is taken or the build leaves `drain`. Each refusal said once.
 #   - $SBX_SRV/drain/<worker> (0600) remembers the ask, written before it: one line per build,
-#     `<buildId>\t<ownerEpoch>\t<asked at>\t<NRestarts>\t<InvocationID>\t<phase>\t<said>` (`-` for an
-#     empty field), the worker's fields alike on every line: phase asked, stopped (drained, stopped
-#     and checked, its release not taken yet), idle (released idle, not taken yet) or
-#     failed:<reason>; said the last line said for the build. A build whose release moved it, or was
-#     refused stale or missing, leaves the file; the last one removes it.
+#     <buildId> <ownerEpoch> <asked at> <NRestarts> <InvocationID> <phase> <said> <since>:<grace>,
+#     tab-separated (`-` for an empty field), the worker's fields alike on every line: phase asked,
+#     stopped (drained, stopped and checked, its release not taken yet), idle (released idle, not
+#     taken yet) or failed:<reason>; said the last line said for the build; the last field the
+#     drain's identity. A build whose release moved it, or was refused stale or missing, leaves the
+#     file; the last one removes it.
 # A worker with a drain file that the answer no longer lists in `drain` (an undrain, a drain_failed
 # or refused release the control plane now holds: back in `run`) is undone (drain_undo): unit not
 # active, the file goes, and the start loop starts it as any `run` worker; active, DELETE /drain:
@@ -1681,9 +1700,10 @@ preemption() {
 # kept. A drain file lost (or this run's first activation after a restart of the agent): on a shared
 # host, the first activation of a run also sends DELETE /drain to each running shared `run` worker
 # with no drain file (drain_sweep), and stops one that answers {"undone":false} as above. A worker
-# listed in both `preempt` and `drain` is drained, not preempted (the preempt ask ages out).
+# listed in both `preempt` and `drain` is drained, not preempted (the preempt ask ages out; said once
+# while it holds), nor reinstalled for changed defaults (reinstall_stale), nor started.
 DRAINED=0 DRAIN_SWEPT='' WHY=''
-DL_B=() DL_E=() DL_S=() D_ASKED='' D_NR='' D_INV='' D_PHASE=''
+DL_B=() DL_E=() DL_S=() D_ASKED='' D_NR='' D_INV='' D_PHASE='' D_DRAIN='' GATE_SINCE=''
 U_ACTIVE='' U_RESULT='' U_STATUS='' U_NR='' U_INV=''
 
 # drain_ctl WORKER POST GRACE | drain_ctl WORKER DELETE: the worker's /drain (D4); its answer on
@@ -1740,12 +1760,12 @@ cgroup_left() {
 # dload WORKER: its drain file into DL_B/DL_E/DL_S (per build) and D_* (the worker's, from the first
 # line); false when it has none.
 dload() {
-  local f="$SBX_SRV/drain/$1" b e a n i p s
-  DL_B=() DL_E=() DL_S=() D_ASKED='' D_NR='' D_INV='' D_PHASE=''
+  local f="$SBX_SRV/drain/$1" b e a n i p s d
+  DL_B=() DL_E=() DL_S=() D_ASKED='' D_NR='' D_INV='' D_PHASE='' D_DRAIN=''
   [[ -f "$f" ]] || return 1
-  while IFS=$'\t' read -r b e a n i p s; do
+  while IFS=$'\t' read -r b e a n i p s d; do
     [[ "$b" =~ $BUILD_ID_RE && "$e" =~ ^[0-9]{1,15}$ && -n "$p" ]] || continue
-    if ((${#DL_B[@]} == 0)); then D_ASKED="${a#-}" D_NR="${n#-}" D_INV="${i#-}" D_PHASE="$p"; fi
+    if ((${#DL_B[@]} == 0)); then D_ASKED="${a#-}" D_NR="${n#-}" D_INV="${i#-}" D_PHASE="$p" D_DRAIN="${d#-}"; fi
     DL_B+=("$b") DL_E+=("$e") DL_S+=("${s:--}")
   done <"$f"
   ((${#DL_B[@]} > 0))
@@ -1759,7 +1779,7 @@ dsave() {
   (
     umask 077
     for ((k = 0; k < ${#DL_B[@]}; k++)); do
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${DL_B[$k]}" "${DL_E[$k]}" "${D_ASKED:--}" "${D_NR:--}" "${D_INV:--}" "$D_PHASE" "${DL_S[$k]:--}"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${DL_B[$k]}" "${DL_E[$k]}" "${D_ASKED:--}" "${D_NR:--}" "${D_INV:--}" "$D_PHASE" "${DL_S[$k]:--}" "${D_DRAIN:--}"
     done >"$f.tmp"
   ) && mv -f -- "$f.tmp" "$f"
 }
@@ -1781,10 +1801,9 @@ drain_fail() {
   local w="$1" k new=0
   D_PHASE="failed:$2"
   for ((k = 0; k < ${#DL_B[@]}; k++)); do
-    [[ "${DL_S[$k]}" != "failed" ]] || continue
     jq -cn --arg b "${DL_B[$k]}" --arg r "$2" '{buildId: $b, event: "drain_failed", reason: $r}' >"$WORK/drain-report.json"
     if api POST "/v1/hosts/$SBX_HOST_ID/workers/report" "$WORK/drain-report.json" >/dev/null; then
-      DL_S[$k]=failed new=1
+      [[ "${DL_S[$k]}" == failed ]] || DL_S[$k]=failed new=1
     else
       error "drain_failed report for ${DL_B[$k]} (worker $w) failed: sent again next run"
     fi
@@ -1798,17 +1817,48 @@ drain_attest() {
   unit_props "sbx-worker@$1.service"
   WHY=''
   if [[ "$U_ACTIVE" != inactive && "$U_ACTIVE" != failed ]]; then WHY="unit_failed: ${U_ACTIVE:-unknown}"
-  elif [[ "$U_NR" != "$D_NR" ]]; then WHY='unit_failed: restarted'
+  elif [[ "$U_NR" != "$D_NR" ]] || inv_moved; then WHY='unit_failed: restarted'
   elif [[ "$U_RESULT" != success || "$U_STATUS" != 0 ]]; then WHY="unit_failed: ${U_RESULT:-unknown}/${U_STATUS:-unknown}"
   elif cgroup_left "$1"; then WHY=cgroup_left
   fi
   [[ -z "$WHY" ]]
+}
+# inv_moved: the unit's InvocationID is not the one asked. systemd keeps a unit's InvocationID once it
+# is inactive or failed (unit.c clears it only when a start acquires the next), so a process started
+# after the ask and then stopped is told from the asked one stopped. Unknown on either side: not moved
+# (NRestarts still decides).
+inv_moved() { [[ -n "$D_INV" && -n "$U_INV" && "$U_INV" != "$D_INV" ]]; }
+
+# gate_fresh WORKER: the shared root's status read again (a gate that closed during this activation
+# holds the release: gate_holds), with GATE_SINCE its since. False when it holds WORKER.
+gate_fresh() {
+  shared_status
+  SHARED_GATE="$SHARED_STATE"
+  GATE_SINCE="$(jq -r '.since | numbers' <<<"$SHARED_ROOT" 2>/dev/null)" || GATE_SINCE=''
+  ! gate_holds "$1"
+}
+# cut_since_exit UNIT: the shared root was cut and probed again after the unit went inactive: the
+# recovery marker is there and the gate's ok since (gate_fresh) is later than the unit's
+# InactiveEnterTimestamp (the exit, its ExecStopPost VM reap included; systemd's unix form, @<s>, so
+# an older systemd that cannot print it fails this). Then whatever the dead worker left unsynced was
+# discarded by the cut (§9.4), so its exit code no longer matters to a release.
+cut_since_exit() {
+  local t
+  [[ -f "$SHARED_STATE_DIR/armed" && "$SHARED_GATE" == ok && "$GATE_SINCE" =~ ^[0-9]+$ ]] || return 1
+  t="$(systemctl show --timestamp=unix -p InactiveEnterTimestamp --value "$1" 2>/dev/null)" || return 1
+  [[ "$t" =~ ^@([0-9]+) ]] || return 1
+  ((GATE_SINCE > BASH_REMATCH[1]))
 }
 
 # drain_release WORKER IDLE: `released` {buildId, ownerEpoch[, idle]} for each of its builds, once the
 # stop is attested (above); the answer decides what is kept (see above).
 drain_release() {
   local w="$1" k code reason to ne nb=() nE=() nS=()
+  # The gate read again just before: one closed since this activation's read holds the release.
+  if ! gate_fresh "$w"; then
+    dsave "$w" || error "the drain file of worker $w could not be written"
+    return 0
+  fi
   for ((k = 0; k < ${#DL_B[@]}; k++)); do
     jq -cn --arg b "${DL_B[$k]}" --argjson e "${DL_E[$k]}" --argjson i "$2" \
       '{buildId: $b, event: "released", ownerEpoch: $e} + (if $i then {idle: true} else {} end)' >"$WORK/drain-report.json"
@@ -1841,32 +1891,45 @@ drain_release() {
 # drain_worker WORKER GRACE ENTRIES: one drain entry's worker (see above); ENTRIES its builds.
 drain_worker() {
   local w="$1" unit="sbx-worker@$1.service" out rc st said k
+  dload "$w" || true
+  dsync "$3"
+  # A failed drain listed again: the same drain (its since and grace as when it failed: a control
+  # plane that restarted and forgot the failure) is told the failure again, every run it is listed;
+  # another one (an undrain and a drain, or an edited grace) is a new attempt, from a fresh baseline.
+  if [[ "$D_PHASE" == failed:* && "$D_DRAIN" != "$4" ]]; then
+    D_ASKED='' D_NR='' D_INV='' D_PHASE=''
+    for ((k = 0; k < ${#DL_S[@]}; k++)); do DL_S[$k]=-; done
+  fi
+  [[ -n "$D_PHASE" ]] || D_DRAIN="$4"
   if [[ -z "${SBX_SHARED:-}" ]] || ! shared_worker "$w"; then
-    dload "$w" || true
-    dsync "$3"
     drain_fail "$w" not_shared
     return 0
   fi
+  case "$D_PHASE" in failed:*) drain_fail "$w" "${D_PHASE#failed:}"; return 0 ;; esac
   # The gate: a shared worker (all that get past the check above) is neither asked nor released, nor
-  # its release sent again, while the shared root is not ok. So every release below is behind it.
+  # its release sent again, while the shared root is not ok; drain_release reads it again before
+  # each release.
   ! gate_holds "$w" || return 0
-  dload "$w" || true
-  dsync "$3"
-  case "$D_PHASE" in
-  failed:*) drain_fail "$w" "${D_PHASE#failed:}"; return 0 ;;
-  stopped)
+  if [[ "$D_PHASE" == stopped ]]; then
     if drain_attest "$w"; then drain_release "$w" false; else drain_fail "$w" "$WHY"; fi
-    return 0 ;;
-  esac
+    return 0
+  fi
   unit_props "$unit"
   if [[ "$D_PHASE" == asked ]]; then
     # Asked before: the same process, or never released (a restart starts a worker that is not draining).
-    if [[ "$U_NR" != "$D_NR" || ( "$U_ACTIVE" == active && -n "$D_INV" && "$U_INV" != "$D_INV" ) ]]; then
+    if [[ "$U_NR" != "$D_NR" ]] || inv_moved; then
       drain_fail "$w" 'unit_failed: restarted'; return 0
     fi
     case "$U_ACTIVE" in
     active) ;;
-    inactive | failed) drain_fail "$w" "unit_failed: ${U_RESULT:-unknown}/${U_STATUS:-unknown}"; return 0 ;;
+    inactive | failed)
+      # It ended mid-drain (a fence, a crash, a stop not ours): released idle only when the shared
+      # root was cut and probed again since; otherwise, an unarmed host's included, it failed.
+      if cgroup_left "$w"; then drain_fail "$w" cgroup_left; return 0; fi
+      gate_fresh "$w" || return 0
+      if cut_since_exit "$unit"; then D_PHASE=idle; drain_release "$w" true; return 0; fi
+      drain_fail "$w" "unit_failed: ${U_RESULT:-unknown}/${U_STATUS:-unknown}"
+      return 0 ;;
     *) return 0 ;; # activating, deactivating: the next run
     esac
   else
@@ -1878,10 +1941,16 @@ drain_worker() {
       dsave "$w" || { error "the drain file of worker $w could not be written: not asked to drain"; return 0; }
       ;;
     inactive | failed)
-      # Never asked, nothing runs: released idle on empty cgroups and an open gate.
+      # Never asked, nothing runs: released idle on empty cgroups, an open gate, and a last exit that
+      # was clean (success/0) or one the shared root was cut and probed again after.
       if cgroup_left "$w"; then D_PHASE=idle; drain_fail "$w" cgroup_left; return 0; fi
-      D_PHASE=idle
-      drain_release "$w" true
+      gate_fresh "$w" || return 0
+      if [[ "$U_RESULT" == success && "$U_STATUS" == 0 ]] || cut_since_exit "$unit"; then
+        D_PHASE=idle
+        drain_release "$w" true
+      else
+        drain_fail "$w" "unit_failed: ${U_RESULT:-unknown}/${U_STATUS:-unknown}"
+      fi
       return 0 ;;
     *) return 0 ;;
     esac
@@ -1913,27 +1982,31 @@ drain_worker() {
 # drain_builds WANTED_JSON: the answer's `drain` (see above); its workers go to $WORK/drain.workers,
 # which preemption and the start loop leave alone.
 drain_builds() {
-  local w b e g
+  local w b e g d
   : >"$WORK/drain.workers"
   : >"$WORK/drain.tsv"
   # A field of the wrong type is `-`, which no check below takes.
   jq -r 'if (.drain | type) == "array" then .drain[]
       | if (.worker | type) == "string" and (.buildId | type) == "string" and (.ownerEpoch | type) == "number" and (.graceSeconds | type) == "number"
-        then [.worker, .buildId, (.ownerEpoch | tostring), (.graceSeconds | tostring)] else ["-", "-", "-", "-"] end | @tsv
+          and (.since | type) == "number"
+        then [.worker, .buildId, (.ownerEpoch | tostring), (.graceSeconds | tostring), (.since | tostring)] else ["-", "-", "-", "-", "-"] end | @tsv
     else empty end' <<<"$1" 2>/dev/null >"$WORK/drain.all" || : >"$WORK/drain.all"
-  while IFS=$'\t' read -r w b e g; do
-    if ! [[ "$w" =~ $WORKER_RE && "$b" =~ $BUILD_ID_RE && "$e" =~ ^(0|[1-9][0-9]{0,14})$ && "$g" =~ ^(0|[1-9][0-9]{0,3})$ ]] || ((g > 3600)); then
-      error 'a drain entry is malformed: worker, buildId, a whole ownerEpoch and graceSeconds 0-3600'
+  while IFS=$'\t' read -r w b e g d; do
+    if ! [[ "$w" =~ $WORKER_RE && "$b" =~ $BUILD_ID_RE && "$e" =~ ^(0|[1-9][0-9]{0,14})$ && "$g" =~ ^(0|[1-9][0-9]{0,3})$ &&
+      "$d" =~ ^(0|[1-9][0-9]{0,14})$ ]] || ((g > 3600)); then
+      error 'a drain entry is malformed: worker, buildId, a whole ownerEpoch, graceSeconds 0-3600 and a whole since'
       continue
     fi
-    printf '%s\t%s\t%s\t%s\n' "$w" "$g" "$b" "$e" >>"$WORK/drain.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$w" "$g" "$b" "$e" "$d" >>"$WORK/drain.tsv"
     grep -qxF -- "$w" "$WORK/drain.workers" || printf '%s\n' "$w" >>"$WORK/drain.workers"
   done <"$WORK/drain.all"
-  # Per worker, in the answer's order; a worker's grace is its first entry's.
+  # Per worker, in the answer's order; a worker's grace and since are its first entry's, and the two
+  # are its drain's identity (an edit keeps since; an undrain and a drain, or a grace edit, changes it).
   while IFS= read -r w; do
     awk -F '\t' -v w="$w" '$1 == w { print $3 "\t" $4 }' "$WORK/drain.tsv" >"$WORK/drain.entries"
     g="$(awk -F '\t' -v w="$w" '$1 == w { print $2; exit }' "$WORK/drain.tsv")"
-    drain_worker "$w" "$g" "$WORK/drain.entries"
+    d="$(awk -F '\t' -v w="$w" '$1 == w { print $5; exit }' "$WORK/drain.tsv")"
+    drain_worker "$w" "$g" "$WORK/drain.entries" "$d:$g"
   done <"$WORK/drain.workers"
 }
 
@@ -2055,6 +2128,8 @@ reinstall_stale() {
   while IFS= read -r w; do
     [[ "$w" =~ $WORKER_RE ]] || continue
     if grep -qxF -- "$w" "$WORK/preempted" 2>/dev/null || grep -qxF -- "$w" "$WORK/remove.workers" 2>/dev/null; then continue; fi
+    # Being drained: drain_builds' alone (a reinstall would stop and start it under the drain).
+    if grep -qxF -- "$w" "$WORK/drain.workers" 2>/dev/null; then continue; fi
     t="$(head -n 1 "$SBX_SRV/install-failed/$w" 2>/dev/null | cut -f1)" || t=''
     if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then continue; fi
     unit="sbx-worker@$w.service" was=0 wb=''

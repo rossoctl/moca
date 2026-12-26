@@ -1042,22 +1042,29 @@ start)
 # ... UNIT (the drain's check): KEY=VALUE lines, in systemd's order, not the asked one: ActiveState
 # from state-<unit> (default active with active-<unit>, else inactive), Result from result-<unit>
 # (default success), ExecMainStatus from status-<unit> (0), NRestarts from nrestarts-<unit> (0),
-# InvocationID from inv-<unit> (inv1).
+# InvocationID from inv-<unit> (inv1). show --timestamp=unix -p InactiveEnterTimestamp: @<exit-at-<unit>>.
 show)
   u="${!#}"
   if [[ "$*" == *ConditionResult* && -f "$MOCK_STATE/start-skipped-$u" ]]; then echo no
   elif [[ "$*" == *ConditionResult* ]]; then echo yes
+  elif [[ "$*" == *InactiveEnterTimestamp* ]]; then
+    # --timestamp=unix: @<exit-at-<unit>>, or empty when it never went inactive.
+    [[ ! -f "$MOCK_STATE/exit-at-$u" ]] || printf '@%s\n' "$(<"$MOCK_STATE/exit-at-$u")"
   elif [[ "$*" == *ActiveState* ]]; then
     a=inactive; [[ ! -f "$MOCK_STATE/active-$u" ]] || a=active; [[ ! -f "$MOCK_STATE/state-$u" ]] || a="$(<"$MOCK_STATE/state-$u")"
     printf 'NRestarts=%s\nExecMainStatus=%s\nResult=%s\nInvocationID=%s\nActiveState=%s\n' \
       "$(cat "$MOCK_STATE/nrestarts-$u" 2>/dev/null || echo 0)" "$(cat "$MOCK_STATE/status-$u" 2>/dev/null || echo 0)" \
       "$(cat "$MOCK_STATE/result-$u" 2>/dev/null || echo success)" "$(cat "$MOCK_STATE/inv-$u" 2>/dev/null || echo inv1)" "$a"
   fi ;;
-# stop-nrestarts-<unit>: the stop finds the unit restarted (by Restart=on-failure) that many times.
+# stop-nrestarts-<unit>: the stop finds the unit restarted (by Restart=on-failure) that many times;
+# stop-inv-<unit>: with that InvocationID (a process started after the ask); stop-gate-<unit>: the
+# shared root's status becomes that (a peer's cut during the stop).
 stop)
   [[ ! -f "$MOCK_STATE/fail-stop-$2" ]] || exit 1
   rm -f "$MOCK_STATE/active-$2"
-  [[ ! -f "$MOCK_STATE/stop-nrestarts-$2" ]] || cp "$MOCK_STATE/stop-nrestarts-$2" "$MOCK_STATE/nrestarts-$2" ;;
+  [[ ! -f "$MOCK_STATE/stop-nrestarts-$2" ]] || cp "$MOCK_STATE/stop-nrestarts-$2" "$MOCK_STATE/nrestarts-$2"
+  [[ ! -f "$MOCK_STATE/stop-inv-$2" ]] || cp "$MOCK_STATE/stop-inv-$2" "$MOCK_STATE/inv-$2"
+  [[ ! -f "$MOCK_STATE/stop-gate-$2" ]] || cp "$MOCK_STATE/stop-gate-$2" "$MOCK_STATE/shared-status" ;;
 esac
 MOCK
 chmod +x "$TMP/bin/systemctl"
@@ -3455,11 +3462,13 @@ dr_answer() { # dr_answer [drain|run]: WD in the answer's drain (epoch 3, grace 
       >"$TMP/state/wanted-answer"
   fi
 }
-dr_setup() { # dr_setup: WD a shared worker, running, its cgroups empty, no drain file, in the answer's drain
+dr_setup() { # dr_setup: WD a shared worker, running, its cgroups empty, no drain file, in the answer's drain; the host armed, its gate ok since 1
   rm -f "$TMP/state/active-"* "$TMP/state/ctl-"* "$TMP/state/state-"* "$TMP/state/result-"* "$TMP/state/status-"* \
     "$TMP/state/nrestarts-"* "$TMP/state/inv-"* "$TMP/state/release-"* "$TMP/state/drain-"* "$TMP/state/shared-status" \
-    "$TMP/state/fail-stop-"* "$TMP/state/stop-nrestarts-"* "$TMP/srv/start-times" "$TMP/workers/"* "$TMP/manifest"
+    "$TMP/state/fail-stop-"* "$TMP/state/stop-nrestarts-"* "$TMP/state/stop-inv-"* "$TMP/state/stop-gate-"* \
+    "$TMP/state/exit-at-"* "$TMP/srv/start-times" "$TMP/workers/"* "$TMP/manifest"
   rm -rf "$TMP/srv/drain" "$DCG" "$TMP/shared-state/.agent-held"
+  mkdir -p "$TMP/shared-state" && echo '{"since":1}' >"$TMP/shared-state/armed"
   printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WD.env"
   touch "$TMP/state/active-$UD"
   mkdir -p "$DCG/$UD" "$DCG/pool-1"
@@ -3526,8 +3535,11 @@ for c in 'exit-code 76' 'success 75' 'exit-code 0' 'timeout 0'; do
   dr_run || fail "the run with a stop of $c failed"
   [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: ${c% *}/${c#* }\"}]" ]] || fail "a stop of $c: $(dreports)"
   [[ "$(said drain_failed)" == 1 ]] || fail "a stop of $c is not said"
+  # Listed again (the same drain: a control plane that restarted): told again, said once, never asked.
   dr_run || fail "the second run with a stop of $c failed"
-  [[ "$(dreports)" == '[]' && "$(said drain_failed)" == 0 && "$(ctl)" != *POST* ]] || fail "a stop of $c was said, asked or released again: $(dreports) $(ctl)"
+  [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: ${c% *}/${c#* }\"}]" ]] ||
+    fail "a stop of $c listed again was not told again: $(dreports)"
+  [[ "$(said drain_failed)" == 0 && "$(ctl)" != *POST* ]] || fail "a stop of $c was said or asked again: $(ctl)"
 done
 # Restarted by systemd between the drained answer and the stop (NRestarts moved): unit_failed, not
 # a release, though the stop it then saw was clean.
@@ -3536,7 +3548,29 @@ printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
 echo 1 >"$TMP/state/stop-nrestarts-$UD"
 dr_run || fail 'the run with a restart before the stop failed'
 [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: restarted\"}]" ]] || fail "a unit restarted since the ask: $(dreports)"
-pass 'a stop whose Result is not success, whose ExecMainStatus is not 0 (76, 75) or whose unit restarted since the ask is drain_failed unit_failed, said once, never released'
+# Another process stopped (its InvocationID not the asked one's: systemd keeps it once inactive).
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+echo inv2 >"$TMP/state/stop-inv-$UD"
+dr_run || fail 'the run with another invocation stopped failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: restarted\"}]" ]] || fail "another invocation stopped: $(dreports)"
+# The stop fails: unit_failed stop failed, never released.
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+touch "$TMP/state/fail-stop-$UD"
+dr_run || fail 'the run with a failed stop failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: stop failed\"}]" ]] || fail "a failed stop: $(dreports)"
+# A gate that closes during the stop (a peer's cut): the release is held, the stop kept; sent once
+# the gate is ok again.
+dr_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+printf '{"state":"recovering","since":7,"reason":"fence"}\n' >"$TMP/state/stop-gate-$UD"
+dr_run || fail 'the run with the gate closing mid-pass failed'
+[[ "$(dreports)" == '[]' && -e "$DF" ]] || fail "a release behind a gate closed mid-pass: $(dreports)"
+rm -f "$TMP/state/shared-status" "$TMP/state/stop-gate-$UD"
+dr_run || fail 'the run after the gate reopened failed'
+[[ "$(dreports)" == "$RELEASED" && ! -e "$DF" ]] || fail "the held release was not sent once the gate reopened: $(dreports)"
+pass 'a stop whose Result is not success, whose ExecMainStatus is not 0 (76, 75), whose unit restarted (NRestarts, InvocationID) or failed to stop is drain_failed unit_failed, told again while listed and said once; a gate that closes mid-pass holds the release'
 
 # 67. a worker that dies mid-drain, or is restarted fresh by systemd, is drain_failed unit_failed:
 #     never released idle, its new process never asked
@@ -3563,7 +3597,23 @@ echo inv2 >"$TMP/state/inv-$UD"
 dr_run || fail 'the run after a manual restart failed'
 [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: restarted\"}]" && "$(ctl)" != *POST* ]] ||
   fail "a manually restarted worker: $(dreports) $(ctl)"
-pass 'a worker that dies mid-drain or is restarted (NRestarts, invocation) is drain_failed unit_failed: never released idle, the new process never asked'
+# Asked, then stopped cleanly by someone else (success/0): released idle only when the armed host's
+# gate reopened after its exit (a recovery cut and probed again since); otherwise unit_failed, an
+# unarmed host's included.
+for c in 'armed 1000 released' 'armed 400 failed' 'unarmed 1000 failed'; do
+  read -r arm gs outcome <<<"$c"
+  dr_setup
+  printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+  dr_run || fail "the ask before the outside stop ($c) failed"
+  rm -f "$TMP/state/active-$UD"; echo 500 >"$TMP/state/exit-at-$UD"
+  printf '{"state":"ok","since":%s}\n' "$gs" >"$TMP/state/shared-status"
+  [[ "$arm" == armed ]] || rm -f "$TMP/shared-state/armed"
+  dr_run || fail "the run after the outside stop ($c) failed"
+  if [[ "$outcome" == released ]]; then want="[{\"buildId\":\"$HD\",\"event\":\"released\",\"ownerEpoch\":3,\"idle\":true}]"
+  else want="[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: success/0\"}]"; fi
+  [[ "$(dreports)" == "$want" ]] || fail "an asked unit stopped outside the drain ($c): $(dreports)"
+done
+pass 'a worker that dies mid-drain or is restarted (NRestarts, invocation) is drain_failed unit_failed, the new process never asked; one stopped outside the drain is released idle only after a cut since its exit on an armed host'
 
 # 68. a cgroup left populated (a pool-N VM, or the unit's own) is drain_failed cgroup_left
 for cg in pool-1 "$UD"; do
@@ -3583,6 +3633,25 @@ rm -f "$TMP/state/active-$UD"
 dr_run || fail 'the idle run failed'
 [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"released\",\"ownerEpoch\":3,\"idle\":true}]" ]] || fail "the idle release: $(dreports)"
 [[ "$(ctl)" == '' && ! -e "$DF" ]] || fail "an idle unit was asked: $(ctl)"
+# Never asked, its last exit not clean (a fence's 76): released idle only after a cut since that exit
+# on an armed host; an unarmed host's, or one whose gate opened before the exit, is unit_failed.
+for c in 'armed 1000 released' 'armed 400 failed' 'armed 500 failed' 'unarmed 1000 failed'; do
+  read -r arm gs outcome <<<"$c"
+  dr_setup
+  rm -f "$TMP/state/active-$UD"; echo failed >"$TMP/state/state-$UD"; echo exit-code >"$TMP/state/result-$UD"; echo 76 >"$TMP/state/status-$UD"
+  echo 500 >"$TMP/state/exit-at-$UD"
+  printf '{"state":"ok","since":%s}\n' "$gs" >"$TMP/state/shared-status"
+  [[ "$arm" == armed ]] || rm -f "$TMP/shared-state/armed"
+  dr_run || fail "the idle run with an exit 76 ($c) failed"
+  if [[ "$outcome" == released ]]; then want="[{\"buildId\":\"$HD\",\"event\":\"released\",\"ownerEpoch\":3,\"idle\":true}]"
+  else want="[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: exit-code/76\"}]"; fi
+  [[ "$(dreports)" == "$want" ]] || fail "an idle unit that exited 76 ($c): $(dreports)"
+done
+# Its Result success but its status not 0 (a relay loss's 75): not clean.
+dr_setup
+rm -f "$TMP/state/active-$UD"; echo 75 >"$TMP/state/status-$UD"
+dr_run || fail 'the idle run with an exit 75 failed'
+[[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"unit_failed: success/75\"}]" ]] || fail "an idle unit that exited 75: $(dreports)"
 dr_setup
 rm -f "$TMP/state/active-$UD"
 echo 'populated 1' >"$DCG/pool-1/cgroup.events"
@@ -3601,6 +3670,24 @@ echo 404 >"$TMP/state/ctl-post-status-$WD"
 dr_run || fail 'the 404 run failed'
 [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"worker_too_old\"}]" ]] || fail "a 404: $(dreports)"
 grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a worker too old to drain'
+# Listed again after it: the same drain (since and grace unchanged: a control plane that restarted
+# and forgot the failure) is told the failure again each run; another one (an undrain and a drain:
+# a new since; or an edited grace) is a new attempt, asked afresh.
+rm -f "$TMP/state/ctl-post-status-$WD"; printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+for r in 1 2; do
+  dr_run || fail "the same drain's run $r after a failure failed"
+  [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"worker_too_old\"}]" && "$(ctl)" != *POST* ]] ||
+    fail "the same drain listed again (run $r): $(dreports) $(ctl)"
+done
+for edit in '.drain[0].since = 2000' '.drain[0].graceSeconds = 60'; do
+  dr_setup
+  echo 404 >"$TMP/state/ctl-post-status-$WD"
+  dr_run || fail "the failure before \`$edit\` failed"
+  rm -f "$TMP/state/ctl-post-status-$WD"; printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+  jq "$edit" "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+  dr_run || fail "the run after \`$edit\` failed"
+  [[ "$(ctl)" == *POST* && "$(dreports)" == "$RELEASED" ]] || fail "a new drain after a failure (\`$edit\`) was not tried afresh: $(dreports) $(ctl)"
+done
 dr_setup
 dr_run || fail 'the no-socket run failed'
 [[ "$(dreports)" == "[{\"buildId\":\"$HD\",\"event\":\"drain_failed\",\"reason\":\"no_answer\"}]" ]] || fail "no socket: $(dreports)"
@@ -3691,7 +3778,18 @@ grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a serving worker with 
 rm -f "$TMP/state/ctl-calls"
 wo || fail 'the unshared lost-file run failed'
 [[ "$(ctl)" == '' ]] || fail "DELETE /drain was sent without SBX_SHARED: $(ctl)"
-pass 'a run worker with a drain file is undone (DELETE /drain), or stopped and started again when closed or failed; one with none is sent DELETE /drain (a lost file), only on a shared host'
+# Behind a closed gate: neither the undo nor the sweep sends anything, stops or starts; the file is kept.
+for f in file none; do
+  dr_setup
+  if [[ "$f" == file ]]; then printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"; dr_run || fail 'the ask before the gated undo failed'; fi
+  dr_answer run
+  printf '{"undone":false,"state":"drained"}' >"$TMP/state/ctl-delete-$WD"
+  printf '{"state":"recovering","since":7,"reason":"fence"}\n' >"$TMP/state/shared-status"
+  dr_run || fail "the gated undo run ($f) failed"
+  [[ "$(ctl)" == '' ]] && ! grep -qE "systemctl (stop|start) $UD" "$MOCK_LOG" || fail "an undo behind a closed gate ($f): $(ctl)"
+  [[ "$f" == none || -e "$DF" ]] || fail 'an undo behind a closed gate dropped the drain file'
+done
+pass 'a run worker with a drain file is undone (DELETE /drain), or stopped and started again when closed or failed; one with none is sent DELETE /drain (a lost file), only on a shared host; behind a closed gate neither is'
 
 # 72. a worker both in preempt and in drain is drained, not preempted
 dr_setup
@@ -3702,14 +3800,52 @@ dr_run || fail 'the preempt-and-drain run failed'
 [[ ! -e "$TMP/state/drain-calls" && "$(ctl)" == *POST* ]] || fail "a worker in preempt and drain was preempted: $(ctl)"
 grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'a draining worker in preempt was stopped'
 [[ "$(dreports)" == '[]' ]] || fail "a worker in preempt and drain was reported: $(dreports)"
+[[ "$(said preempt_skipped)" == 1 ]] || fail 'the preempt skip is not said'
+dr_run || fail 'the second preempt-and-drain run failed'
+[[ "$(said preempt_skipped)" == 0 ]] || fail 'the preempt skip was said twice'
 # A malformed entry: an error line, nothing asked.
 dr_setup
 jq '.drain[0].ownerEpoch = "3"' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
 dr_run || fail 'the malformed drain run failed'
 [[ "$(ctl)" == '' ]] && grep -q '"agent":"error","why":"a drain entry is malformed' "$TMP/out" || fail "a malformed drain entry was asked: $(ctl)"
-rm -rf "$TMP/srv/drain" "$DCG" "$DSH"; rm -f "$TMP/workers/"* "$TMP/state/active-"* "$TMP/state/ctl-"*
+# A worker in both run and drain is not started by the start loop.
+dr_setup
+rm -f "$TMP/state/active-$UD"; echo exit-code >"$TMP/state/result-$UD"; echo 1 >"$TMP/state/status-$UD"
+jq --arg h "$HD" --arg w "$WD" '.run = [{template: "tpl-d", buildId: $h, worker: $w}]' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" &&
+  mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+dr_run || fail 'the run-and-drain run failed'
+grep -q "systemctl start $UD" "$MOCK_LOG" && fail 'the start loop started a worker listed in drain'
+# A drain file that cannot be written: an error line, the worker not asked.
+dr_setup
+mkdir -p "$TMP/srv"; : >"$TMP/srv/drain"
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the unwritable drain file run failed'
+[[ "$(ctl)" == '' && "$(dreports)" == '[]' ]] || fail "asked with no drain file written: $(ctl)"
+grep -q "\"why\":\"the drain file of worker $WD could not be written: not asked to drain\"" "$TMP/out" || fail 'the unwritable drain file is not an error line'
+rm -f "$TMP/srv/drain"
+rm -rf "$TMP/srv/drain" "$DCG"; rm -f "$TMP/workers/"* "$TMP/state/active-"* "$TMP/state/ctl-"*
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
-pass 'a worker in both preempt and drain is drained, not preempted; a malformed drain entry is an error line, nothing asked'
+pass 'a worker in both preempt and drain is drained, not preempted (said once); one in run and drain is not started; an unwritable drain file asks nothing; a malformed drain entry is an error line, nothing asked'
+
+# 73. a worker whose worker-defaults.env changed is drain_builds' alone while it is listed in drain:
+#     not asked drain-if-idle, stopped or reinstalled (reinstall_stale), but asked to drain
+renew_setup
+rm -f "$TMP/state/drain-"* "$TMP/state/ctl-"*
+rm -rf "$TMP/srv/drain"
+printf 'SH_WORKSPACE_SHARED=1\n' >>"$TMP/workers/$WA.env"
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":true}' >"$TMP/state/drain-$WA"; printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WA"
+jq -n --arg h "$HA" --arg w "$WA" '{run: [], stop: [], starting: [], drain: [{worker: $w, buildId: $h, ownerEpoch: 3, graceSeconds: 30, since: 1000}]}' \
+  >"$TMP/state/wanted-answer"
+SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$DSH" MOCK_NOW=100 ai || fail 'the stale drained run failed'
+grep -q -- '-X POST http://localhost/drain-if-idle' "$MOCK_LOG" && fail 'a worker being drained was asked drain-if-idle for its reinstall'
+grep -q '^install-host ' "$MOCK_LOG" && fail 'a worker being drained was reinstalled'
+grep -q "systemctl stop sbx-worker@$WA.service" "$MOCK_LOG" && fail 'a draining worker was stopped for its reinstall'
+grep -q "^POST $WA " "$TMP/state/ctl-calls" || fail 'a stale worker in drain was not asked to drain'
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+rm -rf "$TMP/srv/drain" "$DSH"; rm -f "$TMP/state/ctl-"* "$TMP/state/drain-"*
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass 'a stale-defaults worker listed in drain is drained, never drain-if-idled, stopped or reinstalled for its defaults'
 
 # 63. A journal read never stalls the run. systemd starts the units with SIGPIPE ignored unless they
 #     say IgnoreSIGPIPE=no, and bash cannot un-ignore a signal ignored at its start: journalctl piped
