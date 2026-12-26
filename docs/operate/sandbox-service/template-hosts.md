@@ -1154,6 +1154,11 @@ must reach the host's mount namespace, as recovery's does. Check it with
 
 **What it costs:**
 
+- **It watches only workers whose id is a shell name.** It reads the shared workers as the recovery
+  does: an env file `workers/<id>.env` whose id starts with a letter or `_` and holds only letters,
+  digits and `_`. Token-admitted workers are always `sbx_...`, so this touches only an
+  operator-named static shared worker whose id starts with a digit, which the agent otherwise
+  accepts: neither the watch nor the recovery acts on it. Start such a worker's id with a letter.
 - **A legitimate trace of a shared worker is killed.** `gdb -p`, `gcore`, a CRIU checkpoint or
   anything else that holds the worker stopped for `SBX_SHARED_STOPPED_S` (10 s at the default) ends
   in the kill and the cut. There is no exemption: don't trace a shared worker in place.
@@ -1443,7 +1448,8 @@ holds a build at the first of these that fails, in this order:
 | `shared_root_not_ok`        | the host's own shared root is `recovering` or `unknown`                                                                 | wait for the recovery, or fix the root ([Shared-root recovery](#shared-root-recovery)). A host that reports `stale` or `unreachable` is lost instead: its builds move after `T_fence`                                                   |
 | `no_failover_target`        | no other fresh, shared host that is not draining holds a verified copy                                                  | wait for a copy to land ([Distribution copies](#distribution-copies-publish-and-copy)), or bring another host back; a host where the copy is `incompatible` never takes it                                                              |
 | `target_shared_root_not_ok` | every such host reports its shared root other than `ok`                                                                 | recover that host's shared root                                                                                                                                                                                                         |
-| `worker_shared`             | another build carries the same worker and is not released with it                                                       | clear the other build's hold: both move together or neither does                                                                                                                                                                        |
+| `worker_shared`             | another build carries the same worker and is not released with it                                                       | clear the other build's hold: one worker's builds are released together, to one host, or not at all                                                                                                                                     |
+| `no_common_target`          | the builds that share its worker each have a target, but no host is a target of all of them                             | wait for a copy of each to land on one host; the agent's report for the first releases all of them, and its reports for the others then answer `stale`                                                                                  |
 
 A held build keeps serving and answers no 503. Once its cause is gone, the next pass releases it
 (a `drain_failed` one only once the drain is set again).
@@ -1469,8 +1475,10 @@ stays held until the drain is set again. **To retry, change the grace, or undrai
 The agent tells a new attempt from a repeat by the drain's start and its grace; an edit keeps the
 start, so an edit of the reason alone does not retry: the agent tells the control plane the same
 failure again. The control plane keeps the failure in memory only: after a restart it lists the
-build in `drain` again, and the agent, seeing the same drain, sends the failure again at every pass
-without asking the worker.
+build in `drain` again. The agent dropped its drain file at the pass that put the build back in
+`run`, so it starts a new attempt from scratch: it asks the worker again, checks the stop again and
+attests again, which is safe. Only a restart before that pass finds the file, and then the agent,
+seeing the same drain, sends the failure again at every pass without asking the worker.
 
 - **A fence during a drain mostly stays failed.** A 75 is restarted by systemd, which moves
   `NRestarts`: `unit_failed: restarted`. A 76 is not restarted and closes the gate, and the agent
@@ -1496,9 +1504,13 @@ without asking the worker.
 `mocactl sbx admin undrain <host>`: the host takes new builds again. A build not yet released runs
 on: it was never stopped. A worker asked but not yet closed is undone (`DELETE /drain`) and serves
 again; one already closed is stopped and started again by the agent in the same pass. A release that
-arrives after the undrain is refused and changes nothing. Builds already moved stay where they are.
+arrives after the undrain is refused and changes nothing. One that the control plane was already
+checking when the undrain landed can still move the build: that is safe, since its stop was
+attested, and the build serves from its new owner. Builds already moved stay where they are.
 An agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
-once to every running shared worker, so none is left refusing everything.
+once to every running shared worker, so none is left refusing everything; a worker the answer also
+lists in `preempt` is left to preemption until it no longer does (a drain-if-idle mark refuses work
+too, and undoes itself).
 
 ### The agent's lines
 
@@ -1511,7 +1523,8 @@ once to every running shared worker, so none is left refusing everything.
   summary counts `"drained":n`.
 - `{"agent":"release_refused","worker":...,"reason":...}`: kept, and sent again next pass after the
   same checks of the stop (`live`: a relay still holds the build; or a hold); `stale` and `missing`
-  are forgotten.
+  are forgotten. A worker that carries two builds says `released` for the first and
+  `release_refused` `stale` for the other: the first report moved both.
 - `{"agent":"drain_failed","worker":...,"why":...}`: [Failed drains](#failed-drains).
 - `{"agent":"undrained","worker":...}`: a drain undone.
 - `{"agent":"preempt_skipped","worker":...,"why":"draining"}`: a worker in both `preempt` and

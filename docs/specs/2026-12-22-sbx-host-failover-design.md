@@ -498,13 +498,15 @@ parse costs only its own build: the read of all records names it as malformed, a
 its builder and never marked.
 
 **As built (plan 4c): the release.** A drain moves a build with its own script, `release`
-(`RELEASE`), on the draining host's report that it stopped the worker (§6.5). It takes the host and
-the epoch the agent was asked to release at, and the target the control plane chose, and checks,
-in order: no record `missing`; a malformed one an error; another host or another epoch `stale`; the
-target is the record's host, an error; a fresh live marker `live`; else it writes
-`{host: to, epoch + 1}` with no marker and no `orphanAt`, and answers `moved`. It reads no
-`orphanAt`: a release needs no orphan mark, and clears one left over. Nothing is written on any
-other answer. It is one step, with no `releasedAt` mark: a mark followed by a later move would leave
+(`RELEASE`), on the draining host's report that it stopped the worker (§6.5). It takes the target the
+control plane chose and, for every build the stopped worker carries, the host and the epoch to
+release it at, and checks each build in turn: no record `missing`; a malformed one an error; another
+host or another epoch `stale`; the target is the record's host, an error; a fresh live marker
+`live`. Only when every build passes does it write each `{host: to, epoch + 1}` with no marker and
+no `orphanAt`, and answer `moved`; otherwise the first build refused names the answer, and nothing
+is written. One worker's builds move together, in one script over the one hash, or none does: one
+worker id never runs on two hosts. It reads no `orphanAt`: a release needs no orphan mark, and
+clears one left over. It is one step, with no `releasedAt` mark: a mark followed by a later move would leave
 a window in which an attach through a relay that does not read the mark could be followed by the
 move. The agent re-sends its report at each pass instead, checking the stop again each time, so the
 attestation is fresh when the move lands. Why no wait is safe:
@@ -1022,6 +1024,7 @@ condition below holds, and otherwise held running, with the first that fails:
 | `no_failover_target`        | no other fresh, shared, not draining host holds a verified copy it may be issued a token for                                                                                                                                                         |
 | `target_shared_root_not_ok` | every such host reports its shared root other than `ok`                                                                                                                                                                                              |
 | `worker_shared`             | another build carries the same worker and is not released with it                                                                                                                                                                                    |
+| `no_common_target`          | the builds one worker carries each have a target, but no host is a target of all of them                                                                                                                                                             |
 
 **A drain never stops a worker it cannot move.** A held build stays in `run`, keeps serving and is
 shown with its reason in the operator view: stopping it would only make its sandboxes unavailable
@@ -1082,22 +1085,34 @@ worker's workspaces are not on the shared root), `worker_too_old` (no `/drain`: 
 **The release** (§6.2's `RELEASE`). On `released` the control plane checks, from its own state, not
 a cache: the record names the host at that epoch (`stale`, `missing`: the agent forgets the
 entry); the host is draining (`not_draining`) and heard within 60 s (`host_silent`); and
-`drainDecisions` on the report releases the build (any hold is its reason). Then the script. `moved`
-answers `{moved, ownerEpoch}`, is logged, audited `build_moved` with `cause: drain`, recorded on the
-template's stream (`event: released`, `to`), told to placement as a detach, and wakes the new
+`drainDecisions` on the report releases the build (any hold is its reason). Then the script, for the
+build and every other build its worker carries (all released by the same decision, to one target:
+the best host that is a target of all of them), all moving or none. A sibling's record that refuses
+answers `live` for a live marker and `worker_shared` otherwise, never the sibling's own `stale`,
+which would have the agent forget a build that has not moved. The agent's report for a sibling that
+moved with it then finds the record moved, `stale`, and the agent forgets it. `moved`
+answers `{moved, ownerEpoch}`, is logged, audited `build_moved` with `cause: drain` for each build
+moved, recorded on each template's stream (`event: released`, `to`), told to placement as a detach, and wakes the new
 owner's held read; the 503 stops at once, and the new owner starts the worker as a first use
 (`409 template_not_active`, already a wait). Every refusal is `409 release_refused` with its reason,
 and the agent re-sends its report each pass after checking the stop again. A release refused for
 want of a target leaves the build stopped until the next decision holds it and lists it in `run`
-again, and the agent starts it.
+again, and the agent starts it. A sweep tick or a wanted answer that read the record before a release
+landed sets no drain state for the moved build (the control plane remembers the epoch it released),
+so it does not answer `503 draining` from its new owner. A wanted answer that cannot read the
+records (a failed read: it cannot tell a release from a hold) lists in `drain` again what its last
+decided answer listed, less what moved, failed or was undrained since, so a store blip does not
+undo a drain in progress.
 
 **A failed drain.** A `drain_failed` holds the build: back in `run` (the agent drops its drain file
 and starts the worker again), its release refused `drain_failed`, until an admin sets the drain
 again. Any change clears it: an edited grace or reason, or an undrain and a new drain; an identical
 repeat writes nothing and does not. The control plane keeps the failure in process memory only, so a
-restart lists the build in `drain` again. The agent tells a retry from that by the drain's identity,
-its `since` and `graceSeconds`: the same identity re-sends the stored failure at every pass without
-asking the worker again, a different one is a new attempt. An edit keeps `since`, so a reason-only
+restart lists the build in `drain` again. Once the failed build is back in `run`, the agent's next
+pass drops its drain file; a restart after that is a new attempt from a fresh baseline (safe: it
+asks, checks and attests again). Only a restart before that pass finds the file, and the agent
+tells it by the drain's identity, its `since` and `graceSeconds`: the same identity re-sends the
+stored failure at every pass without asking the worker again, a different one is a new attempt. An edit keeps `since`, so a reason-only
 edit is indistinguishable from a restart and does not retry: to retry, change the grace, or undrain
 and drain again. A fence during a drain mostly ends here: a 75 is restarted by systemd, which moves
 `NRestarts` (`unit_failed: restarted`). A 76 leaves the unit failed and the gate shut: the agent
@@ -1107,7 +1122,8 @@ build idle (its 503 may read `drain_overdue` meanwhile).
 **The undrain race is safe.** An undrain makes the build a plain `run` entry again. A worker asked
 but not closed is undone by `DELETE /drain` and serves again; one closed is stopped and started by
 the agent's start loop in the same pass. A late `released` after the undrain is refused
-(`not_draining` or `stale`), and the record is unchanged. An agent that lost its drain files, or
+(`not_draining` or `stale`), and the record is unchanged; one whose check of the drain came just
+before the undrain can still move the build, which is safe: its stop was attested. An agent that lost its drain files, or
 restarted, sends `DELETE /drain` once to each running shared `run` worker, so no worker is left
 refusing everything.
 
