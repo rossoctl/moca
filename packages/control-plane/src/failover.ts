@@ -167,9 +167,25 @@ export class FailoverMemory {
     this.loggedOverdue.delete(buildId);
     this.firstReleaseS.delete(buildId);
   }
+  /**
+   * The drain's release moved the build off its owner at `fromEpoch` (releaseOwnership): setDrain
+   * sets no drain state for a release decided at that epoch (a sweep tick or a wanted answer that
+   * read the record before the move), so the moved build does not answer `503 draining` until the
+   * next tick. Kept until a tick reads the record at another epoch (prune) or the record goes.
+   */
+  released(buildId: string, fromEpoch: number): void {
+    this.releasedFrom.set(buildId, fromEpoch);
+  }
+  /** Forgets the release marks a read of the records (owners) has caught up with. */
+  prune(owners: ReadonlyMap<string, { epoch: number }>): void {
+    for (const [id, e] of [...this.releasedFrom])
+      if (owners.get(id)?.epoch !== e) this.releasedFrom.delete(id);
+  }
   /** Forgets every build but these: one whose record is gone has no state. */
   retain(buildIds: ReadonlySet<string>): void {
     for (const id of [...this.states.keys()]) if (!buildIds.has(id)) this.delete(id);
+    for (const id of [...this.releasedFrom.keys()])
+      if (!buildIds.has(id)) this.releasedFrom.delete(id);
   }
   /**
    * Forgets every drain state of `host`'s but `keep`'s: all of them at its undrain, so its builds
@@ -187,15 +203,18 @@ export class FailoverMemory {
    * forgotten with it (moved, held, undrained, drain_failed, orphaned); a restart forgets it too,
    * and the new process counts from its own first release. `force`: the sweep's own decision,
    * which replaces a wait or stuck the crash path no longer holds; else (the wanted answer) the
-   * crash path's state wins until the sweep decides again. True when the kind changed.
+   * crash path's state wins until the sweep decides again. Nothing, false, for a release decided at
+   * `r.epoch` when the build was released off that epoch since (released). True when the kind
+   * changed.
    */
   setDrain(
     buildId: string,
     host: string,
-    r: { since: number; graceS: number },
+    r: { since: number; graceS: number; epoch?: number },
     nowMs: number,
     force = false,
   ): boolean {
+    if (r.epoch !== undefined && this.releasedFrom.get(buildId) === r.epoch) return false;
     const old = this.states.get(buildId);
     if (!force && old && old.kind !== 'drain') return false;
     const first = this.firstReleaseS.get(buildId) ?? Math.floor(nowMs / 1000);
@@ -218,6 +237,8 @@ export class FailoverMemory {
   }
   /** buildId -> when this process first released it, epoch s, while its state is `drain`. */
   private readonly firstReleaseS = new Map<string, number>();
+  /** buildId -> the owner epoch a drain's release moved it off (released). */
+  private readonly releasedFrom = new Map<string, number>();
 }
 
 /**
@@ -707,6 +728,7 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
       console.error(`failover: host ${h} has no readable report; no decision for its builds`);
     }
   mem.retain(new Set(all.owners.keys()));
+  mem.prune(all.owners);
   // The crash path's decisions win: a build it marks, waits on, finds stuck or moves is not drained
   // (plan 4c D7, failoverDecisions).
   const {
@@ -730,7 +752,10 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
   for (const [buildId, r] of drains) {
     // The sweep's own decision: it replaces a wait or stuck the crash path no longer holds.
     const changed = mem.setDrain(buildId, r.host, r, nowMs, true);
-    const until = (mem.state(buildId) as { until: number }).until;
+    const s = mem.state(buildId);
+    // None: released since this tick read its record (FailoverMemory.released).
+    if (s?.kind !== 'drain') continue;
+    const until = s.until;
     if (changed)
       console.error(
         `failover: build ${buildId} is being drained off ${r.host}; due to move by ${isoOfMs(until)}`,

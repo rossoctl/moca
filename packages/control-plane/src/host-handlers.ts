@@ -1120,8 +1120,10 @@ async function releaseOwnership(
     const id = x.buildId;
     const epoch = (id === buildId ? ownerEpoch : x.epoch) + 1;
     // Moved: no longer draining. It answers as any build of its new owner's at once (the target
-    // starting it), not at the sweep's next tick.
+    // starting it), not at the sweep's next tick, and a tick that read the record before the move
+    // sets no drain state for it again (FailoverMemory.released).
     deps.failover?.delete(id);
+    deps.failover?.released(id, epoch - 1);
     // It no longer runs here, as after `detached`, in both views placement reads.
     st.running = st.running.filter((y) => y !== id);
     if (st.refused) delete st.refused[id];

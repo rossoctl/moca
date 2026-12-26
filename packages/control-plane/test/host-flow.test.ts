@@ -13,7 +13,7 @@ import {
   wantedVersion,
   workerIdOf,
 } from '../src/host-handlers.js';
-import { FailoverMemory } from '../src/failover.js';
+import { FailoverMemory, sweepFailover } from '../src/failover.js';
 import { MemoryHostFenceStore } from '../src/host-fence.js';
 import { WantedWake } from '../src/wanted-wake.js';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
@@ -3036,6 +3036,33 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
       // Readable again: decided, released, the state as it was.
       expect(ids((await wanted(d, 'host-1')).drain)).toEqual([HASH]);
       expect(mem.state(HASH)).toEqual(DRAINING);
+    });
+
+    it('a sweep tick that read the record before the release sets no drain state for the moved build (final review M3)', async () => {
+      const { d, mem } = await withMemory();
+      await wanted(d, 'host-1');
+      // The tick reads the records, then waits on the host records while the release lands.
+      let go!: () => void;
+      const held = new Promise<void>((r) => (go = r));
+      const fenceAll = d.hostFence!.all.bind(d.hostFence!);
+      let read!: () => void;
+      const reading = new Promise<void>((r) => (read = r));
+      vi.spyOn(d.hostFence!, 'all').mockImplementationOnce(async () => {
+        read();
+        await held;
+        return fenceAll();
+      });
+      const tick = sweepFailover(d);
+      await reading;
+      await released(d);
+      expect(mem.state(HASH)).toBeUndefined();
+      go();
+      await tick;
+      expect(mem.state(HASH)).toBeUndefined();
+      expect(await codeOf(() => create(d))).not.toBe('host_unavailable');
+      // The next tick reads the moved record: nothing to drain, and the mark is pruned.
+      await sweepFailover(d);
+      expect(mem.state(HASH)).toBeUndefined();
     });
 
     it('an idle build held relay_unchecked, released late: due from its release, not born overdue', async () => {
