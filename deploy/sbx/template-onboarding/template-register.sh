@@ -125,11 +125,12 @@ cp_file() {
   kubectl exec -n "$NS" deploy/moca-control-plane -c control-plane -- \
     sh -c 'f="$SH_PROVENANCE_DIR/$1"; [ ! -e "$f" ] || cat "$f"' sh "$1" </dev/null 2>/dev/null
 }
-# The live sandboxes whose record names worker $1, one id per line (the control plane's sbx: keys:
-# sbx:live scores each live id by its expiry; a delete takes it out).
+# The live sandboxes whose record names worker $1, one id per line (the control plane's keys,
+# sandbox-redis.ts: sbx:live scores each live id by its expiry, a delete takes it out; the record is
+# the hash sbx:sandbox:<id>).
 LIVE_LUA='local out = {}
 for _, id in ipairs(redis.call("ZRANGEBYSCORE", KEYS[1], "(" .. ARGV[1], "+inf")) do
-  if redis.call("HGET", "sbx:" .. id, "worker") == ARGV[2] then out[#out + 1] = id end
+  if redis.call("HGET", "sbx:sandbox:" .. id, "worker") == ARGV[2] then out[#out + 1] = id end
 end
 return out'
 live_on() {
@@ -147,7 +148,7 @@ check_migrated() {
   [[ -n "$mig" ]] && jq -e --arg w "$w" '.migrations | has($w)' <<<"$mig" >/dev/null 2>&1 ||
     die "$w was never migrated (no migration in the control plane's migrations.json): --retire-migrated is for a migrated worker (mocactl sbx admin migrate); --remove drops a template"
   state="$(jq -r --arg w "$w" '.migrations[$w].state' <<<"$mig")"
-  [[ "$state" == done ]] || die "$w's migration is $state, not done: finish it (or migrate it again) before retiring it"
+  [[ "$state" == "done" ]] || die "$w's migration is $state, not done: finish it (or migrate it again) before retiring it"
   jq -e --arg w "$w" '.migrations[$w] | .acked == .attempt' <<<"$mig" >/dev/null ||
     die "$w's migration is done, but its host has not acknowledged it yet: wait for the host agent's next pass"
   build="$(jq -r --arg w "$w" '[.builds[]? | select(.worker == $w and (.buildId | startswith("sha256:") | not))][0] // empty | "\(.buildId) \(.status)"' <<<"$doc" 2>/dev/null)"
@@ -222,6 +223,10 @@ elif [[ -n "$MIGRATED" ]]; then
         { n = split($2, ws, ","); out = ""; for (i = 1; i <= n; i++) if (ws[i] != w) out = out (out == "" ? "" : ",") ws[i]
           print $1, out }' | paste -sd ';' -)"
       CHANGES+=("$W dropped from SBX_EGRESS_HOSTS")
+      for h in $(printf '%s' "$NEW_EGRESS" | tr ';' '\n' | sed -n 's/^\([^=]*\)=$/\1/p'); do
+        [[ ";$EGRESS;" == *";$h=;"* ]] ||
+          CHANGES+=("host $h is left with no worker in SBX_EGRESS_HOSTS: setup.sh accepts that only for a host in SBX_TEMPLATE_HOSTS (its agent installs what it serves); otherwise drop its entry by hand")
+      done
     fi
   fi
 else

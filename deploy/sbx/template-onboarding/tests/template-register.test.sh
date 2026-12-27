@@ -144,13 +144,25 @@ cat >"$TMP/kubectl" <<'MOCK'
 printf 'kubectl %s\n' "$*" >>"$TMP_LOG.kubectl"
 [[ -z "${MOCK_OFFLINE:-}" ]] || { echo 'Unable to connect to the server: dial tcp: i/o timeout' >&2; exit 1; }
 case "$*" in
-*redis-cli*) [[ ! -f "$MOCK_CP/live" ]] || cat "$MOCK_CP/live" ;;
+*redis-cli*)
+  # redis-cli --raw EVAL LUA 1 KEY NOW WORKER, evaluated over the fake store: KEY must be sbx:live
+  # (the ids in $MOCK_CP/live), and each id's record is read at the key the Lua names
+  # ($MOCK_CP/redis/<that key>, holding its worker), as the control plane writes it.
+  lua="${*: -5:1}" key="${*: -3:1}" w="${*: -1}"
+  [[ "$key" == sbx:live ]] || { echo "mock redis: KEYS[1] is $key, not sbx:live" >&2; exit 1; }
+  prefix="$(printf '%s\n' "$lua" | sed -n 's/.*"HGET", "\([^"]*\)" \.\. id.*/\1/p')"
+  [[ -n "$prefix" ]] || { echo 'mock redis: the Lua reads no record key' >&2; exit 1; }
+  for id in $(cat "$MOCK_CP/live" 2>/dev/null); do
+    f="$MOCK_CP/redis/$prefix$id"
+    [[ -f "$f" && "$(cat "$f")" == "$w" ]] && echo "$id"
+  done
+  exit 0 ;;
 *deploy/moca-control-plane*) f="$MOCK_CP/${*: -1}"; [[ ! -f "$f" ]] || cat "$f" ;;
 *) echo "mock kubectl: unhandled: $*" >&2; exit 1 ;;
 esac
 MOCK
 chmod +x "$TMP/kubectl"
-mkdir -p "$TMP/cp/catalog"
+mkdir -p "$TMP/cp/catalog" "$TMP/cp/redis"
 export PATH="$TMP:$PATH" MOCK_CP="$TMP/cp"
 OLD2=sbx_default_w2
 reset_w2() {
@@ -169,7 +181,10 @@ EOF
   jq -n --arg w "$OLD2" '{migrations: {($w): {worker: $w, state: "done", attempt: 1, acked: 1}}}' >"$MOCK_CP/migrations.json"
   jq -n --arg w "$OLD2" '{id: "default-w2", builds: [{buildId: "imported:0123456789ab", worker: $w, status: "retired"}]}' \
     >"$MOCK_CP/catalog/default-w2.json"
-  printf '' >"$MOCK_CP/live"
+  # One live sandbox, on another worker: what the Lua reads must filter it out.
+  printf '%s\n' sbx-9 >"$MOCK_CP/live"
+  rm -f "$MOCK_CP/redis/"*
+  printf 'sbx_default' >"$MOCK_CP/redis/sbx:sandbox:sbx-9"
   : >"$TMP_LOG.kubectl"
   unset MOCK_OFFLINE
 }
@@ -192,6 +207,18 @@ run --retire-migrated "$OLD2" || fail 'a second retire-migrated failed'
 grep -q 'nothing to change' "$TMP/out" || fail 'a second retire-migrated was not a no-op'
 pass 'retire-migrated marks the entry retired, drops the worker from SBX_WORKERS and SBX_EGRESS_HOSTS, and is a no-op twice'
 
+# A host left with no worker in SBX_EGRESS_HOSTS (review N4): kept as kvm-b=, with the hint that
+# setup.sh accepts that only for a template host.
+reset_w2
+grep -v '^SBX_EGRESS_HOSTS=' "$TMP/sbx.env" >"$TMP/e" && cat "$TMP/e" >"$TMP/sbx.env"
+printf 'SBX_EGRESS_HOSTS="kvm-a=sbx_default;kvm-b=%s"\n' "$OLD2" >>"$TMP/sbx.env"
+run --retire-migrated "$OLD2" || fail 'a retire-migrated leaving a host with no worker failed'
+[[ "$(egress_line)" == 'SBX_EGRESS_HOSTS="kvm-a=sbx_default;kvm-b="' ]] || fail "SBX_EGRESS_HOSTS is $(egress_line)"
+grep -q "host kvm-b is left with no worker in SBX_EGRESS_HOSTS: setup.sh accepts that only for a host in SBX_TEMPLATE_HOSTS" "$TMP/out" ||
+  fail 'no SBX_TEMPLATE_HOSTS hint for a host left with no worker'
+grep -q 'kvm-a is left' "$TMP/out" && fail 'a host keeping its workers got the hint'
+pass 'a host left with no worker is kept empty, with the SBX_TEMPLATE_HOSTS hint'
+
 # Each refusal changes nothing and names why.
 refused_w2() { # refused_w2 WANT: after reset_w2 and a change, refused naming WANT
   local want="$1" rc=0
@@ -212,7 +239,8 @@ reset_w2; rm "$MOCK_CP/migrations.json"
 refused_w2 "$OLD2 was never migrated"
 reset_w2; jq '.builds[0].status = "registered"' "$MOCK_CP/catalog/default-w2.json" >"$TMP/c" && mv "$TMP/c" "$MOCK_CP/catalog/default-w2.json"
 refused_w2 "retire it in the control plane first: mocactl sbx templates retire default-w2 --build imported:0123456789ab"
-reset_w2; printf '%s\n' sbx-1 sbx-2 >"$MOCK_CP/live"
+reset_w2; printf '%s\n' sbx-1 sbx-2 >>"$MOCK_CP/live"
+printf '%s' "$OLD2" >"$MOCK_CP/redis/sbx:sandbox:sbx-1"; printf '%s' "$OLD2" >"$MOCK_CP/redis/sbx:sandbox:sbx-2"
 refused_w2 "2 live sandboxes still name $OLD2 (sbx-1 sbx-2)"
 reset_w2; grep -v '^SBX_TEMPLATE_STORE=' "$TMP/sbx.env" >"$TMP/e" && cat "$TMP/e" >"$TMP/sbx.env"
 refused_w2 'needs the template store (SBX_TEMPLATE_STORE=1'
