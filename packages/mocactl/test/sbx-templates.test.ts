@@ -1064,6 +1064,33 @@ describe('sbx templates activate and deactivate (§6.3)', () => {
     expect(w.io.outs.join('')).toContain(`my-python ${BUILD_ID} active, leased until`);
   });
 
+  it("--wait: a migrating worker's 503 is waited on, naming the template, never as its host's (plan 5 D8)", async () => {
+    let tries = 0;
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        ++tries === 1
+          ? hostUnavailable({ migrating: true, until: 600 }, '5')
+          : { status: 200, body: LEASE },
+      [BUILD_PATH]: () => ({ status: 200, body: build({ readiness: 'active' }) }),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: true })).toBe(SBX_EXIT.ok);
+    expect(w.slept).toEqual([5_000]);
+    expect(w.io.errs).toEqual([
+      "my-python: waiting: template my-python's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it serves again by 1970-01-01T00:10:00Z",
+    ]);
+  });
+
+  it("without --wait, a migrating worker's 503 fails at once naming the template", async () => {
+    const w = waiting({
+      'POST /v1/templates/my-python/activate': () =>
+        hostUnavailable({ migrating: true, until: 600 }, '5'),
+    });
+    expect(await cmdActivate(w.c, 'my-python', { wait: false })).toBe(SBX_EXIT.failed);
+    expect(w.io.errs.join('')).toContain(
+      "template my-python's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it serves again by 1970-01-01T00:10:00Z; run it again with --wait to wait for it",
+    );
+  });
+
   it('--wait: exits 5 when host_unavailable outlasts --timeout', async () => {
     const w = waiting({
       'POST /v1/templates/my-python/activate': () =>
@@ -4271,6 +4298,19 @@ describe('templates build --replicas and the replica column (host failover plan 
       ]),
     ).toBe(2);
     expect(w.err()).toMatch(/--replicas makes one template's replica set: give one --spec/);
+    expect(
+      await w.run([
+        'templates',
+        'build',
+        'default',
+        '--spec',
+        spec,
+        '--replicas',
+        '2',
+        '--dry-run',
+      ]),
+    ).toBe(2);
+    expect(w.err()).toMatch(/--dry-run checks one build's inputs: it takes no --replicas/);
     expect(await w.run(['templates', 'show', 'default', '--replicas', '2'])).toBe(2);
     expect(w.err()).toMatch(/--replicas only applies to templates create and build/);
     expect(w.cp.calls).toEqual([]);
@@ -4312,6 +4352,17 @@ describe('templates build --replicas and the replica column (host failover plan 
     expect(lines.find((l) => l.includes(R0))).toMatch(/active +- +0 +hf5-a$/);
     expect(lines.find((l) => l.includes(R1))).toMatch(/active +- +1 +-$/);
     expect(lines.find((l) => l.includes(BUILD_ID))).toMatch(/default +- +-$/);
+    // --build: that replica's row, with its owner too.
+    const one = world({
+      [`GET /v1/templates/default/builds/${encodeURIComponent(R0)}`]: () => ({
+        status: 200,
+        body: build({ buildId: R0, tags: [], replica: 0 }),
+      }),
+      'GET /v1/admin/failover': () => ({ status: 200, body: view }),
+    });
+    expect(await one.run(['templates', 'show', 'default', '--build', R0])).toBe(0);
+    expect(one.out().split('\n')[0]).toMatch(/TAGS +REPLICA +OWNER$/);
+    expect(one.out().split('\n')[1]).toMatch(/- +0 +hf5-a$/);
     // --json: the template as answered, no view read.
     const calls = w.cp.calls.length;
     expect(await w.run(['templates', 'show', 'default', '--json'])).toBe(0);

@@ -1160,7 +1160,11 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
   try {
     if (build !== undefined) {
       const b = await c.api.getTemplateBuild(id, build);
-      c.io.out(c.json ? JSON.stringify(b) + '\n' : buildTable([b], clock(c).now()));
+      c.io.out(
+        c.json
+          ? JSON.stringify(b) + '\n'
+          : buildTable([b], clock(c).now(), undefined, await replicaOwners(c, [b])),
+      );
       return SBX_EXIT.ok;
     }
     const t = await c.api.getTemplate(id);
@@ -1843,11 +1847,12 @@ export async function cmdActivate(
             c.rt.now(),
             `template ${sanitizeRemote(id)}'s host`,
             'run it again with --wait to wait for it',
+            sanitizeRemote(id),
           );
         if (!(opts.wait && (lost || err.code === 'no_active_slot'))) throw err;
         say(
           lost
-            ? sanitizeRemote(hostUnavailableText(err, c.rt.now(), 'its host'))
+            ? sanitizeRemote(hostUnavailableText(err, c.rt.now(), 'its host', id))
             : err.reason === 'memory'
               ? 'no host holding it has the memory for its worker now'
               : err.reason === 'not_held'

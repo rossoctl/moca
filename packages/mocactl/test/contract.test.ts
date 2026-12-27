@@ -629,6 +629,80 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     for (const k of reasons) expect(MOVE_REFUSED[k], k).toBeDefined();
   });
 
+  it('the nested fields the plan 5 commands read are in their schemas', () => {
+    const props = (name: string) =>
+      Object.keys(resolveSchema(openapi.components.schemas[name]).properties);
+    expect(props('Migration')).toEqual(
+      expect.arrayContaining([
+        'worker',
+        'host',
+        'from',
+        'to',
+        'graceSeconds',
+        'since',
+        'state',
+        'keys',
+        'reason',
+        'drainedAt',
+        'attempt',
+        'undoEnded',
+        'movedBack',
+      ]),
+    );
+    const mig = resolveSchema(openapi.components.schemas.Migration);
+    expect(Object.keys(mig.properties.to.properties)).toEqual(
+      expect.arrayContaining(['template', 'buildId', 'worker']),
+    );
+    expect(Object.keys(mig.properties.from.properties)).toEqual(
+      expect.arrayContaining(['template', 'buildId']),
+    );
+    expect(props('FailoverMigration')).toEqual(
+      expect.arrayContaining([
+        'worker',
+        'host',
+        'to',
+        'state',
+        'attempt',
+        'ageS',
+        'until',
+        'overdue',
+        'keyCount',
+        'reason',
+        'undoEnded',
+      ]),
+    );
+    const set = resolveSchema(openapi.components.schemas.ReplicaSet);
+    expect(Object.keys(set.properties)).toEqual(
+      expect.arrayContaining(['template', 'members', 'coLocated']),
+    );
+    expect(Object.keys(set.properties.members.items.properties)).toEqual(
+      expect.arrayContaining(['buildId', 'replica', 'owner']),
+    );
+    expect(props('FailoverMove')).toEqual(
+      expect.arrayContaining([
+        'buildId',
+        'template',
+        'host',
+        'epoch',
+        'asked',
+        'by',
+        'since',
+        'state',
+        'to',
+        'hold',
+        'holdDetail',
+      ]),
+    );
+    expect(props('BuildMove')).toEqual(
+      expect.arrayContaining(['to', 'host', 'epoch', 'by', 'graceSeconds']),
+    );
+    expect(props('TemplateBuild')).toContain('replica');
+    const queued = resolveSchema(openapi.components.schemas.TemplateQueued);
+    expect(Object.keys(queued.properties.replicas.items.properties)).toEqual(
+      expect.arrayContaining(['replica', 'handle', 'buildId', 'status', 'reused']),
+    );
+  });
+
   it('every copy_refused reason has words', () => {
     for (const k of openapi.components.schemas.CopyRefusal.enum as string[])
       expect(COPY_REFUSED[k], k).toBeDefined();

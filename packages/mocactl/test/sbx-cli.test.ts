@@ -563,8 +563,43 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       ).toBe(0);
       expect(k.slept).toEqual([5_000]);
       expect(io.errs).toContain(
-        "sbx: the sandbox's worker is being migrated to the default's replicas; it serves again by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
+        "sbx: the sandbox's worker is being migrated (or moved back); it serves again by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
       );
+    });
+
+    it("words the 503 of an undo draining the replica the sandbox is on as the migration's, never its host's (plan 5 D10)", async () => {
+      const { home, env, io } = setup();
+      const m = minting([
+        () => ({
+          status: 503,
+          body: {
+            error: 'host_unavailable',
+            message:
+              "template 'default': worker sbx_default_b is draining to move hf5_default_2's workspaces back",
+            readiness: 'unavailable',
+            reason: 'host_unavailable',
+            migrating: true,
+            until: 4102444800,
+          },
+          headers: { 'retry-after': '5' },
+        }),
+        minted,
+      ]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(io.errs).toContain(
+        "sbx: the sandbox's worker is being migrated (or moved back); it serves again by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
+      );
+      expect(io.errs.join('\n')).not.toMatch(/host is (unavailable|being drained)/);
     });
 
     it('gives up on host_unavailable at the same 10-minute bound', async () => {
@@ -1766,12 +1801,12 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       { template: 'default' },
     );
     expect(slept).toEqual([5_000, 30_000]);
-    const said = io.errs.filter((e) => e.startsWith('sbx: the sandbox'));
+    const said = io.errs.filter((e) => e.startsWith('sbx: template'));
     expect(said).toEqual([
-      "sbx: the sandbox's worker is being migrated to the default's replicas; it serves again by 1970-01-01T00:10:00Z; retrying in 5 s",
-      "sbx: the sandbox's worker is being migrated to the default's replicas; it was due to serve again by 1970-01-01T00:10:00Z, and is overdue (its host's agent may still be moving files); retrying in 30 s",
+      "sbx: template default's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it serves again by 1970-01-01T00:10:00Z; retrying in 5 s",
+      "sbx: template default's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it was due to serve again by 1970-01-01T00:10:00Z, and is overdue (its host's agent may still be moving files); retrying in 30 s",
     ]);
-    for (const l of said) expect(l).not.toMatch(/taken over|unavailable|drained/);
+    for (const l of said) expect(l).not.toMatch(/taken over|unavailable|drained|replicas/);
   });
 
   it("gives up on a migrating worker's 503 at the create keeping migrating, in the migration's words", async () => {
@@ -1791,7 +1826,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       until: 1000,
       migrating: true,
       message:
-        "the sandbox's worker is being migrated to the default's replicas; it serves again by 1970-01-01T00:16:40Z",
+        "template default's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it serves again by 1970-01-01T00:16:40Z",
     });
   });
 

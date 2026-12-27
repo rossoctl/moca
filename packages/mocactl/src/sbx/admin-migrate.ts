@@ -3,6 +3,7 @@ import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
 import { cell, iso, shortId, writing } from './admin-failover.js';
 import type { SbxMigration } from './api.js';
 import { columns, failed, SBX_EXIT, type SbxCtx } from './commands.js';
+import { retryWaitMs } from './exec.js';
 import { DRAIN_HOLD } from './unavailable.js';
 
 /**
@@ -66,6 +67,8 @@ export const COPY_REFUSED: Record<string, string> = {
 export const MIGRATE_WAIT_S = 2400;
 /** How often `--wait` reads the migrations: the 503's Retry-After (MIGRATE_RETRY_S). */
 const MIGRATE_POLL_MS = 5000;
+/** A migration's grace when none is given (the start route's default). */
+const MIGRATE_GRACE_DEFAULT_S = 60;
 /** A move's grace when none is given (the control plane's MOVE_GRACE_DEFAULT_S). */
 const MOVE_GRACE_DEFAULT_S = 60;
 
@@ -117,11 +120,11 @@ function stepText(m: SbxMigration): string {
  */
 async function follow(
   c: SbxCtx,
-  worker: string,
-  attempt: number,
+  start: { migration: SbxMigration; record: string | null },
   undo: boolean,
   timeoutS: number,
 ): Promise<number> {
+  const { worker, attempt } = start.migration;
   const sleep = c.sleep ?? c.rt.sleep;
   const now = c.now ?? c.rt.now;
   const end = now() + timeoutS * 1000;
@@ -129,15 +132,15 @@ async function follow(
   let said = '';
   for (;;) {
     let m: SbxMigration | undefined;
-    let read = true;
+    // A control plane unreachable for a moment, or a 5xx: read again after its Retry-After.
+    let unread: ApiError | undefined;
     try {
       m = (await c.api.listMigrations()).migrations.find((x) => x.worker === worker);
     } catch (err) {
-      // A control plane unreachable for a moment, or a 5xx: read again.
       if (!(err instanceof ApiError && (err.status === 0 || err.status >= 500))) throw err;
-      read = false;
+      unread = err;
     }
-    if (read) {
+    if (!unread) {
       if (!m) {
         c.io.err(`sbx: ${w}: no migration of it is listed any more`);
         return SBX_EXIT.failed;
@@ -150,7 +153,9 @@ async function follow(
       }
       const ended = endOf(m, undo);
       if (ended !== undefined) {
-        if (c.json) c.io.out(JSON.stringify({ migration: m }) + '\n');
+        // One document at the end (as `templates activate --wait --json`): the start's answer, with
+        // the migration as it ended.
+        if (c.json) c.io.out(JSON.stringify({ ...start, migration: m }) + '\n');
         if (ended.ok) {
           if (!c.json) c.io.out(`${w}: ${ended.text}\n`);
           return SBX_EXIT.ok;
@@ -169,7 +174,7 @@ async function follow(
       );
       return SBX_EXIT.timedOut;
     }
-    await sleep(Math.min(MIGRATE_POLL_MS, left), c.signal);
+    await sleep(unread ? retryWaitMs(unread, left) : Math.min(MIGRATE_POLL_MS, left), c.signal);
     if (c.signal?.aborted) return SBX_EXIT.interrupted;
   }
 }
@@ -207,14 +212,33 @@ export async function cmdAdminMigrate(
   c: SbxCtx,
   worker: string,
   body: { to?: string; host?: string; graceSeconds?: number },
-  wait: { wait: boolean; timeoutS?: number },
+  wait: { yes: boolean; wait: boolean; timeoutS?: number },
 ): Promise<number> {
+  const w = sanitizeCell(worker);
   try {
+    // It drains a live worker: without --yes, what it would do (no read: the start judges it).
+    if (!wait.yes) {
+      if (c.json) c.io.out(JSON.stringify({ preview: true, worker, ...body }) + '\n');
+      else {
+        const grace = body.graceSeconds ?? MIGRATE_GRACE_DEFAULT_S;
+        c.io.out(
+          `would migrate ${w}${body.host ? ` on ${sanitizeCell(body.host)}` : ''} to ` +
+            (body.to
+              ? `build ${sanitizeCell(body.to)}`
+              : 'the kept-active replica of its template, else of default, that its host owns') +
+            `: its host's agent drains, stops and disables ${w} (commands in flight get ${grace} s), then moves each workspace into the target's shared root\n` +
+            `meanwhile its sandboxes wait (503 migrating); each one's record names the target once its files are moved, and a failure moves them back and starts ${w} again\n`,
+        );
+      }
+      c.io.err('sbx: preview: nothing changed: run again with --yes to start it');
+      return SBX_EXIT.ok;
+    }
     if (!(await writing(c))) return SBX_EXIT.failed;
     const r = await c.api.startMigration({ worker, ...body });
     const m = r.migration;
-    if (c.json) c.io.out(JSON.stringify(r) + '\n');
-    else {
+    if (c.json) {
+      if (!wait.wait) c.io.out(JSON.stringify(r) + '\n');
+    } else {
       c.io.out(
         `${cell(m.worker)}: migrating on ${cell(m.host)} to ${target(m)}, attempt ${cell(m.attempt)}, grace ${cell(m.graceSeconds)} s; ` +
           'its sandboxes wait (503 migrating) until it is done\n',
@@ -223,7 +247,7 @@ export async function cmdAdminMigrate(
         c.io.out("follow it with 'mocactl sbx admin migrations', or run it with --wait\n");
     }
     if (!wait.wait) return SBX_EXIT.ok;
-    return await follow(c, worker, m.attempt, false, wait.timeoutS ?? MIGRATE_WAIT_S);
+    return await follow(c, r, false, wait.timeoutS ?? MIGRATE_WAIT_S);
   } catch (err) {
     return refused(c, err, 'migration_refused', MIGRATION_REFUSED);
   }
@@ -256,7 +280,11 @@ export async function cmdAdminUndo(
         c.io.out(
           `would undo ${w}'s migration on ${cell(m.host)} (attempt ${cell(m.attempt)}, done): its ${keyCount(m)} workspaces move back from ${target(m)} to ${w}, and their sandboxes' records follow\n` +
             `meanwhile every sandbox on ${cell(m.to.worker)} waits (503 migrating); sandboxes created on it since the migration stay there\n` +
-            `if the default tag names the replica, tag it back to ${cell(m.from.template)}'s old build first, so new creates go back to the old worker\n`,
+            // Within one template (not a fold such as default-w2 into default) its default tag may
+            // name the replica since the flip: it goes back first (D10).
+            (m.from.template === m.to.template
+              ? `if template ${cell(m.to.template)}'s default tag names the replica, move it back first, so new creates go back to ${w}: mocactl sbx templates tag ${cell(m.to.template)} default --build ${cell(m.from.buildId)}\n`
+              : ''),
         );
       c.io.err('sbx: preview: nothing changed: run again with --yes to undo it');
       return SBX_EXIT.ok;
@@ -264,21 +292,53 @@ export async function cmdAdminUndo(
     if (!(await writing(c))) return SBX_EXIT.failed;
     const r = await c.api.undoMigration(worker);
     const m = r.migration;
-    if (c.json) c.io.out(JSON.stringify(r) + '\n');
-    else
+    if (c.json) {
+      if (!opts.wait) c.io.out(JSON.stringify(r) + '\n');
+    } else
       c.io.out(
         `${w}: undoing on ${cell(m.host)}, attempt ${cell(m.attempt)}: ${cell(m.to.worker)} drains and its ${keyCount(m)} workspaces move back to ${w}\n`,
       );
     if (!opts.wait) return SBX_EXIT.ok;
-    return await follow(c, worker, m.attempt, true, opts.timeoutS ?? MIGRATE_WAIT_S);
+    return await follow(c, r, true, opts.timeoutS ?? MIGRATE_WAIT_S);
   } catch (err) {
     return refused(c, err, 'migration_refused', MIGRATION_REFUSED);
   }
 }
 
 /** `sbx admin migrate WORKER --cancel`: a migration, or an undo, before its files are moved. */
-export async function cmdAdminMigrateCancel(c: SbxCtx, worker: string): Promise<number> {
+export async function cmdAdminMigrateCancel(
+  c: SbxCtx,
+  worker: string,
+  yes: boolean,
+): Promise<number> {
+  const w = sanitizeCell(worker);
   try {
+    if (!yes) {
+      const m = (await c.api.listMigrations()).migrations.find((x) => x.worker === worker);
+      if (!m) {
+        c.io.err(`sbx: ${w}: no migration of it is listed (see mocactl sbx admin migrations)`);
+        return SBX_EXIT.failed;
+      }
+      if (m.state !== 'draining' && m.state !== 'undoing') {
+        c.io.err(
+          `sbx: ${w}: its migration is ${cell(m.state)}: ${
+            m.state === 'moved'
+              ? MIGRATION_REFUSED.moved
+              : 'only a draining migration or an undoing one is cancelled'
+          }`,
+        );
+        return SBX_EXIT.failed;
+      }
+      if (c.json) c.io.out(JSON.stringify({ preview: true, migration: m }) + '\n');
+      else
+        c.io.out(
+          m.state === 'draining'
+            ? `would cancel ${w}'s migration on ${cell(m.host)} (attempt ${cell(m.attempt)}, draining): its agent moves back what it moved, and ${w} serves again\n`
+            : `would cancel ${w}'s undo on ${cell(m.host)} (attempt ${cell(m.attempt)}, undoing): its agent moves the keys back into ${cell(m.to.worker)}'s root, and its sandboxes stay there\n`,
+        );
+      c.io.err('sbx: preview: nothing changed: run again with --yes to cancel it');
+      return SBX_EXIT.ok;
+    }
     if (!(await writing(c))) return SBX_EXIT.failed;
     const r = await c.api.cancelMigration(worker);
     const m = r.migration;
@@ -393,8 +453,21 @@ export async function cmdAdminMove(
 }
 
 /** `sbx admin move BUILD --cancel`: the request goes, and the worker runs on where it is. */
-export async function cmdAdminMoveCancel(c: SbxCtx, build: string): Promise<number> {
+export async function cmdAdminMoveCancel(c: SbxCtx, build: string, yes: boolean): Promise<number> {
+  const b = sanitizeCell(build);
   try {
+    if (!yes) {
+      const mv = ((await c.api.getFailoverView()).moves ?? []).find((x) => x.buildId === build);
+      if (c.json) c.io.out(JSON.stringify({ preview: true, build, move: mv ?? null }) + '\n');
+      else
+        c.io.out(
+          mv
+            ? `would cancel the move of ${b} asked of ${cell(mv.host)} by ${cell(mv.by)} at ${iso(mv.since)}: its worker runs on where it is (once released, it has moved, and the cancel changes nothing)\n`
+            : `the failover view lists no move of ${b}: the cancel would change nothing (or the build is named by its handle)\n`,
+        );
+      c.io.err('sbx: preview: nothing changed: run again with --yes to cancel it');
+      return SBX_EXIT.ok;
+    }
     if (!(await writing(c))) return SBX_EXIT.failed;
     const r = await c.api.deleteBuildMove(build);
     if (c.json) c.io.out(JSON.stringify(r) + '\n');
@@ -416,8 +489,19 @@ export async function cmdAdminClearCopy(
   id: string,
   build: string,
   host: string,
+  yes: boolean,
 ): Promise<number> {
   try {
+    if (!yes) {
+      const h = sanitizeCell(host);
+      if (c.json) c.io.out(JSON.stringify({ preview: true, templateId: id, build, host }) + '\n');
+      else
+        c.io.out(
+          `would clear ${h}'s sticky incompatible copy mark of ${sanitizeCell(id)} ${sanitizeCell(build)}: the next wanted pass lists the copy to ${h} again, and its agent copies and probes it; do it once the host is fixed (its egress CA, kernel or firmware)\n`,
+        );
+      c.io.err('sbx: preview: nothing changed: run again with --yes to clear it');
+      return SBX_EXIT.ok;
+    }
     if (!(await writing(c))) return SBX_EXIT.failed;
     const r = await c.api.clearCopyFailure(id, build, host);
     if (c.json) {

@@ -85,7 +85,18 @@ const refusal =
 describe('mocactl sbx admin migrate', () => {
   it('sends the worker, and --to, --host and --grace when given; prints the migration', async () => {
     const { code, out, err, calls } = await run(
-      ['admin', 'migrate', 'hf5_default_2', '--to', 'b-x', '--host', 'hf5-b', '--grace', '90'],
+      [
+        'admin',
+        'migrate',
+        'hf5_default_2',
+        '--to',
+        'b-x',
+        '--host',
+        'hf5-b',
+        '--grace',
+        '90',
+        '--yes',
+      ],
       {
         'POST /v1/admin/migrations': () => ({
           status: 200,
@@ -111,28 +122,34 @@ describe('mocactl sbx admin migrate', () => {
 
   it('with no flag sends the worker alone (the default target and grace); --json prints the answer', async () => {
     const body = { migration: migration(), record: RECORD };
-    const { code, out, calls } = await run(['admin', 'migrate', 'hf5_default_2', '--json'], {
-      'POST /v1/admin/migrations': () => ({ status: 200, body }),
-    });
+    const { code, out, calls } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--yes', '--json'],
+      {
+        'POST /v1/admin/migrations': () => ({ status: 200, body }),
+      },
+    );
     expect(code).toBe(0);
     expect(calls[0]!.body).toEqual({ worker: 'hf5_default_2' });
     expect(JSON.parse(out)).toEqual(body);
   });
 
   it('--wait follows the migration to done, saying each step, on the fake API (no clock)', async () => {
-    const { code, out, err, calls } = await run(['admin', 'migrate', 'hf5_default_2', '--wait'], {
-      'POST /v1/admin/migrations': () => ({
-        status: 200,
-        body: { migration: migration(), record: RECORD },
-      }),
-      ...listing(
-        [migration()],
-        [migration({ drainedAt: NOW })],
-        [migration({ drainedAt: NOW })],
-        [migration({ state: 'moved', drainedAt: NOW, keys: ['k1', 'k2'] })],
-        [migration({ state: 'done', drainedAt: NOW, keys: ['k1', 'k2'], endedAt: NOW + 9 })],
-      ),
-    });
+    const { code, out, err, calls } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--yes', '--wait'],
+      {
+        'POST /v1/admin/migrations': () => ({
+          status: 200,
+          body: { migration: migration(), record: RECORD },
+        }),
+        ...listing(
+          [migration()],
+          [migration({ drainedAt: NOW })],
+          [migration({ drainedAt: NOW })],
+          [migration({ state: 'moved', drainedAt: NOW, keys: ['k1', 'k2'] })],
+          [migration({ state: 'done', drainedAt: NOW, keys: ['k1', 'k2'], endedAt: NOW + 9 })],
+        ),
+      },
+    );
     expect(code).toBe(0);
     expect(calls.filter((c) => c.method === 'GET')).toHaveLength(5);
     expect(err.split('\n').filter((l) => l.startsWith('hf5_default_2:'))).toEqual([
@@ -145,8 +162,71 @@ describe('mocactl sbx admin migrate', () => {
     );
   });
 
+  it('without --yes previews the start (it drains a live worker), and posts nothing', async () => {
+    const { code, out, err, calls } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--host', 'hf5-b', '--grace', '90'],
+      { 'POST /v1/admin/migrations': () => ({ status: 200, body: {} }) },
+    );
+    expect(code).toBe(0);
+    expect(calls).toEqual([]);
+    expect(out).toBe(
+      "would migrate hf5_default_2 on hf5-b to the kept-active replica of its template, else of default, that its host owns: its host's agent drains, stops and disables hf5_default_2 (commands in flight get 90 s), then moves each workspace into the target's shared root\n" +
+        "meanwhile its sandboxes wait (503 migrating); each one's record names the target once its files are moved, and a failure moves them back and starts hf5_default_2 again\n",
+    );
+    expect(err).toContain('sbx: preview: nothing changed: run again with --yes to start it');
+    const j = await run(['admin', 'migrate', 'hf5_default_2', '--to', 'b-x', '--json'], {});
+    expect(JSON.parse(j.out)).toEqual({
+      preview: true,
+      worker: 'hf5_default_2',
+      to: 'b-x',
+    });
+  });
+
+  it('--wait reads again after a 5xx or a lost control plane, sleeping its Retry-After (default 30 s)', async () => {
+    let n = 0;
+    const answers: (() => unknown)[] = [
+      () => ({
+        status: 503,
+        body: { error: 'redis_unavailable' },
+        headers: { 'retry-after': '7' },
+      }),
+      () => new TypeError('fetch failed'),
+      () => ({ status: 200, body: { migrations: [migration({ state: 'done', keys: ['k'] })] } }),
+    ];
+    const { code, slept, calls } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--yes', '--wait'],
+      {
+        'POST /v1/admin/migrations': () => ({
+          status: 200,
+          body: { migration: migration(), record: RECORD },
+        }),
+        'GET /v1/admin/migrations': () => answers[Math.min(n++, 2)]!() as never,
+      },
+    );
+    expect(code).toBe(0);
+    expect(calls.filter((c) => c.method === 'GET').length).toBeGreaterThanOrEqual(3);
+    expect(slept.slice(0, 2)).toEqual([7_000, 30_000]);
+  });
+
+  it('--wait --json prints one final document, as templates activate --wait --json does', async () => {
+    const final = migration({ state: 'done', keys: ['k1'], drainedAt: NOW, endedAt: NOW + 9 });
+    const { code, out } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--yes', '--wait', '--json'],
+      {
+        'POST /v1/admin/migrations': () => ({
+          status: 200,
+          body: { migration: migration(), record: RECORD },
+        }),
+        ...listing([migration()], [final]),
+      },
+    );
+    expect(code).toBe(0);
+    expect(out.trim().split('\n')).toHaveLength(1);
+    expect(JSON.parse(out)).toEqual({ migration: final, record: RECORD });
+  });
+
   it('--wait ends 1 on failed, with the reason; the old worker serves again', async () => {
-    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--wait'], {
+    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--yes', '--wait'], {
       'POST /v1/admin/migrations': () => ({
         status: 200,
         body: { migration: migration(), record: RECORD },
@@ -160,7 +240,7 @@ describe('mocactl sbx admin migrate', () => {
   });
 
   it('--wait names a refusal reason in words when the migration failed with one', async () => {
-    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--wait'], {
+    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--yes', '--wait'], {
       'POST /v1/admin/migrations': () => ({
         status: 200,
         body: { migration: migration(), record: RECORD },
@@ -173,7 +253,7 @@ describe('mocactl sbx admin migrate', () => {
 
   it('--wait gives up past --timeout (exit 5), the migration going on', async () => {
     const { code, err, slept } = await run(
-      ['admin', 'migrate', 'hf5_default_2', '--wait', '--timeout', '12'],
+      ['admin', 'migrate', 'hf5_default_2', '--yes', '--wait', '--timeout', '12'],
       {
         'POST /v1/admin/migrations': () => ({
           status: 200,
@@ -188,7 +268,7 @@ describe('mocactl sbx admin migrate', () => {
   });
 
   it('--wait stops, exit 1, when another attempt replaces the one it follows', async () => {
-    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--wait'], {
+    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--yes', '--wait'], {
       'POST /v1/admin/migrations': () => ({
         status: 200,
         body: { migration: migration(), record: RECORD },
@@ -202,7 +282,7 @@ describe('mocactl sbx admin migrate', () => {
   });
 
   it('--wait fails when the migration is no longer listed', async () => {
-    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--wait'], {
+    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--yes', '--wait'], {
       'POST /v1/admin/migrations': () => ({
         status: 200,
         body: { migration: migration(), record: RECORD },
@@ -215,7 +295,7 @@ describe('mocactl sbx admin migrate', () => {
 
   it('a refusal names its reason in words', async () => {
     for (const reason of ['not_shared', 'relay_unchecked', 'host_busy', 'migration_open']) {
-      const { code, err } = await run(['admin', 'migrate', 'hf5_default_2'], {
+      const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--yes'], {
         'POST /v1/admin/migrations': refusal('migration_refused', reason, 'not migrated'),
       });
       expect(code, reason).toBe(1);
@@ -235,13 +315,12 @@ describe('mocactl sbx admin migrate', () => {
       ['admin', 'migrate', 'w1', '--host', 'Bad_Host'],
       ['admin', 'migrate', 'w1', '--host', 'a', '--host', 'b'],
       ['admin', 'migrate', 'w1', '--timeout', '10'],
-      ['admin', 'migrate', 'w1', '--yes'],
       ['admin', 'migrate', 'w1', '--undo', '--to', 'b-x'],
       ['admin', 'migrate', 'w1', '--undo', '--grace', '10'],
       ['admin', 'migrate', 'w1', '--undo', '--host', 'h1'],
       ['admin', 'migrate', 'w1', '--undo', '--cancel'],
       ['admin', 'migrate', 'w1', '--cancel', '--wait'],
-      ['admin', 'migrate', 'w1', '--cancel', '--yes'],
+      ['admin', 'migrate', 'w1', '--replicas', '2'],
       ['admin', 'migrations', 'w1'],
       ['admin', 'migrations', '--wait'],
       ['admin', 'drain', 'h1', '--undo'],
@@ -273,10 +352,29 @@ describe('mocactl sbx admin migrate --undo', () => {
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/admin/migrations']);
     expect(out).toBe(
       "would undo hf5_default_2's migration on hf5-b (attempt 1, done): its 2 workspaces move back from default build sha256:bbbbbbbbbbbb (worker sbx_default_bbbbbbbbbbbb) to hf5_default_2, and their sandboxes' records follow\n" +
-        'meanwhile every sandbox on sbx_default_bbbbbbbbbbbb waits (503 migrating); sandboxes created on it since the migration stay there\n' +
-        "if the default tag names the replica, tag it back to default-b's old build first, so new creates go back to the old worker\n",
+        'meanwhile every sandbox on sbx_default_bbbbbbbbbbbb waits (503 migrating); sandboxes created on it since the migration stay there\n',
     );
     expect(err).toContain('sbx: preview: nothing changed: run again with --yes to undo it');
+  });
+
+  it("a preview of a migration within one template names the tag to move back first; a fold's names none", async () => {
+    const same = migration({
+      worker: 'hf5_default_1',
+      host: 'hf5-a',
+      from: { template: 'default', buildId: 'imported:hf5_default_1' },
+      state: 'done',
+      keys: ['k1'],
+    });
+    const { code, out } = await run(
+      ['admin', 'migrate', 'hf5_default_1', '--undo'],
+      listing([same]),
+    );
+    expect(code).toBe(0);
+    expect(out).toContain(
+      "if template default's default tag names the replica, move it back first, so new creates go back to hf5_default_1: mocactl sbx templates tag default default --build imported:hf5_default_1\n",
+    );
+    const fold = await run(['admin', 'migrate', 'hf5_default_2', '--undo'], listing([done]));
+    expect(fold.out).not.toContain('templates tag');
   });
 
   it('refuses a preview of a migration that is not done, or of a worker with none, and posts nothing', async () => {
@@ -351,12 +449,15 @@ describe('mocactl sbx admin migrate --undo', () => {
 
 describe('mocactl sbx admin migrate --cancel', () => {
   it('posts the cancel and says the agent rolls back', async () => {
-    const { code, out, calls } = await run(['admin', 'migrate', 'hf5_default_2', '--cancel'], {
-      'POST /v1/admin/migrations/hf5_default_2/cancel': () => ({
-        status: 200,
-        body: { migration: migration({ state: 'failed', reason: 'cancelled' }) },
-      }),
-    });
+    const { code, out, calls } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--cancel', '--yes'],
+      {
+        'POST /v1/admin/migrations/hf5_default_2/cancel': () => ({
+          status: 200,
+          body: { migration: migration({ state: 'failed', reason: 'cancelled' }) },
+        }),
+      },
+    );
     expect(code).toBe(0);
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
       'POST /v1/admin/migrations/hf5_default_2/cancel',
@@ -366,8 +467,42 @@ describe('mocactl sbx admin migrate --cancel', () => {
     );
   });
 
+  it('without --yes previews the cancel from the list; one past moved, or not open, is refused locally', async () => {
+    const a = await run(['admin', 'migrate', 'hf5_default_2', '--cancel'], listing([migration()]));
+    expect(a.code).toBe(0);
+    expect(a.calls.map((c) => c.method)).toEqual(['GET']);
+    expect(a.out).toBe(
+      "would cancel hf5_default_2's migration on hf5-b (attempt 1, draining): its agent moves back what it moved, and hf5_default_2 serves again\n",
+    );
+    expect(a.err).toContain('sbx: preview: nothing changed: run again with --yes to cancel it');
+    const u = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--cancel'],
+      listing([migration({ state: 'undoing', attempt: 2 })]),
+    );
+    expect(u.out).toBe(
+      "would cancel hf5_default_2's undo on hf5-b (attempt 2, undoing): its agent moves the keys back into sbx_default_bbbbbbbbbbbb's root, and its sandboxes stay there\n",
+    );
+    const m = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--cancel'],
+      listing([migration({ state: 'moved' })]),
+    );
+    expect(m.code).toBe(1);
+    expect(m.err).toContain(
+      `sbx: hf5_default_2: its migration is moved: ${MIGRATION_REFUSED.moved}`,
+    );
+    const d = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--cancel'],
+      listing([migration({ state: 'done' })]),
+    );
+    expect(d.code).toBe(1);
+    expect(d.err).toContain(
+      'sbx: hf5_default_2: its migration is done: only a draining migration or an undoing one is cancelled',
+    );
+    expect([...m.calls, ...d.calls].map((c) => c.method)).toEqual(['GET', 'GET']);
+  });
+
   it('a cancel once moved is refused, in words', async () => {
-    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--cancel'], {
+    const { code, err } = await run(['admin', 'migrate', 'hf5_default_2', '--cancel', '--yes'], {
       'POST /v1/admin/migrations/hf5_default_2/cancel': refusal('migration_refused', 'moved'),
     });
     expect(code).toBe(1);
@@ -525,7 +660,7 @@ describe('mocactl sbx admin move', () => {
   });
 
   it('--cancel deletes the request', async () => {
-    const a = await run(['admin', 'move', id('b'), '--cancel'], {
+    const a = await run(['admin', 'move', id('b'), '--cancel', '--yes'], {
       [`DELETE /v1/admin/builds/${enc(id('b'))}/move`]: () => ({
         status: 200,
         body: { move: null, record: RECORD },
@@ -536,13 +671,51 @@ describe('mocactl sbx admin move', () => {
       `DELETE /v1/admin/builds/${enc(id('b'))}/move`,
     ]);
     expect(a.out).toBe(`${id('b')}: move cancelled: its worker runs on where it is\n`);
-    const b = await run(['admin', 'move', id('b'), '--cancel'], {
+    const b = await run(['admin', 'move', id('b'), '--cancel', '--yes'], {
       [`DELETE /v1/admin/builds/${enc(id('b'))}/move`]: () => ({
         status: 200,
         body: { move: null, record: null },
       }),
     });
     expect(b.out).toBe(`${id('b')}: no move was asked (or it already moved)\n`);
+  });
+
+  it('--cancel without --yes previews from the view, and deletes nothing', async () => {
+    const view = {
+      ...VIEW,
+      moves: [
+        {
+          buildId: id('b'),
+          template: 'default',
+          worker: 'sbx_default_bbbbbbbbbbbb',
+          host: 'host-a',
+          epoch: 3,
+          asked: 'host-b',
+          graceSeconds: 60,
+          by: 'github:1',
+          since: NOW,
+          state: 'asked',
+          to: 'host-b',
+          hold: null,
+          holdDetail: null,
+        },
+      ],
+    };
+    const a = await run(['admin', 'move', id('b'), '--cancel'], {
+      'GET /v1/admin/failover': () => ({ status: 200, body: view }),
+    });
+    expect(a.code).toBe(0);
+    expect(a.calls.map((c) => c.method)).toEqual(['GET']);
+    expect(a.out).toBe(
+      `would cancel the move of ${id('b')} asked of host-a by github:1 at 2025-09-04T15:33:20Z: its worker runs on where it is (once released, it has moved, and the cancel changes nothing)\n`,
+    );
+    expect(a.err).toContain('sbx: preview: nothing changed: run again with --yes to cancel it');
+    const b = await run(['admin', 'move', id('b'), '--cancel'], {
+      'GET /v1/admin/failover': () => ({ status: 200, body: VIEW }),
+    });
+    expect(b.out).toBe(
+      `the failover view lists no move of ${id('b')}: the cancel would change nothing (or the build is named by its handle)\n`,
+    );
   });
 
   it('usage: one BUILD; --to a host id; --cancel alone; no --wait', async () => {
@@ -552,7 +725,6 @@ describe('mocactl sbx admin move', () => {
       ['admin', 'move', 'b1', '--to', 'Not_A_Host'],
       ['admin', 'move', 'b1', '--grace', 'x'],
       ['admin', 'move', 'b1', '--cancel', '--to', 'h1'],
-      ['admin', 'move', 'b1', '--cancel', '--yes'],
       ['admin', 'move', 'b1', '--wait'],
       ['admin', 'move', 'b1', '--undo'],
       ['admin', 'move', 'b1', '--host', 'h1'],
@@ -569,7 +741,7 @@ describe('mocactl sbx admin clear-copy (#1454)', () => {
 
   it("deletes the host's sticky incompatible mark and says what happens next", async () => {
     const { code, out, calls } = await run(
-      ['admin', 'clear-copy', 'default', '--build', id('b'), '--host', 'host-c'],
+      ['admin', 'clear-copy', 'default', '--build', id('b'), '--host', 'host-c', '--yes'],
       {
         [`DELETE ${path}`]: () => ({
           status: 200,
@@ -591,10 +763,23 @@ describe('mocactl sbx admin clear-copy (#1454)', () => {
     );
   });
 
+  it('without --yes previews the clear, and deletes nothing', async () => {
+    const { code, out, err, calls } = await run(
+      ['admin', 'clear-copy', 'default', '--build', id('b'), '--host', 'host-c'],
+      {},
+    );
+    expect(code).toBe(0);
+    expect(calls).toEqual([]);
+    expect(out).toBe(
+      `would clear host-c's sticky incompatible copy mark of default ${id('b')}: the next wanted pass lists the copy to host-c again, and its agent copies and probes it; do it once the host is fixed (its egress CA, kernel or firmware)\n`,
+    );
+    expect(err).toContain('sbx: preview: nothing changed: run again with --yes to clear it');
+  });
+
   it('a refusal names its reason in words', async () => {
     for (const reason of ['not_incompatible', 'held']) {
       const { code, err } = await run(
-        ['admin', 'clear-copy', 'default', '--build', id('b'), '--host', 'host-c'],
+        ['admin', 'clear-copy', 'default', '--build', id('b'), '--host', 'host-c', '--yes'],
         { [`DELETE ${path}`]: refusal('copy_refused', reason) },
       );
       expect(code, reason).toBe(1);
@@ -620,12 +805,12 @@ describe('mocactl sbx admin clear-copy (#1454)', () => {
 describe('the plan 5 admin writes', () => {
   it("refuse another deployment's login before the write", async () => {
     for (const argv of [
-      ['admin', 'migrate', 'w1'],
+      ['admin', 'migrate', 'w1', '--yes'],
       ['admin', 'migrate', 'w1', '--undo', '--yes'],
-      ['admin', 'migrate', 'w1', '--cancel'],
+      ['admin', 'migrate', 'w1', '--cancel', '--yes'],
       ['admin', 'move', 'b1', '--yes'],
-      ['admin', 'move', 'b1', '--cancel'],
-      ['admin', 'clear-copy', 't1', '--build', 'b1', '--host', 'h1'],
+      ['admin', 'move', 'b1', '--cancel', '--yes'],
+      ['admin', 'clear-copy', 't1', '--build', 'b1', '--host', 'h1', '--yes'],
     ]) {
       const { home, env, io, paths } = setup();
       const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');

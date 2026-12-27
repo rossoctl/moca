@@ -79,8 +79,9 @@ const isoS = (s: number): string => new Date(s * 1000).toISOString().replace(/\.
  * A build waiting on its host (`503 host_unavailable`'s `until`, `stuck`, `draining` and `migrating`, or a
  * build's `takeoverAt`, `takeoverStuck` and `takeoverDraining`), in words, `subject` naming the
  * host ("the sandbox's host", "its host"):
- * - migrated (plan 5 D8): its worker is being migrated to the default's replicas, and serves again
- *   by `until` (overdue past it, or once the server says `migration_overdue`);
+ * - migrated (plan 5 D8, D10): its worker is being migrated, or moved back, or is a migration's
+ *   target (`template`, when the caller knows it, is named), and serves again by `until` (overdue
+ *   past it, or once the server says `migration_overdue`);
  * - drained for maintenance (plan 4c D7): the move is due by `until`, and overdue past it or once
  *   the server says `drain_overdue`. Never "taken over": the build moves, its host is not lost;
  * - lost (host failover §6.4): another host is due to take it over at `until`, or that is overdue
@@ -96,10 +97,16 @@ export function takeoverText(
   },
   nowMs: number,
   subject: string,
+  template?: string,
 ): string {
-  // Migrated (plan 5 D8): its worker, not its host, is away, and comes back by `until`.
+  // Migrated (plan 5 D8, D10): its worker, not its host, is away, and comes back by `until`. With
+  // the template known (a create, an activation), named, and the target's side said too: an undo
+  // drains the replica, and a create on an open migration's target waits for it.
   if (t.migrating) {
-    const head = `${subject.replace(/host$/, 'worker')} is being migrated to the default's replicas`;
+    const head =
+      template !== undefined
+        ? `template ${template}'s worker is being migrated (or moved back), or a migration is moving sandboxes onto it`
+        : `${subject.replace(/host$/, 'worker')} is being migrated (or moved back)`;
     if (t.until === undefined) return head;
     return t.stuck === 'migration_overdue' || t.until * 1000 <= nowMs
       ? `${head}; it was due to serve again by ${isoS(t.until)}, and is overdue (its host's agent may still be moving files)`

@@ -568,8 +568,9 @@ templates: what a sandbox is created from:
                                                  build, reused).
                                                  --dry-run: reads the policy, then its checks that
                                                  need only the inputs; nothing created.
-                                                 --replicas N (1 to 8; one --spec; admins, on a
-                                                 system-wide template, with worker tokens on):
+                                                 --replicas N (1 to 8; one --spec, no --dry-run;
+                                                 admins, on a system-wide template, with worker
+                                                 tokens on):
                                                  the build as a replica set of N builds of the
                                                  same inputs, each with its own worker and build
                                                  host; --hosts: the template host to build each
@@ -745,21 +746,24 @@ admins only:
                                                  kept with the drain. Any admin
   mocactl sbx admin undrain HOST [--json]        HOST takes new builds again (builds already moved
                                                  stay); an admin named in the settings only
-  mocactl sbx admin migrate WORKER [--to BUILD] [--host HOST] [--grace S]
+  mocactl sbx admin migrate WORKER [--to BUILD] [--host HOST] [--grace S] [--yes]
                                [--wait [--timeout S]] [--json]
                                                  migrate a declared worker's sandboxes to a store
                                                  build on its host (--to: that build's id or
-                                                 handle; default: the default's kept-active
-                                                 replica its host owns): its agent drains, stops
-                                                 and disables the old worker, moves each
-                                                 workspace into the build's shared root, and then
-                                                 each sandbox's record names the build; its
+                                                 handle; default: the kept-active replica of the
+                                                 worker's template, else of default, whose
+                                                 ownership record names that host): its agent
+                                                 drains, stops and disables the old worker, moves
+                                                 each workspace into the build's shared root, and
+                                                 then each sandbox's record names the build; its
                                                  sandboxes wait (503 migrating) meanwhile. --host:
                                                  the host of a stopped worker. --grace: for the
                                                  commands in flight, 0 to 3600 s (default 60).
-                                                 --wait: follow it to done (exit 0), failed (exit
-                                                 1, the old worker serves again) or --timeout S
-                                                 (default ${MIGRATE_WAIT_S}; exit 5, it goes on). Any admin
+                                                 Without --yes, what it would do, and nothing
+                                                 changed. --wait: follow it to done (exit 0),
+                                                 failed (exit 1, the old worker serves again) or
+                                                 --timeout S (default ${MIGRATE_WAIT_S}; exit 5, it goes on);
+                                                 with --json, one document at the end. Any admin
   mocactl sbx admin migrate WORKER --undo [--yes] [--wait [--timeout S]] [--json]
                                                  --undo: undo a done migration: the workspaces it
                                                  moved go back to WORKER and their records follow;
@@ -768,10 +772,10 @@ admins only:
                                                  Tag default back first if it names the replica.
                                                  --wait: follow it to undone (exit 0) or an undo
                                                  ended early (exit 1), up to --timeout S
-  mocactl sbx admin migrate WORKER --cancel [--json]
-                                                 cancel a migration or an undo before its files
-                                                 are reported moved: its agent moves back what it
-                                                 moved
+  mocactl sbx admin migrate WORKER --cancel [--yes] [--json]
+                                                 --cancel: a migration or an undo, before its
+                                                 files are reported moved: its agent moves back
+                                                 what it moved. Without --yes, what it would do
   mocactl sbx admin migrations [--json]          every migration: its host, target, state,
                                                  attempt, keys moved and why it failed
   mocactl sbx admin move BUILD [--to HOST] [--grace S] [--yes] [--json]
@@ -783,13 +787,16 @@ admins only:
                                                  until then); restores a co-located replica set's
                                                  spread. Without --yes, what it would do, and
                                                  nothing asked. Any admin
-  mocactl sbx admin move BUILD --cancel [--json] cancel the move: its worker runs on where it is
-  mocactl sbx admin clear-copy ID --build BUILD --host HOST [--json]
+  mocactl sbx admin move BUILD --cancel [--yes] [--json]
+                                                 --cancel: the move goes, and its worker runs on
+                                                 where it is. Without --yes, what it would do
+  mocactl sbx admin clear-copy ID --build BUILD --host HOST [--yes] [--json]
                                                  clear --host HOST's sticky incompatible copy of
                                                  --build BUILD of template ID (after fixing the
                                                  host: its egress CA, kernel or firmware): the
                                                  copy is listed to HOST again, and HOST is a move
-                                                 target once its probe passes. Any admin
+                                                 target once its probe passes. Without --yes,
+                                                 what it would do. Any admin
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
@@ -1642,13 +1649,13 @@ async function sbxMainWith(
     io.err(`sbx: --only only applies to credentials grant\n${usage}`);
     return SBX_EXIT.usage;
   }
-  // `admin migrate --undo` and `admin move` preview what they do, and write only with --yes.
+  // Every plan 5 admin write (a migration's start, undo and cancel, a move and its cancel, a copy
+  // clear) previews what it does, and writes only with --yes.
   const adminConfirming =
-    command === 'admin' &&
-    ((arg === 'migrate' && values.undo === true) || (arg === 'move' && !values.cancel));
+    command === 'admin' && (arg === 'migrate' || arg === 'move' || arg === 'clear-copy');
   if (values.yes !== undefined && !confirming && !grantingOnly && !adminConfirming) {
     io.err(
-      `sbx: --yes only applies to policy apply, policy trust remove and credentials grant --only, and to admin migrate --undo and admin move\n${usage}`,
+      `sbx: --yes only applies to policy apply, policy trust remove and credentials grant --only, and to admin migrate, move and clear-copy\n${usage}`,
     );
     return SBX_EXIT.usage;
   }
@@ -1785,6 +1792,10 @@ async function sbxMainWith(
     }
     if ((values.spec?.length ?? 0) > 1) {
       io.err(`sbx: --replicas makes one template's replica set: give one --spec\n${usage}`);
+      return SBX_EXIT.usage;
+    }
+    if (values['dry-run']) {
+      io.err(`sbx: --dry-run checks one build's inputs: it takes no --replicas\n${usage}`);
       return SBX_EXIT.usage;
     }
   }
@@ -2667,11 +2678,12 @@ async function sbxMainWith(
       if (arg === 'migrations') return cmdAdminMigrations(ctx);
       if (arg === 'migrate') {
         const wait = {
+          yes: values.yes === true,
           wait: values.wait === true,
           ...(timeout !== undefined ? { timeoutS: timeout } : {}),
         };
-        if (values.cancel) return cmdAdminMigrateCancel(ctx, extra[0]!);
-        if (values.undo) return cmdAdminUndo(ctx, extra[0]!, { yes: values.yes === true, ...wait });
+        if (values.cancel) return cmdAdminMigrateCancel(ctx, extra[0]!, wait.yes);
+        if (values.undo) return cmdAdminUndo(ctx, extra[0]!, wait);
         return cmdAdminMigrate(
           ctx,
           extra[0]!,
@@ -2684,7 +2696,7 @@ async function sbxMainWith(
         );
       }
       if (arg === 'move') {
-        if (values.cancel) return cmdAdminMoveCancel(ctx, extra[0]!);
+        if (values.cancel) return cmdAdminMoveCancel(ctx, extra[0]!, values.yes === true);
         return cmdAdminMove(
           ctx,
           extra[0]!,
@@ -2696,7 +2708,13 @@ async function sbxMainWith(
         );
       }
       if (arg === 'clear-copy')
-        return cmdAdminClearCopy(ctx, extra[0]!, values.build!, values.host![0]!);
+        return cmdAdminClearCopy(
+          ctx,
+          extra[0]!,
+          values.build!,
+          values.host![0]!,
+          values.yes === true,
+        );
       if (extra.length === 0) return cmdSubjects(ctx);
       return cmdSubjectChange(
         ctx,

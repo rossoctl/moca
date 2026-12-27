@@ -790,13 +790,13 @@ export async function createWaitingForActivation(
       )
         throw err;
       const left = ACTIVATION_WAIT_MS - Math.max(slept, c.rt.now() - start);
-      if (left <= 0) throw gaveUp(err, c.rt.now());
+      if (left <= 0) throw gaveUp(err, c.rt.now(), undefined, undefined, given.template);
       const waitMs = retryWaitMs(err, left);
       // no_active_slot's message says why; template_not_active's says only the readiness.
       const why = err.code === 'template_not_active' ? whyUnavailable(err.reason) : '';
       // A stuck reason this mocactl does not know is named as sent: sanitized as the message is.
       const text = lost
-        ? sanitizeRemote(hostUnavailableText(err, c.rt.now()))
+        ? sanitizeRemote(hostUnavailableText(err, c.rt.now(), undefined, given.template))
         : `${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}`;
       // Said when it changes, as activate says its wait: a drain answered every 5 s says it once.
       if (text !== said) c.io.err(`sbx: ${text}; retrying in ${Math.ceil(waitMs / 1000)} s`);
