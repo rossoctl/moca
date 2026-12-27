@@ -610,6 +610,14 @@ admins only:
                                                  --cancel: a migration or an undo, before its
                                                  files are reported moved: its agent moves back
                                                  what it moved. Without --yes, what it would do
+  mocactl sbx admin migrate WORKER --abandon [--moved-back K1,K2] [--yes] [--json]
+                                                 --abandon: a migration or an undo whose host is
+                                                 lost for good (silent past 60 s), ended without
+                                                 its agent; its sandboxes stop waiting, and the
+                                                 records stay as they are. --moved-back: an
+                                                 undo's keys found moved back (a .moved-<key>
+                                                 mark in the target's shared root). Without
+                                                 --yes, what it would do and the keys to check
   mocactl sbx admin migrations [--json]          every migration: its host, target, state,
                                                  attempt, keys moved and why it failed
   mocactl sbx admin move BUILD [--to HOST] [--grace S] [--yes] [--json]
