@@ -60,6 +60,7 @@ import {
   cmdAdminClearCopy,
   cmdAdminMigrate,
   cmdAdminMigrateCancel,
+  cmdAdminMigrateAbandon,
   cmdAdminMigrations,
   cmdAdminMove,
   cmdAdminMoveCancel,
@@ -776,6 +777,14 @@ admins only:
                                                  --cancel: a migration or an undo, before its
                                                  files are reported moved: its agent moves back
                                                  what it moved. Without --yes, what it would do
+  mocactl sbx admin migrate WORKER --abandon [--moved-back K1,K2] [--yes] [--json]
+                                                 --abandon: a migration or an undo whose host is
+                                                 lost for good (silent past 60 s), ended without
+                                                 its agent; its sandboxes stop waiting, and the
+                                                 records stay as they are. --moved-back: an
+                                                 undo's keys found moved back (a .moved-<key>
+                                                 mark in the target's shared root). Without
+                                                 --yes, what it would do and the keys to check
   mocactl sbx admin migrations [--json]          every migration: its host, target, state,
                                                  attempt, keys moved and why it failed
   mocactl sbx admin move BUILD [--to HOST] [--grace S] [--yes] [--json]
@@ -1477,6 +1486,8 @@ const SBX_OPTIONS = {
   to: { type: 'string' },
   undo: { type: 'boolean' },
   cancel: { type: 'boolean' },
+  abandon: { type: 'boolean' },
+  'moved-back': { type: 'string' },
   replicas: { type: 'string' },
   hosts: { type: 'string' },
   kind: { type: 'string' },
@@ -1496,6 +1507,8 @@ const SBX_OPTIONS = {
   help: { type: 'boolean', short: 'h' },
 } satisfies ParseArgsConfig['options'];
 
+/** A workspace key, as the worker's checkKey admits it (the control plane's KEY_RE). */
+const WORKSPACE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** A template host's id (openapi `host` pattern), and a declared worker's (plan 5 D8). */
 const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const WORKER_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1694,8 +1707,8 @@ async function sbxMainWith(
   const migrating = adminSub === 'migrate';
   const moving = adminSub === 'move';
   const clearingCopy = adminSub === 'clear-copy';
-  // A migration's start or undo waits with --wait; a cancel does not.
-  const migrateWaits = migrating && !values.cancel;
+  // A migration's start or undo waits with --wait; a cancel or an abandon does not.
+  const migrateWaits = migrating && !values.cancel && !values.abandon;
   if (
     values.timeout !== undefined &&
     command !== 'run' &&
@@ -1723,8 +1736,31 @@ async function sbxMainWith(
     io.err(`sbx: admin migrate takes --undo or --cancel, not both\n${usage}`);
     return SBX_EXIT.usage;
   }
-  // The start's flags: neither an undo nor a cancel takes them (the migration names them).
-  const starting = (migrating || moving) && !values.undo && !values.cancel;
+  if (values.abandon !== undefined && !migrating) {
+    io.err(`sbx: --abandon only applies to admin migrate\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.abandon && (values.undo || values.cancel)) {
+    io.err(`sbx: admin migrate --abandon takes neither --undo nor --cancel\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values['moved-back'] !== undefined && !values.abandon) {
+    io.err(`sbx: --moved-back only applies to admin migrate --abandon\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  let movedBack: string[] | undefined;
+  if (values['moved-back'] !== undefined) {
+    movedBack = values['moved-back'].split(',').map((k) => k.trim());
+    const bad = movedBack.find((k) => !WORKSPACE_KEY_RE.test(k));
+    if (bad !== undefined) {
+      io.err(
+        `sbx: --moved-back takes workspace keys, comma-separated (got '${sanitizeRemote(bad)}')\n${usage}`,
+      );
+      return SBX_EXIT.usage;
+    }
+  }
+  // The start's flags: neither an undo, a cancel nor an abandon takes them (the migration names them).
+  const starting = (migrating || moving) && !values.undo && !values.cancel && !values.abandon;
   if (values.to !== undefined && !starting) {
     io.err(
       `sbx: --to only applies to admin migrate (not --undo or --cancel) and admin move (not --cancel)\n${usage}`,
@@ -1840,7 +1876,7 @@ async function sbxMainWith(
   }
   if (values.wait !== undefined && !(activating || retiring || migrateWaits)) {
     io.err(
-      `sbx: --wait only applies to templates activate, templates retire and admin migrate (not --cancel)\n${usage}`,
+      `sbx: --wait only applies to templates activate, templates retire and admin migrate (not --cancel or --abandon)\n${usage}`,
     );
     return SBX_EXIT.usage;
   }
@@ -2683,6 +2719,7 @@ async function sbxMainWith(
           ...(timeout !== undefined ? { timeoutS: timeout } : {}),
         };
         if (values.cancel) return cmdAdminMigrateCancel(ctx, extra[0]!, wait.yes);
+        if (values.abandon) return cmdAdminMigrateAbandon(ctx, extra[0]!, movedBack, wait.yes);
         if (values.undo) return cmdAdminUndo(ctx, extra[0]!, wait);
         return cmdAdminMigrate(
           ctx,

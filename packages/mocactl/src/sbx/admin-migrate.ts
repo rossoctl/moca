@@ -360,6 +360,70 @@ export async function cmdAdminMigrateCancel(
   }
 }
 
+/**
+ * `sbx admin migrate WORKER --abandon [--moved-back K1,K2] [--yes]` (final review I4): a migration
+ * or an undo whose host was lost for good (silent past 60 s), ended without its agent. Without
+ * --yes, what it would do, read from GET /v1/admin/migrations, and nothing written: which records
+ * stay where, and which keys to check on the shared storage.
+ */
+export async function cmdAdminMigrateAbandon(
+  c: SbxCtx,
+  worker: string,
+  movedBack: string[] | undefined,
+  yes: boolean,
+): Promise<number> {
+  const w = sanitizeCell(worker);
+  try {
+    if (!yes) {
+      const m = (await c.api.listMigrations()).migrations.find((x) => x.worker === worker);
+      if (!m) {
+        c.io.err(`sbx: ${w}: no migration of it is listed (see mocactl sbx admin migrations)`);
+        return SBX_EXIT.failed;
+      }
+      const undo = m.state === 'undoing' || (m.state === 'done' && m.undoEnded === true);
+      if (m.state !== 'draining' && !undo) {
+        c.io.err(
+          `sbx: ${w}: its migration is ${cell(m.state)}: only a draining migration, or an undo not yet rolled forward, waits on its host`,
+        );
+        return SBX_EXIT.failed;
+      }
+      if (c.json)
+        c.io.out(
+          JSON.stringify({ preview: true, migration: m, ...(movedBack ? { movedBack } : {}) }) +
+            '\n',
+        );
+      else {
+        const lines = [
+          `would abandon ${w}'s ${undo ? 'undo' : 'migration'} on ${cell(m.host)} (attempt ${cell(m.attempt)}, ${cell(m.state)}): it ends without its agent, and its sandboxes no longer wait (503 migrating); the control plane refuses it unless ${cell(m.host)} has sent nothing for 60 s`,
+          undo
+            ? `the records stay on ${cell(m.to.worker)}: check ${cell(m.to.worker)}'s shared root for a .moved-<key> mark of each of its ${keyCount(m)} keys: a key with one went back to ${cell(m.host)}'s disk, and its files are lost with the host; name those with --moved-back to record them`
+            : `the records stay on ${w}, on the lost host; the keys its agent had moved into ${cell(m.to.worker)}'s shared root are named by no record: check that root for them`,
+          ...(movedBack
+            ? [`recorded as moved back: ${movedBack.map(sanitizeCell).join(', ')}`]
+            : []),
+          `should ${cell(m.host)} come back, its agent finds no entry and moves ${undo ? "its keys back into the target's root" : 'back what it moved, then starts ' + w}`,
+        ];
+        c.io.out(lines.join('\n') + '\n');
+        if (undo && m.keys?.length) c.io.out(`keys: ${m.keys.map(sanitizeCell).join(' ')}\n`);
+      }
+      c.io.err('sbx: preview: nothing changed: run again with --yes to abandon it');
+      return SBX_EXIT.ok;
+    }
+    if (!(await writing(c))) return SBX_EXIT.failed;
+    const r = await c.api.abandonMigration(worker, movedBack ? { movedBack } : {});
+    if (c.json) {
+      c.io.out(JSON.stringify(r) + '\n');
+      return SBX_EXIT.ok;
+    }
+    const m = r.migration;
+    c.io.out(`${cell(m.worker)}: abandoned (${cell(m.state)}): ${sanitizeCell(r.note)}\n`);
+    if (r.check && r.check.length > 0) c.io.out(`check: ${r.check.map(sanitizeCell).join(' ')}\n`);
+    return SBX_EXIT.ok;
+  } catch (err) {
+    return refused(c, err, 'migration_refused', MIGRATION_REFUSED);
+  }
+}
+
 /** `sbx admin migrations`: every migration, its state, attempt and why. */
 export async function cmdAdminMigrations(c: SbxCtx): Promise<number> {
   try {
@@ -380,7 +444,11 @@ export async function cmdAdminMigrations(c: SbxCtx): Promise<number> {
           cell(m.host),
           cell(m.from.template),
           `${cell(m.to.template)} ${cell(m.to.worker)}`,
-          m.undoEnded ? `${cell(m.state)} (undo ended)` : cell(m.state),
+          m.abandoned
+            ? `${cell(m.state)} (abandoned)`
+            : m.undoEnded
+              ? `${cell(m.state)} (undo ended)`
+              : cell(m.state),
           cell(m.attempt),
           iso(m.since),
           m.keys == null ? '-' : String(m.keys.length),

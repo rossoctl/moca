@@ -2183,6 +2183,22 @@ components:
           description: |
             when it became `done`, `failed` or `undone`, epoch seconds; absent while open (and from
             a record written before it was kept)
+        abandoned:
+          type: object
+          additionalProperties: false
+          required: [at, by]
+          properties:
+            at: { type: integer, description: 'when, epoch seconds' }
+            by: { type: string, description: 'the admin' }
+            movedBack:
+              type: array
+              items: { type: string }
+              description: |
+                the keys the admin found moved back (their `.moved-<key>` mark in the target's
+                shared root): their files are on the lost host
+          description: |
+            an admin's abandon (POST /v1/admin/migrations/{worker}/abandon): its host was lost for
+            good, and the migration was ended without its agent
     FailoverMigration:
       type: object
       additionalProperties: false
@@ -5664,6 +5680,89 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: '`migration_refused`, with `reason` `moved` or `not_open`'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/MigrationRefusal' }
+  /v1/admin/migrations/{worker}/abandon:
+    parameters:
+      - name: worker
+        in: path
+        required: true
+        description: the old, declared worker
+        schema: { type: string }
+    post:
+      operationId: abandonMigration
+      summary: End a migration, or an undo, whose host was lost for good (an admin)
+      description: |
+        1.68.0 (final review I4). Only once the migration's host has sent no inventory for longer
+        than 60 s (HOST_SILENT_S), and only while `draining`, `undoing` (before its keys were
+        reported back) or `done` with `undoEnded` and not yet acknowledged: the states that wait on
+        the host's agent. It ends the migration without the agent and releases its `503 migrating`:
+        a migration is `failed` (reason `abandoned`); an undo is `done` with `undoEnded`
+        (`abandoned`) and acknowledged, as is an undo already ended early. The records are left as
+        they are (a migration's name the old worker, an undo's the target). `movedBack` (an undo
+        only: some of the migration's `keys`) records the keys the admin found moved back, by their
+        `.moved-<key>` mark in the target's shared root, now on the lost host. Should the host come
+        back, its agent finds no entry and rolls back what it moved (a migration) or forward (an
+        undo). Audited `migration_abandoned`. Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                movedBack:
+                  type: array
+                  items: { type: string }
+                  description: an undo's keys found moved back (distinct, of the migration's keys)
+      responses:
+        '200':
+          description: the migration as stored, and what is left to check
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [migration, check, note]
+                properties:
+                  migration: { $ref: '#/components/schemas/Migration' }
+                  check:
+                    type: [array, 'null']
+                    items: { type: string }
+                    description: |
+                      an undo abandoned without `movedBack`: every moved key, for the operator to
+                      look for its `.moved-<key>` mark in the target's shared root (a key with one
+                      went back to the lost host); empty with `movedBack`; null for a migration
+                      (its moved keys are not known: no record names them)
+                  note: { type: string, description: what was left where, in words }
+        '400':
+          description: '`invalid_request`: no template store, or a bad `movedBack`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: no migration of that worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `migration_refused`, with `reason`: `host_heard` (its host was heard within 60 s:
+            cancel instead), `moved` (its files are reported moved: the rewrite needs no host), or
+            `not_open` (nothing waits on its host)
           content:
             application/json:
               schema:

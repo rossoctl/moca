@@ -317,6 +317,8 @@ export interface SbxMigration {
   movedBack?: true;
   undoEnded?: true;
   endedAt?: number;
+  /** An admin's abandon: its host was lost, and it was ended without its agent (final review I4). */
+  abandoned?: { at: number; by: string; movedBack?: string[] };
 }
 
 /** An admin's move request for one build, as stored (openapi BuildMove). */
@@ -1041,6 +1043,19 @@ export class SandboxApiClient extends ControlPlaneClient {
   /** Cancel a migration, or an undo, before its files are reported moved (admins). */
   cancelMigration(worker: string): Promise<{ migration: SbxMigration }> {
     return this.json('POST', `/v1/admin/migrations/${encodeURIComponent(worker)}/cancel`);
+  }
+
+  /**
+   * End a migration, or an undo, whose host was lost for good, without its agent (final review
+   * I4; admins): `movedBack`, an undo's keys found moved back; `check`, the keys left to check.
+   */
+  abandonMigration(
+    worker: string,
+    body: { movedBack?: string[] },
+  ): Promise<{ migration: SbxMigration; check: string[] | null; note: string }> {
+    return this.json('POST', `/v1/admin/migrations/${encodeURIComponent(worker)}/abandon`, {
+      body,
+    });
   }
 
   /** Move one build off its owner, as a drain of its worker (plan 5 D7; admins). */

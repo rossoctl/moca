@@ -320,6 +320,13 @@ describe('mocactl sbx admin migrate', () => {
       ['admin', 'migrate', 'w1', '--undo', '--host', 'h1'],
       ['admin', 'migrate', 'w1', '--undo', '--cancel'],
       ['admin', 'migrate', 'w1', '--cancel', '--wait'],
+      ['admin', 'migrate', 'w1', '--abandon', '--wait'],
+      ['admin', 'migrate', 'w1', '--abandon', '--undo'],
+      ['admin', 'migrate', 'w1', '--abandon', '--cancel'],
+      ['admin', 'migrate', 'w1', '--abandon', '--grace', '10'],
+      ['admin', 'migrate', 'w1', '--moved-back', 'k1'],
+      ['admin', 'migrate', 'w1', '--abandon', '--moved-back', 'k1,.bad'],
+      ['admin', 'move', 'b1', '--abandon'],
       ['admin', 'migrate', 'w1', '--replicas', '2'],
       ['admin', 'migrations', 'w1'],
       ['admin', 'migrations', '--wait'],
@@ -444,6 +451,73 @@ describe('mocactl sbx admin migrate --undo', () => {
     });
     expect(code).toBe(1);
     expect(err).toContain(`sbx: migration_refused not_done: ${MIGRATION_REFUSED.not_done}`);
+  });
+});
+
+describe('mocactl sbx admin migrate --abandon (final review I4)', () => {
+  const undoing = migration({ state: 'undoing', attempt: 2, keys: ['sbx-k1', 'sbx-k2'] });
+
+  it('posts the abandon with the keys found moved back, and says what is left to check', async () => {
+    const { code, out, calls } = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--abandon', '--moved-back', 'sbx-k1', '--yes'],
+      {
+        'POST /v1/admin/migrations/hf5_default_2/abandon': () => ({
+          status: 200,
+          body: {
+            migration: { ...undoing, state: 'done', undoEnded: true, reason: 'abandoned' },
+            check: [],
+            note: 'the records stay on sbx_default_bbbbbbbbbbbb; 1 key(s) recorded as moved back',
+          },
+        }),
+      },
+    );
+    expect(code).toBe(0);
+    expect(calls.map((c) => `${c.method} ${c.path} ${JSON.stringify(c.body)}`)).toEqual([
+      'POST /v1/admin/migrations/hf5_default_2/abandon {"movedBack":["sbx-k1"]}',
+    ]);
+    expect(out).toBe(
+      'hf5_default_2: abandoned (done): the records stay on sbx_default_bbbbbbbbbbbb; 1 key(s) recorded as moved back\n',
+    );
+    const plain = await run(['admin', 'migrate', 'hf5_default_2', '--abandon', '--yes'], {
+      'POST /v1/admin/migrations/hf5_default_2/abandon': () => ({
+        status: 200,
+        body: {
+          migration: { ...undoing, state: 'done', undoEnded: true },
+          check: ['sbx-k1', 'sbx-k2'],
+          note: 'check its shared root',
+        },
+      }),
+    });
+    expect(plain.calls[0]!.body).toEqual({});
+    expect(plain.out).toContain('check: sbx-k1 sbx-k2\n');
+  });
+
+  it('without --yes previews it from the list, naming the keys to check; one not waiting on its host is refused locally; host_heard has words', async () => {
+    const a = await run(['admin', 'migrate', 'hf5_default_2', '--abandon'], listing([undoing]));
+    expect(a.code).toBe(0);
+    expect(a.calls.map((c) => c.method)).toEqual(['GET']);
+    expect(a.out).toContain("would abandon hf5_default_2's undo on hf5-b (attempt 2, undoing)");
+    expect(a.out).toContain('.moved-<key> mark of each of its 2 keys');
+    expect(a.out).toContain('keys: sbx-k1 sbx-k2\n');
+    expect(a.err).toContain('sbx: preview: nothing changed: run again with --yes to abandon it');
+    const f = await run(['admin', 'migrate', 'hf5_default_2', '--abandon'], listing([migration()]));
+    expect(f.out).toContain(
+      "would abandon hf5_default_2's migration on hf5-b (attempt 1, draining)",
+    );
+    expect(f.out).toContain('named by no record');
+    const d = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--abandon'],
+      listing([migration({ state: 'done' })]),
+    );
+    expect(d.code).toBe(1);
+    expect(d.err).toContain(
+      'its migration is done: only a draining migration, or an undo not yet rolled forward',
+    );
+    const h = await run(['admin', 'migrate', 'hf5_default_2', '--abandon', '--yes'], {
+      'POST /v1/admin/migrations/hf5_default_2/abandon': refusal('migration_refused', 'host_heard'),
+    });
+    expect(h.code).toBe(1);
+    expect(h.err).toContain(`sbx: migration_refused host_heard: ${MIGRATION_REFUSED.host_heard}`);
   });
 });
 

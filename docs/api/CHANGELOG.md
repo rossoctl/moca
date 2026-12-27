@@ -127,6 +127,21 @@ failover plan 5, design §5, §6.4, §6.5, §7, §10 item 6). Additive:
   The agent's fourth report, `migrate_ack` (`undo?`), takes a `done`, `undone` or `undo_ended`
   entry out of the wanted answer; the moved keys of an undo that ended early answer the 503 until
   it. A repeat of `migrated` for the same attempt while its rewrite runs answers 200.
+- `POST /v1/admin/migrations/{worker}/abandon` (`{movedBack?}`, any admin or the installer
+  bearer; final review I4) ends a migration, or an undo, whose host was lost for good, without its
+  agent: only once the host has sent no inventory for 60 s (else `409 migration_refused`
+  `host_heard`), and only while `draining`, `undoing` before its keys were reported back, or an
+  undo ended early and not yet acknowledged (`moved` and `not_open` otherwise). A migration is
+  `failed` (reason `abandoned`); an undo `done` with `undoEnded`, acknowledged; its 503 ends at
+  once. The records are left as they are; `movedBack` records an undo's keys the admin found
+  moved back (by their `.moved-<key>` mark in the target's shared root) as the migration's
+  `abandoned.movedBack`, and without it the answer's `check` lists every moved key to look for.
+  A stored migration gains `abandoned` (`{at, by, movedBack?}`). Audited `migration_abandoned`.
+- The wanted `migrate` entry of an undo (`undoing`) carries `toOwner`, the target's ownership
+  record as read (`{host, epoch}`, or null; absent when unreadable): the agent moves keys out of
+  the target's root only while it names its host at the entry's `ownerEpoch` (final review I3).
+  A migration's `done` and its undo also move each repinned session's data-plane affinity
+  (`sh:sandbox:affinity:<id>`) to the worker its files are on (final review I2).
 - A worker refuses an Exec or a lease-mode change for a workspace key an undo moved out of its root
   (`.moved-<key>` in the root, for 3720 s: the longest token life and a leeway) with the retryable
   `worker_stopping: workspace moved: ...`, which a client retries after a fresh mint, as any
@@ -154,7 +169,8 @@ What clients should know:
 
 - `mocactl sbx templates create|build ... --replicas N [--hosts A,B,...]` makes a replica set, and
   `templates show` gains a REPLICA column and, for an admin, OWNER. `mocactl sbx admin migrate
-WORKER [--to BUILD] [--host HOST] [--grace S] [--wait]`, with `--undo` and `--cancel`,
+WORKER [--to BUILD] [--host HOST] [--grace S] [--wait]`, with `--undo`, `--cancel` and
+  `--abandon [--moved-back K1,K2]`,
   `admin migrations`, `admin move BUILD [--to HOST] [--grace S]` with `--cancel`, and
   `admin clear-copy ID --build BUILD --host HOST` call the new routes; each write previews what it
   would do and changes nothing without `--yes`. `admin failover` adds the REPLICA SET, MOVE and

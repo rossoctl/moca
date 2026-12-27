@@ -475,6 +475,7 @@ describe('§9.3 test 3 — contract drift', () => {
       ['/v1/admin/migrations', 'post'],
       ['/v1/admin/migrations/{worker}/undo', 'post'],
       ['/v1/admin/migrations/{worker}/cancel', 'post'],
+      ['/v1/admin/migrations/{worker}/abandon', 'post'],
     ] as const)
       expect(
         d.paths[path][method].responses['409'].content['application/json'].schema.allOf[1]

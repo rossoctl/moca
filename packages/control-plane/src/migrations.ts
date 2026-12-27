@@ -96,6 +96,13 @@ export interface Migration {
    */
   sessions?: string[];
   /**
+   * An admin's abandon (final review I4): the migration's host was lost for good mid-migration or
+   * mid-undo, and the migration was ended without its agent: when, by whom, and the keys the admin
+   * found moved back (their `.moved-<key>` mark in the target's shared root), now on the lost
+   * host's disk. The records were left as they were.
+   */
+  abandoned?: { at: number; by: string; movedBack?: string[] };
+  /**
    * Epoch seconds it reached its state `done`, `failed` or `undone` (stamped by the store at the
    * change; absent while open, and from a record written before it was kept): the operator view
    * lists an ended migration for MIGRATION_VIEW_KEEP_S from it.
@@ -158,6 +165,7 @@ const KEYS = new Set([
   'undoEnded',
   'sessions',
   'endedAt',
+  'abandoned',
 ]);
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -198,7 +206,20 @@ export function isMigration(v: unknown): v is Migration {
     (v.undoEnded === undefined || v.undoEnded === true) &&
     (v.sessions === undefined ||
       (Array.isArray(v.sessions) && v.sessions.every((k) => typeof k === 'string' && k !== ''))) &&
-    (v.endedAt === undefined || isInt(v.endedAt, 0, Number.MAX_SAFE_INTEGER))
+    (v.endedAt === undefined || isInt(v.endedAt, 0, Number.MAX_SAFE_INTEGER)) &&
+    (v.abandoned === undefined || isAbandoned(v.abandoned))
+  );
+}
+
+function isAbandoned(v: unknown): boolean {
+  return (
+    isPlainObject(v) &&
+    Object.keys(v).every((k) => k === 'at' || k === 'by' || k === 'movedBack') &&
+    isInt(v.at, 0, Number.MAX_SAFE_INTEGER) &&
+    typeof v.by === 'string' &&
+    (v.movedBack === undefined ||
+      (Array.isArray(v.movedBack) &&
+        v.movedBack.every((k) => typeof k === 'string' && KEY_RE.test(k))))
   );
 }
 

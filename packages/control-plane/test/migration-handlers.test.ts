@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryBuildOwners } from '../src/build-owner.js';
-import { FailoverMemory } from '../src/failover.js';
+import { FailoverMemory, HOST_SILENT_S } from '../src/failover.js';
 import { HostLimitsStore } from '../src/host-limits.js';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, wantedVersion, workerIdOf } from '../src/host-handlers.js';
@@ -815,6 +815,95 @@ describe('undo (plan 5, D10)', () => {
     const { d, owners } = await migrated();
     expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
     expect(await refusal(undo(d))).toBe('stale');
+  });
+});
+
+describe('abandon: a migration whose host was lost for good (final review I4)', () => {
+  const abandon = (d: TestDeps, body: Body = {}, worker = OLD, principal = admin) =>
+    HANDLERS.abandonMigration!(ctx({ principal, params: { worker }, body }), d);
+  /** host-a lost: no inventory from it for longer than HOST_SILENT_S. */
+  const lose = (d: TestDeps) => (d.now = () => NOW_MS + (HOST_SILENT_S + 1) * 1000);
+  async function undoing() {
+    const r = await world();
+    const s = await oldSandboxes(r.d);
+    await start(r.d, { worker: OLD });
+    const keys = [s.live, s.live2, s.retained];
+    await report(r.d, { event: 'migrated', worker: OLD, keys });
+    await report(r.d, { event: 'migrate_ack', worker: OLD });
+    await undo(r.d);
+    return { ...r, s, keys };
+  }
+
+  it('mid-migration: `failed` (abandoned), its 503 released and its entry gone, the records left on the old worker, audited; refused while the host is heard', async () => {
+    const { d } = await world();
+    const s = await oldSandboxes(d);
+    await start(d, { worker: OLD });
+    expect(await refused(mint(d, s.live))).toMatchObject({ migrating: true });
+    expect(await refusal(abandon(d))).toBe('host_heard');
+    lose(d);
+    const r = (await abandon(d)).body as Body;
+    expect(r.migration).toMatchObject({
+      state: 'failed',
+      reason: 'abandoned',
+      abandoned: { at: NOW_S + HOST_SILENT_S + 1, by: admin.sub },
+    });
+    expect(r.check).toBeNull();
+    expect(r.note).toContain('named by no record');
+    expect(d.migrations!.refusalFor({ worker: OLD, wsk: s.live })).toBeUndefined();
+    expect((await rec(d, s.live))!.worker).toBe(OLD);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+    expect(d.logLines.filter((l) => l.decision === 'migration_abandoned')).toHaveLength(1);
+  });
+
+  it('mid-undo: `done` with undoEnded and acknowledged, the hold released, the records left on the target; the keys to check listed, or those found moved back recorded', async () => {
+    const { d, w0, s, keys } = await undoing();
+    expect(await refused(mint(d, s.live))).toMatchObject({ migrating: true });
+    lose(d);
+    const r = (await abandon(d)).body as Body;
+    expect(r.migration).toMatchObject({
+      state: 'done',
+      undoEnded: true,
+      reason: 'abandoned',
+      acked: 2,
+    });
+    expect(r.check).toEqual(keys);
+    expect(d.migrations!.refusalFor({ worker: w0, wsk: s.live })).toBeUndefined();
+    expect((await rec(d, s.live))!.worker).toBe(w0);
+    expect(await wanted(d, 'host-a')).not.toHaveProperty('migrate');
+    // With the keys found moved back: recorded, nothing left to check.
+    const u = await undoing();
+    lose(u.d);
+    await expect(abandon(u.d, { movedBack: ['sbx-nope'] })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    const r2 = (await abandon(u.d, { movedBack: [u.s.live] })).body as Body;
+    expect(r2.migration.abandoned).toMatchObject({ movedBack: [u.s.live] });
+    expect(r2.check).toEqual([]);
+    expect((await rec(u.d, u.s.live))!.worker).toBe(u.w0);
+  });
+
+  it('an undo ended early, not yet rolled forward: acknowledged, the moved keys released', async () => {
+    const { d, w0, s } = await undoing();
+    await cancel(d);
+    expect(d.migrations!.get(OLD)).toMatchObject({ state: 'done', undoEnded: true });
+    expect(d.migrations!.refusalFor({ worker: w0, wsk: s.live })).toBeDefined();
+    lose(d);
+    const r = (await abandon(d)).body as Body;
+    expect(r.migration).toMatchObject({ state: 'done', reason: 'cancelled', acked: 2 });
+    expect(d.migrations!.refusalFor({ worker: w0, wsk: s.live })).toBeUndefined();
+  });
+
+  it('refused: `moved` (its rewrite needs no host), a migration not waiting on its host (`not_open`), movedBack on a forward one (400), a non-admin (403), none (404)', async () => {
+    const { d } = await world();
+    await expect(abandon(d)).rejects.toMatchObject({ code: 'not_found' });
+    await start(d, { worker: OLD });
+    lose(d);
+    await expect(abandon(d, { movedBack: [] })).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(abandon(d, {}, OLD, alice)).rejects.toMatchObject({ code: 'forbidden' });
+    await d.migrations!.change(OLD, (m) => ({ ...m!, state: 'moved', keys: [] }), 't');
+    expect(await refusal(abandon(d))).toBe('moved');
+    await d.migrations!.change(OLD, (m) => ({ ...m!, state: 'failed' }), 't');
+    expect(await refusal(abandon(d))).toBe('not_open');
   });
 });
 

@@ -4340,6 +4340,18 @@ mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
 monce || fail 'the roll-forward with an unmarked key failed'
 in_old sbx-k1 && in_new sbx-k2 && grep -q 'left there, for the operator to check: sbx-k1' "$TMP/out" || fail 'an unmarked key in the old root was moved, or not named'
 [[ "$(mstate)" == fwd_done ]] || fail "the roll-forward with an unmarked key: $(mstate)"
+# Abandoned while the host was away (final review I4: the entry is gone, the records name the
+# replica): the host back, the marked key goes back into the replica's root, then the files go.
+undo_setup
+mwo || fail 'the undo drain run before the abandon failed'
+MOCK_MIG_BUDGET0=1 monce || fail 'the one-key undo run before the abandon failed'
+in_old sbx-k1 && [[ -f "$NEWR/.moved-sbx-k1" ]] || fail 'not part way back before the abandon'
+mig_none
+monce || fail 'the run after the abandon failed'
+in_new sbx-k1 && in_new sbx-k2 && [[ ! -e "$NEWR/.moved-sbx-k1" ]] || fail 'an abandoned undo was not rolled forward when its host came back'
+grep -q -- '--back' "$MOCK_LOG" && fail 'an abandoned undo moved keys out'
+mwo || fail 'the run after the abandoned roll-forward failed'
+[[ ! -e "$TMP/srv/migrate/$MW.state" ]] || fail "the abandoned undo's files outlived its roll-forward: $(mstate)"
 pass 'an undo moves keys out only while toOwner names this host at its epoch (another owner: migrate_failed stale, keys left forward; unknown: it waits); the roll-forward puts back only marked (or journaled) keys, drops each mark once in place, and never stops the target'
 
 # 84. a lost 200 to migrated, then an undo (review M1): the undo's entry is taken over at once and

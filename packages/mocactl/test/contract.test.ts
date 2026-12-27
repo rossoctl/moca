@@ -340,6 +340,12 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   { method: 'get', path: '/v1/admin/migrations', reads: ['migrations'] },
   { method: 'post', path: '/v1/admin/migrations/{worker}/undo', reads: ['migration', 'record'] },
   { method: 'post', path: '/v1/admin/migrations/{worker}/cancel', reads: ['migration'] },
+  {
+    method: 'post',
+    path: '/v1/admin/migrations/{worker}/abandon',
+    reads: ['migration', 'check', 'note'],
+    sends: ['movedBack'],
+  },
   // `sbx admin move` (plan 5 D7): one build's move, and its cancel.
   {
     method: 'put',
@@ -647,6 +653,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'attempt',
         'undoEnded',
         'movedBack',
+        'abandoned',
       ]),
     );
     const mig = resolveSchema(openapi.components.schemas.Migration);
@@ -738,7 +745,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 50 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 60 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -807,6 +814,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.listMigrations();
     await c.undoMigration('WRK');
     await c.cancelMigration('WRK');
+    await c.abandonMigration('WRK', { movedBack: ['k'] });
     await c.putBuildMove('BID', { to: 'h1' });
     await c.deleteBuildMove('BID');
     await c.clearCopyFailure('TID', 'BID', 'HOST');
@@ -874,6 +882,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'listMigrations',
         'undoMigration',
         'cancelMigration',
+        'abandonMigration',
         'putBuildMove',
         'deleteBuildMove',
         'clearCopyFailure',

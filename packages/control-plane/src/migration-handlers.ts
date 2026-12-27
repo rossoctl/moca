@@ -9,6 +9,7 @@ import type { CpDeps, Handler, RequestCtx } from './handlers.js';
 import {
   isOpen,
   KEY_RE,
+  rollingForward,
   MIGRATE_GRACE_DEFAULT_S,
   MIGRATE_GRACE_MAX_S,
   MIGRATE_KEYS_MAX,
@@ -26,6 +27,8 @@ import type { TokenClaims } from './token.js';
  *   POST /v1/admin/migrations                 starts one: `{worker, to?, host?, graceSeconds?}`
  *   GET  /v1/admin/migrations                 every migration, with its state
  *   POST /v1/admin/migrations/{worker}/undo   moves a done migration's keys back (D10)
+ *   POST /v1/admin/migrations/{worker}/cancel  ends one before its files are reported moved
+ *   POST /v1/admin/migrations/{worker}/abandon ends one whose host was lost, without its agent
  *
  * and the host's side of it: the wanted answer's `migrate` (migrateEntries), the agent's
  * `migrate_drained`, `migrated` and `migrate_failed` reports (migrationReport), and the records'
@@ -1056,6 +1059,106 @@ async function cancelMigration(
 }
 
 /**
+ * An admin's abandon (final review I4): the migration's host is lost for good (silent past
+ * HOST_SILENT_S) mid-migration (`draining`) or mid-undo (`undoing` before its keys were reported
+ * back, or an undo ended early and not yet rolled forward), and no agent will ever take a step or
+ * acknowledge it. It ends the migration without the agent and releases its 503: a migration is
+ * `failed`; an undo is `done` (`undoEnded`) and acknowledged, as is one already ended early. The
+ * records are left as they are: a forward migration's name the old worker (its files on the lost
+ * host, but for keys already moved into the target's shared root, which no record names), an
+ * undo's the target. `movedBack`, the keys the admin found moved back (their `.moved-<key>` mark in
+ * the target's shared root: their files are on the lost host now), is recorded with it; without
+ * it, the answer lists every moved key for the operator to check (`check`). Should the host come
+ * back, its agent finds no entry, and rolls back what it moved (a migration) or forward (an undo),
+ * which the records then match. Audited `migration_abandoned`.
+ */
+async function abandonMigration(
+  ctx: RequestCtx,
+  deps: CpDeps,
+): Promise<{ status: number; body: unknown }> {
+  const p = admin(ctx, deps, 'abandoning a migration');
+  const s = store(deps);
+  const worker = ctx.params.worker ?? '';
+  const body = ctx.body ?? {};
+  if (!isPlainObject(body) || !Object.keys(body).every((k) => k === 'movedBack'))
+    throw new CpError('invalid_request', 'the body is a JSON object with movedBack only');
+  const m = s.get(worker);
+  if (!m) throw new CpError('not_found', `no migration of ${worker}`);
+  const undoing = m.state === 'undoing' || rollingForward(m);
+  let movedBack: string[] | undefined;
+  if (body.movedBack !== undefined) {
+    const keys = new Set(m.keys ?? []);
+    if (
+      !undoing ||
+      !Array.isArray(body.movedBack) ||
+      !body.movedBack.every((k) => typeof k === 'string' && keys.has(k)) ||
+      new Set(body.movedBack).size !== body.movedBack.length
+    )
+      throw new CpError(
+        'invalid_request',
+        "movedBack is for an undo only: distinct keys of the migration's own (its `keys`)",
+      );
+    movedBack = body.movedBack as string[];
+  }
+  if (m.state === 'moved' || m.movedBack === true)
+    refuse(
+      'moved',
+      `${worker}'s files are reported moved: its rewrite needs no host, and finishes`,
+    );
+  if (m.state !== 'draining' && !undoing)
+    refuse('not_open', `${worker}'s migration is ${m.state}: nothing waits on its host`);
+  if (heard(deps, m.host))
+    refuse(
+      'host_heard',
+      `host ${m.host} was heard within ${HOST_SILENT_S} s: cancel the migration instead, and its agent rolls back`,
+    );
+  const nowS = seconds(deps);
+  const abandoned = { at: nowS, by: p.sub, ...(movedBack ? { movedBack } : {}) };
+  const { migration } = await s.change(
+    worker,
+    (cur) => {
+      // Decided under the lock: a report or a cancel that landed meanwhile wins.
+      if (cur?.attempt !== m.attempt || cur.state !== m.state || cur.movedBack === true)
+        refuse('not_open', `${worker}'s migration is ${cur?.state} now: read it again`);
+      if (cur.state === 'draining')
+        return { ...cur, state: 'failed', reason: 'abandoned', abandoned };
+      return {
+        ...cur,
+        state: 'done',
+        undoEnded: true,
+        reason: cur.state === 'undoing' ? 'abandoned' : (cur.reason ?? 'abandoned'),
+        acked: cur.attempt,
+        abandoned,
+      };
+    },
+    p.sub,
+  );
+  deps.wantedWake?.fire();
+  const check = m.state === 'draining' ? null : movedBack ? [] : (m.keys ?? []);
+  await auditBestEffort(deps, 'abandonMigration', worker, {
+    subject: p.sub,
+    decision: 'migration_abandoned',
+    worker,
+    host: m.host,
+    buildId: m.to.buildId,
+    reason: `abandoned while ${m.state}${movedBack ? `, ${movedBack.length} key(s) moved back` : ''}`,
+  });
+  return {
+    status: 200,
+    body: {
+      migration: view(migration),
+      check,
+      note:
+        m.state === 'draining'
+          ? `the records still name ${worker}, on the lost host ${m.host}; keys its agent had moved into ${m.to.worker}'s shared root are named by no record: check that root for them`
+          : movedBack
+            ? `the records stay on ${m.to.worker}; ${movedBack.length} key(s) recorded as moved back to the lost host ${m.host}`
+            : `the records stay on ${m.to.worker}; check its shared root for a .moved-<key> mark of each key in check: a key with one went back to the lost host ${m.host}`,
+    },
+  };
+}
+
+/**
  * An undo's `migrated` once its `movedBack` landed: the rewrite back, then 200 only if it ran to
  * `undone` (re-review M-A); a rewrite cut short answers its 503 and is finished by the next report
  * or the next start.
@@ -1107,4 +1210,6 @@ export const MIGRATION_HANDLERS: Record<string, Handler> = {
   undoMigration: async (ctx, deps) => undoMigration(ctx, deps),
 
   cancelMigration: async (ctx, deps) => cancelMigration(ctx, deps),
+
+  abandonMigration: async (ctx, deps) => abandonMigration(ctx, deps),
 };

@@ -1885,6 +1885,38 @@ to 2 hours. A queued turn resumes up to about 90 s after the migration ends.
 
 A closed gate or a spent budget is no failure: the move stops and resumes at the next run.
 
+### A host lost mid-migration or mid-undo
+
+A migration waits on its host's agent until its files are reported moved, and an undo until its
+keys are back or, once ended early, until the agent has put them back and acknowledged it. If the
+host is lost for good in one of those states, nothing ends it: a cancel needs the agent to roll
+back, and the moved keys answer `503 migrating` until the agent acknowledges. Abandon it:
+
+```bash
+mocactl sbx admin migrate sbx_default --abandon                                # the preview
+mocactl sbx admin migrate sbx_default --abandon --moved-back sbx-k1,sbx-k2 --yes
+```
+
+The control plane refuses it (`host_heard`) unless the host has sent nothing for 60 s: while the
+host lives, cancel instead, and its agent rolls back. It ends the migration without the agent
+(`failed`, reason `abandoned`; an undo `done`, its undo ended, acknowledged), its sandboxes no
+longer wait, and it is audited `migration_abandoned`. The records are left as they are:
+
+- **Mid-migration:** they still name the old worker, whose files are on the lost host. Keys its
+  agent had already moved into the replica's shared root are named by no record: look in that
+  root for them, and recover them by hand if needed. The old worker's sandboxes are gone with the
+  host (a static worker has no crash takeover).
+- **Mid-undo:** they still name the replica. A key the agent had moved back has a `.moved-<key>`
+  mark in the replica's shared root (`ls <replica root>/.moved-*` on a host that mounts it; the
+  preview lists every moved key): its files are on the lost host. Name those with
+  `--moved-back`, which records them on the migration (`abandoned.movedBack`); without it, the
+  answer lists every moved key as `check`. The replica's worker refuses a marked key for 3720 s,
+  then starts it empty: tell its users.
+
+Should the host come back after all, its agent finds no entry: it moves back what a migration
+moved and starts the old worker (the records name it), or puts back into the replica's root what
+an undo moved out (the records name the replica).
+
 ### Undo, rollback and the point of no return
 
 Until you retire the old build, a done migration can be undone:
