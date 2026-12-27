@@ -113,6 +113,8 @@ case "$method $path" in
     ev="$(jq -r '.event' "$data")"
     st=200; [[ ! -f "$MOCK_STATE/release-status" ]] || st="$(<"$MOCK_STATE/release-status")"
     [[ ! -f "$MOCK_STATE/mig-status-$ev" ]] || st="$(<"$MOCK_STATE/mig-status-$ev")"
+    # wanted-next becomes the wanted answer at a `migrated` report (the control plane moved on meanwhile).
+    [[ "$ev" != migrated || ! -f "$MOCK_STATE/wanted-next" ]] || mv -f "$MOCK_STATE/wanted-next" "$MOCK_STATE/wanted-answer"
     [[ "$st" != 000 ]] || { echo 'curl: (28) Operation timed out' >&2; printf 000; exit 28; }
     if [[ -f "$MOCK_STATE/mig-answer-$ev" ]]; then cat "$MOCK_STATE/mig-answer-$ev" >"$outf"
     elif [[ -f "$MOCK_STATE/release-answer" ]]; then cat "$MOCK_STATE/release-answer" >"$outf"
@@ -4079,7 +4081,7 @@ pass 'each precheck (image_too_large by the setting or the largest image, idle_s
 
 # 78. 409 stale (and the other move-back answers) on migrated: --back, and only then the old unit
 #     enabled and started, migrate_failed with the reason; the files back.
-for r in stale not_open superseded; do
+for r in stale not_open host_silent; do
   mig_setup
   printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
   echo 409 >"$TMP/state/mig-status-migrated"; printf '{"error":"migration_refused","reason":"%s"}' "$r" >"$TMP/state/mig-answer-migrated"
@@ -4090,7 +4092,7 @@ for r in stale not_open superseded; do
   [[ "$(mevents)" == 'migrate_drained migrated migrate_failed' ]] && jq -e --arg r "$r" '.[2].reason == $r' <<<"$(mrep)" >/dev/null || fail "$r: $(mrep)"
   [[ ! -e "$TMP/srv/migrate/$MW.state" ]] || fail "$r: the state outlived the rollback"
 done
-pass 'migrated refused stale, not_open or superseded: the keys back, then the old unit enabled and started, migrate_failed with the reason'
+pass 'migrated refused stale, not_open or host_silent: the keys back, then the old unit enabled and started, migrate_failed with the reason'
 
 # 79. the entry leaves mid-move (a cancel): the moved keys back, the old unit started. Left after
 #     migrated was sent (no answer): never rolled back, migrated sent again, its 200 keeps the files.
@@ -4173,6 +4175,162 @@ in_new sbx-k1 && in_new sbx-k2 && [[ "$(mstate)" == fwd_done ]] || fail "a refus
 grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a refused undo started the old unit'
 pass 'undo_ended is rolled forward (the old unit kept stopped), then acknowledged; a refused undo report rolls forward too'
 
+# 83. superseded (review M1): the answer read again. A newer attempt to the same target is taken
+#     over, the files kept: its own drain (the old unit already stopped), the keys merged, migrated
+#     with the newer attempt and every key; no newer entry (it failed too) moves the keys back; an
+#     answer still listing this attempt sends migrated again.
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 409 >"$TMP/state/mig-status-migrated"; printf '{"error":"migration_refused","reason":"superseded"}' >"$TMP/state/mig-answer-migrated"
+mig_answer draining 2; mv "$TMP/state/wanted-answer" "$TMP/state/wanted-next"; mig_answer draining 1
+monce || fail 'the superseded run failed'
+grep -q -- '--back' "$MOCK_LOG" && fail 'superseded by a newer attempt to the same target moved the keys back'
+in_new sbx-k1 && in_new sbx-k2 || fail 'superseded: the files did not stay in the target root'
+[[ "$(cut -f1-3 "$TMP/srv/migrate/$MW.state")" == "2	0	-" && -s "$TMP/srv/migrate/$MW.keys" && -s "$MJ" ]] || fail "superseded: not taken over: $(cat "$TMP/srv/migrate/$MW.state")"
+grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'superseded: the old unit was started'
+rm -f "$TMP/state/mig-status-migrated" "$TMP/state/mig-answer-migrated"
+mwo || fail 'the adopted drain run failed'
+[[ "$(mevents)" == migrate_drained ]] && jq -e '.[0].attempt == 2' <<<"$(mrep)" >/dev/null || fail "the adopted attempt's drain: $(mrep)"
+monce || fail 'the adopted move run failed'
+[[ "$(mrep)" == "[{\"event\":\"migrated\",\"worker\":\"$MW\",\"attempt\":2,\"keys\":[\"sbx-k1\",\"sbx-k2\"],\"openLeases\":1}]" ]] || fail "the adopted migrated: $(mrep)"
+grep -q -- '--back' "$MOCK_LOG" && fail 'the adopted move moved keys back'
+# No newer entry: back.
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 409 >"$TMP/state/mig-status-migrated"; printf '{"error":"migration_refused","reason":"superseded"}' >"$TMP/state/mig-answer-migrated"
+mig_none; mv "$TMP/state/wanted-answer" "$TMP/state/wanted-next"; mig_answer draining 1
+monce || fail 'the superseded-and-gone run failed'
+in_old sbx-k1 && in_old sbx-k2 && (($(line_of -- "--back") < $(line_of "systemctl start $MU"))) || fail 'superseded with no newer entry did not move the keys back before the start'
+jq -e 'map(select(.event == "migrate_failed")) | .[0].reason == "superseded"' <<<"$(mrep)" >/dev/null || fail "superseded, gone: $(mrep)"
+# Still this attempt (a stale read): sent again, nothing moved.
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 409 >"$TMP/state/mig-status-migrated"; printf '{"error":"migration_refused","reason":"superseded"}' >"$TMP/state/mig-answer-migrated"
+monce || fail 'the stale superseded run failed'
+[[ "$(mstate)" == sent ]] && in_new sbx-k1 && ! grep -q -- '--back' "$MOCK_LOG" || fail "a stale superseded read: $(mstate)"
+pass 'superseded: a newer attempt to the same target is taken over with the files kept and runs to migrated with every key; none listed moves the keys back first; a stale read sends migrated again'
+
+# 84. a lost 200 to migrated, then an undo (review M1): the undo's entry is taken over at once and
+#     saved, even while its drain waits behind a closed gate; no forward migrated is sent again and
+#     nothing moves back until the undo's own flow does.
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 000 >"$TMP/state/mig-status-migrated"
+monce || fail 'the lost-200 run failed'
+[[ "$(mstate)" == sent ]] || fail "the lost 200: $(mstate)"
+rm -f "$TMP/state/mig-status-migrated"
+mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+printf '{"state":"closed","since":5,"reason":"cut"}\n' >"$TMP/state/shared-status"
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MTW"
+mwo || fail 'the undo behind the gate run failed'
+[[ "$(cut -f1-3 "$TMP/srv/migrate/$MW.state")" == "2	1	-" ]] || fail "the undo was not taken over at once: $(cat "$TMP/srv/migrate/$MW.state")"
+grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock -X POST" "$MOCK_LOG" && fail 'the target was asked to drain behind a closed gate'
+monce || fail 'the --once run behind the gate failed'
+grep -q '"event":"migrated"' "$TMP/state/worker-reports" && fail 'the forward migrated was sent again during the undo'
+grep -q -- '--back' "$MOCK_LOG" && fail 'keys moved back behind a closed gate'
+in_new sbx-k1 && in_new sbx-k2 || fail 'the files moved during the held undo'
+rm -f "$TMP/state/shared-status"
+mwo || fail 'the undo drain run failed'
+monce || fail 'the undo move run failed'
+in_old sbx-k1 && in_old sbx-k2 && jq -e 'map(select(.event == "migrated")) | .[0].undo == true and .[0].attempt == 2' <<<"$(mrep)" >/dev/null ||
+  fail "the undo after a lost 200: $(mrep)"
+pass 'a lost 200 then an undo: the undo is taken over and saved at once (its drain held by the gate), no forward migrated again, nothing moved until its own flow'
+
+# 85. migrate_failed after a rollback is kept until answered (review S3); a 400 to migrated is sent
+#     again at most MIG_BAD_MAX times, then the keys back and migrate_failed (N3); a restore leaves a
+#     running worker alone unless it says its close began (N4).
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 409 >"$TMP/state/mig-status-migrated"; printf '{"error":"migration_refused","reason":"stale"}' >"$TMP/state/mig-answer-migrated"
+echo 000 >"$TMP/state/mig-status-migrate_failed"
+monce || fail 'the unanswered migrate_failed run failed'
+in_old sbx-k1 && [[ "$(mstate)" == failed:stale ]] || fail "an unanswered migrate_failed after the rollback: $(mstate)"
+rm -f "$TMP/state/mig-status-migrate_failed"; mig_none
+mwo || fail 'the migrate_failed resend run failed'
+[[ "$(mevents)" == migrate_failed && ! -e "$TMP/srv/migrate/$MW.state" ]] && jq -e '.[0].reason == "stale"' <<<"$(mrep)" >/dev/null || fail "migrate_failed was not sent again: $(mrep)"
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 400 >"$TMP/state/mig-status-migrated"; printf '{"error":"bad_request"}' >"$TMP/state/mig-answer-migrated"
+for i in 1 2 3 4; do
+  monce || fail "the 400 run $i failed"
+  [[ "$(mstate)" == sent ]] && in_new sbx-k1 || fail "400 number $i: $(mstate)"
+done
+monce || fail 'the fifth 400 run failed'
+in_old sbx-k1 && in_old sbx-k2 && jq -e 'map(select(.event == "migrate_failed")) | .[0].reason == "migrated_refused"' <<<"$(mrep)" >/dev/null || fail "the fifth 400: $(mrep)"
+mig_setup
+printf '{"state":"weird"}' >"$TMP/state/ctl-post-$MW"
+mwo || fail 'the no-answer run failed'
+jq -e '.[0].reason == "no_answer"' <<<"$(mrep)" >/dev/null || fail "no answer: $(mrep)"
+grep -qE "systemctl (stop|start) $MU" "$MOCK_LOG" && fail 'a restore restarted a running worker that never began to close'
+mig_setup
+printf '{"state":"weird"}' >"$TMP/state/ctl-post-$MW"; printf '{"undone":false,"state":"drained"}' >"$TMP/state/ctl-delete-$MW"
+mwo || fail 'the closed no-answer run failed'
+grep -q "systemctl stop $MU" "$MOCK_LOG" && grep -q "systemctl start $MU" "$MOCK_LOG" || fail 'a restore did not restart a worker whose close began'
+pass 'a rollback keeps failed:<reason> until migrate_failed is taken; a 400 to migrated is sent again 4 times, then the keys back and migrate_failed; a restore restarts a running worker only once its close began'
+
+# 86. the review's surviving mutations: the stop re-checked by InvocationID at the move; an undo's old
+#     unit checked stopped; undone restores a stopped old unit; a roll-forward stops a running target
+#     first; a 503 to migrated sends it again; an undo's target drain is held by the gate.
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+mwo || fail 'the drained run before the restart failed'
+echo inv-other >"$TMP/state/inv-$MU"
+monce || fail 'the run after a restart behind the agent failed'
+! grep -q '^migrate-workspaces --budget' "$MOCK_LOG" && in_old sbx-k1 && jq -e '.[0].reason == "unit_failed: restarted"' <<<"$(mrep)" >/dev/null ||
+  fail "a stop not of the stopped invocation: $(mrep)"
+mig_setup
+for k in sbx-k1 sbx-k2; do mv "$OLDR/$k" "$NEWR/$k"; done
+mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MTW"
+mwo || fail 'the undo drain run before the old start failed'
+monce || fail 'the undo run with the old unit running failed'
+in_new sbx-k1 && ! grep -q -- '--back' "$MOCK_LOG" && jq -e 'map(select(.event == "migrate_failed")) | .[0].undo == true and (.[0].reason | startswith("old unit_failed"))' <<<"$(mrep)" >/dev/null ||
+  fail "an undo with the old unit running: $(mrep)"
+mig_setup
+rm -f "$TMP/state/active-$MU"
+mig_answer undone 2 true
+mwo || fail 'the undone run with the old unit stopped failed'
+grep -q "systemctl enable $MU" "$MOCK_LOG" && (($(line_of "systemctl start $MU") > 0 && $(line_of "systemctl start $MU") < $(line_of "/workers/report"))) ||
+  fail 'undone did not start the stopped old unit before the ack'
+mig_setup
+mv "$OLDR/sbx-k2" "$NEWR/sbx-k2"; mv "$OLDR/.lease-state/sbx-k2.json" "$NEWR/.lease-state/sbx-k2.json"
+rm -f "$TMP/state/active-$MU"
+mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
+monce || fail 'the roll-forward with the target running failed'
+(($(line_of "systemctl stop $MTU") > 0 && $(line_of "systemctl stop $MTU") < $(line_of "migrate-workspaces --budget"))) && in_new sbx-k1 ||
+  fail 'a roll-forward did not stop the running target before the move'
+mig_setup
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+echo 503 >"$TMP/state/mig-status-migrated"
+monce || fail 'the 503 run failed'
+[[ "$(mstate)" == sent ]] && in_new sbx-k1 && ! grep -q -- '--back' "$MOCK_LOG" || fail "a 503 to migrated: $(mstate)"
+mig_setup
+for k in sbx-k1 sbx-k2; do mv "$OLDR/$k" "$NEWR/$k"; done
+rm -f "$TMP/state/active-$MU"
+mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+printf '{"state":"recovering","since":5,"reason":"cut"}\n' >"$TMP/state/shared-status"
+printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MTW"
+mwo || fail 'the undo behind a closed gate failed'
+! grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock" "$MOCK_LOG" || fail 'the target was asked to drain behind a closed gate'
+rm -f "$TMP/state/shared-status"
+pass 'the move re-checks the InvocationID; an undo checks the old unit stopped; undone starts a stopped old unit; a roll-forward stops a running target first; a 503 sends migrated again; an undo drain waits for the gate'
+
+# 88. the --once run drops expired moved marks (review S1) in each shared worker's root: one older
+#     than 3720 s by its content (or, malformed, by its mtime) goes, a younger one stays; none behind a
+#     closed gate.
+mig_setup
+printf '%s\n' 1999990000 >"$NEWR/.moved-sbx-old"; printf '%s\n' 1999999000 >"$NEWR/.moved-sbx-young"
+printf 'junk\n' >"$NEWR/.moved-sbx-junk"; touch -t 200001010000 "$NEWR/.moved-sbx-junk"
+mig_none
+printf '{"state":"closed","since":5,"reason":"cut"}\n' >"$TMP/state/shared-status"
+MOCK_NOW=2000000000 monce || fail 'the closed-gate sweep run failed'
+[[ -f "$NEWR/.moved-sbx-old" ]] || fail 'a mark was dropped behind a closed gate'
+rm -f "$TMP/state/shared-status"
+MOCK_NOW=2000000000 monce || fail 'the sweep run failed'
+[[ ! -e "$NEWR/.moved-sbx-old" && ! -e "$NEWR/.moved-sbx-junk" && -f "$NEWR/.moved-sbx-young" ]] || fail "the sweep: $(ls -a "$NEWR")"
+grep -q '"agent":"moved_marks_dropped","count":2' "$TMP/out" || fail 'the sweep is not said'
+pass 'the --once run drops a moved mark older than 3720 s (by its time, or its mtime) in a shared worker'"'"'s root, keeps a younger one, and reads nothing behind a closed gate'
+
 # 82. the budget and the --once bound: SBX_AGENT_MIGRATE_BUDGET_S (60-7200) is the move's --budget,
 #     under timeout when the host has it; the unit's TimeoutStartSec is the bound the agent assumes;
 #     a held migration lock skips the step.
@@ -4201,6 +4359,36 @@ grep -q '"why":"a migrate entry is malformed' "$TMP/out" && ! grep -qF "$MPOST" 
 mig_setup; rm -rf "$DSH" "$TMP/srv/migrate" "$TMP/srv/workspaces"; rm -f "$TMP/workers/"* "$TMP/state/active-"* "$TMP/state/ctl-"* "$TMP/state/mig-"*
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
 pass 'the move runs with SBX_AGENT_MIGRATE_BUDGET_S as its budget, under timeout at what is left of the unit'"'"'s 2 h bound; bad budgets are refused; a held lock skips; a malformed entry is an error line'
+
+# 87. a migration's workers are its steps' alone (review R11-R13): an undo's target listed in
+#     preempt, with stale defaults, its drain asked and draining: never asked drain-if-idle,
+#     reinstalled, or swept (DELETE /drain undoing the undo's own drain).
+renew_setup
+rm -f "$TMP/state/drain-"* "$TMP/state/ctl-"*
+rm -rf "$TMP/srv/drain" "$TMP/srv/migrate"
+mkdir -p "$DSH"
+printf 'SH_WORKSPACE_SHARED=1\n' >>"$TMP/workers/$WA.env"
+printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+printf '{"drained":true}' >"$TMP/state/drain-$WA"; printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WA"
+jq -n --arg h "$HA" --arg w "$WA" --arg o "$MW" '{run: [{template: "tpl-a", buildId: $h, worker: $w}], stop: [], starting: [],
+    preempt: [{worker: $w, buildId: $h}],
+    migrate: [{worker: $o, toWorker: $w, toBuild: $h, ownerEpoch: 4, graceSeconds: 30, since: 1000, attempt: 2, state: "undoing", undo: true, keys: []}]}' \
+  >"$TMP/state/wanted-answer"
+SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$DSH" MOCK_NOW=100 ai || fail 'the held-target run failed'
+grep -q "^POST $WA " "$TMP/state/ctl-calls" || fail "the undo's target was not asked to drain: $(cat "$TMP/state/ctl-calls" 2>/dev/null)"
+grep -q "^DELETE $WA" "$TMP/state/ctl-calls" && fail "the lost-drain sweep undid the undo's drain"
+grep -q -- '-X POST http://localhost/drain-if-idle' "$MOCK_LOG" && fail "the undo's target was asked drain-if-idle (preempted)"
+grep -q '^install-host ' "$MOCK_LOG" && fail "the undo's target was reinstalled for its defaults"
+grep -q "systemctl stop sbx-worker@$WA.service" "$MOCK_LOG" && fail "the draining undo target was stopped by another step"
+# With no preempt listing it (which the sweep defers to), the sweep still leaves it alone.
+jq 'del(.preempt)' "$TMP/state/wanted-answer" >"$TMP/wa.tmp" && mv "$TMP/wa.tmp" "$TMP/state/wanted-answer"
+rm -f "$TMP/state/ctl-calls"
+SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$DSH" MOCK_NOW=100 ai || fail 'the held-target run without preempt failed'
+grep -q "^DELETE $WA" "$TMP/state/ctl-calls" && fail "the lost-drain sweep undid the undo's drain"
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+rm -rf "$TMP/srv/drain" "$TMP/srv/migrate" "$DSH"; rm -f "$TMP/state/ctl-"* "$TMP/state/drain-"*
+printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
+pass "an undo's target is never preempted, reinstalled for its defaults, or swept while the undo drains it"
 
 # 63. A journal read never stalls the run. systemd starts the units with SIGPIPE ignored unless they
 #     say IgnoreSIGPIPE=no, and bash cannot un-ignore a signal ignored at its start: journalctl piped

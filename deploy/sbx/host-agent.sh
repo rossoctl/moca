@@ -745,6 +745,7 @@ free_gb() { df -Pk "$SBX_SRV" 2>/dev/null | awk 'NR==2 { printf "%d", $4 / 10485
 
 # A file's size in bytes (GNU stat, then BSD's); empty when it is not there.
 file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || true; }
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || true; }
 
 # The records of the snapshots this host holds, as template-build.sh writes them.
 held_records() {
@@ -2191,13 +2192,19 @@ drain_sweep() {
 #     attempt, undo (0/1), phase ('' none, asked, stopped, moving, moved, sent, migrated, back, fwd,
 #     fwd_done, undone_ok or failed:<reason>), the target's worker, the drain's NRestarts and
 #     InvocationID, migrate_drained taken (0/1), the draining line last said, the open leases moved,
-#     restarted (0/1), and the reason a rollback gives.
+#     restarted (0/1), migrate_failed taken (0/1), the 400s to migrated so far, and the reason a
+#     rollback gives.
+#   - an entry of a newer attempt (`superseded`, or listed with another attempt) is taken over
+#     (mig_adopt): its own flow from the start, the keys file and the journal kept (a re-list merges
+#     with the keys file), unless its target differs while files may be in the old one's root (moved
+#     back first). `superseded` with no entry listed (the newer attempt failed too): moved back.
 #   A worker a migration names (the old one, and an undo's target) is in neither the start loop,
 #   preemption, the lost-drain sweep nor a reinstall ($WORK/migrate.workers).
-M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_WHY=''
+M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''
 E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' MCODE='' MREASON=''
 KEY_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' # the worker's checkKey rule (migrate-workspaces.sh's)
 ONCE_TIMEOUT_S=7200 MIGRATE_MARGIN_S=300 # sbx-host-agent.service's TimeoutStartSec=2h, kept in step by hand
+MIG_BAD_MAX=5 # the 400s to `migrated` before the attempt ends
 
 env_val() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -n 1 | cut -d= -f2-; }
 mig_dir() { printf '%s/migrate' "$SBX_SRV"; }
@@ -2257,30 +2264,39 @@ mig_workers() {
 
 # mload WORKER: its state file into M_*; false (M_* empty) when it has none or it is malformed.
 mload() {
-  local f a u p t n i d s o r y
+  local f a u p t n i d s o r k q y
   f="$(mig_dir)/$1.state"
-  M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_WHY=''
+  M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''
   [[ -f "$f" ]] || return 1
-  IFS=$'\t' read -r a u p t n i d s o r y <"$f" || true
+  IFS=$'\t' read -r a u p t n i d s o r k q y <"$f" || true
   if ! [[ "$a" =~ ^[1-9][0-9]{0,14}$ && "$t" =~ $WORKER_RE && "$u" =~ ^[01]$ ]]; then
     error "the migration state $f is malformed: ignored"
     return 1
   fi
   M_ATT="$a" M_UNDO="$u" M_PHASE="${p#-}" M_TO="$t" M_NR="${n#-}" M_INV="${i#-}" M_DRAINED="${d:-0}" M_SAID="${s#-}"
-  M_OPEN="${o:-0}" M_RST="${r:-0}" M_WHY="${y#-}"
+  M_OPEN="${o:-0}" M_RST="${r:-0}" M_TOLD="${k:-0}" M_TRIES="${q:-0}" M_WHY="${y#-}"
+  [[ "$M_TRIES" =~ ^[0-9]{1,3}$ ]] || M_TRIES=0
 }
 # msave WORKER: M_* into its state file (0600, replaced whole); false when it cannot be written.
 msave() {
   local f
   f="$(mig_dir)/$1.state"
   { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; } || return 1
-  (umask 077 && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$M_ATT" "$M_UNDO" "${M_PHASE:--}" "$M_TO" "${M_NR:--}" \
-    "${M_INV:--}" "$M_DRAINED" "${M_SAID:--}" "$M_OPEN" "$M_RST" "${M_WHY:--}" >"$f.tmp") && mv -f -- "$f.tmp" "$f"
+  (umask 077 && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$M_ATT" "$M_UNDO" "${M_PHASE:--}" "$M_TO" "${M_NR:--}" \
+    "${M_INV:--}" "$M_DRAINED" "${M_SAID:--}" "$M_OPEN" "$M_RST" "$M_TOLD" "$M_TRIES" "${M_WHY:--}" >"$f.tmp") && mv -f -- "$f.tmp" "$f"
 }
 msave_or_say() { msave "$1" || error "the migration state of worker $1 could not be written"; }
 # mclear WORKER: its state, keys and journal gone (the migration's outcome acknowledged, or rolled back).
 mclear() { rm -f -- "$(mig_dir)/$1.state" "$(mig_dir)/$1.keys" "$(mig_dir)/$1"; }
-m_new() { M_ATT="$E_ATT" M_UNDO="$E_UNDO" M_PHASE='' M_TO="$E_TO" M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_WHY=''; }
+m_new() { M_ATT="$E_ATT" M_UNDO="$E_UNDO" M_PHASE='' M_TO="$E_TO" M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''; }
+# mig_adopt WORKER: the answer's newer attempt (E_*) taken over (Task 9 review M1): its own flow from
+# the start, the keys file and the journal kept, so keys an older attempt moved are found where they
+# are; saved at once, so no stale phase outlives the take-over.
+mig_adopt() {
+  m_new
+  msave "$1" || error "the migration state of worker $1 could not be written"
+  mig_said migrate_adopted "$1" "attempt $E_ATT ($E_STATE)"
+}
 
 # mig_report WORKER EVENT EXTRA_JSON: one report of the local attempt, POST .../workers/report; MCODE its
 # HTTP status (000: no answer), MREASON a 409 migration_refused's reason.
@@ -2322,7 +2338,9 @@ mig_restore_old() {
   if systemctl is-active --quiet "$unit"; then
     rc=0
     out="$(drain_ctl "$w" DELETE)" || rc=$?
-    if ! { ((rc == 22)) || { ((rc == 0)) && jq -e '.undone == true' >/dev/null 2>&1 <<<"$out"; }; }; then
+    # Restarted only when it says its close has begun (draining or drained, which DELETE cannot
+    # undo); a running worker that undid the drain, never had one, or did not answer is left alone.
+    if ((rc == 0)) && jq -e '.undone == false and (.state == "draining" or .state == "drained")' >/dev/null 2>&1 <<<"$out"; then
       systemctl stop "$unit" && systemctl start "$unit" || error "restart of $unit failed: it may refuse every exec; started again next run"
     fi
   else
@@ -2342,7 +2360,11 @@ mig_fail() {
 }
 mig_tell_failed() {
   mig_report "$1" migrate_failed "$(jq -cn --arg r "${M_PHASE#failed:}" --argjson u "$M_UNDO" '{reason: $r} + (if $u == 1 then {undo: true} else {} end)')"
-  [[ "$MCODE" == 200 || "$MCODE" == 409 ]] || error "migrate_failed for worker $1 was not taken (HTTP $MCODE): sent again next run"
+  if [[ "$MCODE" == 200 || "$MCODE" == 409 ]]; then
+    M_TOLD=1; msave_or_say "$1"
+  else
+    error "migrate_failed for worker $1 was not taken (HTTP $MCODE): sent again next run"
+  fi
 }
 
 # mig_drain WORKER ROLE: one step of the drain of the old worker (ROLE old: unshared, no gate, disabled
@@ -2466,6 +2488,13 @@ mig_activation() {
   done < <(mig_workers)
 }
 
+# mig_told_or_clear WORKER: a failed attempt's files go once its migrate_failed was taken; sent again
+# until it is (review S3).
+mig_told_or_clear() {
+  ((M_TOLD == 1)) || mig_tell_failed "$1"
+  ((M_TOLD == 0)) || mclear "$1"
+}
+
 # mig_apply WORKER: one old worker's cheap step this run.
 mig_apply() {
   local w="$1" has=0
@@ -2477,10 +2506,13 @@ mig_apply() {
     if ((M_UNDO == 0)); then
       case "$M_PHASE" in
       '' | asked | stopped) mig_restore_old "$w"; mclear "$w"; mig_said migrate_rolled_back "$w" entry_left ;;
-      failed:*) mclear "$w" ;;
+      failed:*) mig_told_or_clear "$w" ;;
       esac
     else
-      case "$M_PHASE" in '' | asked | stopped | failed:* | undone_ok | fwd_done) mclear "$w" ;; esac
+      case "$M_PHASE" in
+      '' | asked | stopped | undone_ok | fwd_done) mclear "$w" ;;
+      failed:*) mig_told_or_clear "$w" ;;
+      esac
     fi
     return 0
   fi
@@ -2488,9 +2520,12 @@ mig_apply() {
   draining)
     ((E_UNDO == 0)) || return 0
     if ((has)) && [[ "$M_ATT" != "$E_ATT" || "$M_UNDO" != 0 ]]; then
-      # Another attempt's: one that may have moved files is migration()'s to roll back first.
-      case "$M_PHASE" in moving | moved | sent | back | fwd) return 0 ;; esac
-      has=0
+      # Another attempt's: taken over; one that may have left files in another target's root is
+      # migration()'s to move back first.
+      if [[ "$M_TO" != "$E_TO" ]]; then
+        case "$M_PHASE" in moving | moved | sent | back | fwd) return 0 ;; esac
+      fi
+      mig_adopt "$w"; has=1
     fi
     ((has)) || { m_new; M_UNDO=0; }
     case "$M_PHASE" in
@@ -2501,8 +2536,10 @@ mig_apply() {
   undoing)
     ((E_UNDO == 1)) || return 0
     if ((has)) && [[ "$M_ATT" != "$E_ATT" || "$M_UNDO" != 1 ]]; then
-      case "$M_PHASE" in moving | moved | back | fwd) return 0 ;; esac
-      has=0
+      if [[ "$M_TO" != "$E_TO" ]]; then
+        case "$M_PHASE" in moving | moved | sent | back | fwd) return 0 ;; esac
+      fi
+      mig_adopt "$w"; has=1
     fi
     ((has)) || m_new
     case "$M_PHASE" in
@@ -2608,6 +2645,34 @@ mig_gate_ok() {
   [[ "$SHARED_STATE" == ok ]] || { mig_said migrate_waiting "$M_KEYW" "the shared root's gate is not ok (${SHARED_STATE:-unknown})"; return 1; }
 }
 
+# mig_sweep_marks: the expired moved marks dropped (Task 9 review S1): each shared worker's root
+# (SH_WORKSPACE_ROOT of an env file with SH_WORKSPACE_SHARED=1) loses every .moved-<key> older than
+# MOVED_MARK_LIFE_S by its content (the time in seconds; its mtime when that is not a time). The
+# worker refuses an Exec for a key while its mark is younger (MovedMarkLife, remote-worker vmpool
+# moved.go) and drops old ones at its own start; this sweeps the roots of workers that run for good.
+# --once only, with the shared root's gate ok (it reads the shared storage).
+MOVED_MARK_LIFE_S=3720
+mig_sweep_marks() {
+  local env root m t now n=0
+  [[ -n "${SBX_SHARED:-}" ]] || return 0
+  shared_status
+  [[ "$SHARED_STATE" == ok ]] || return 0
+  now="$(date +%s)"
+  for env in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$env" && "$(env_val SH_WORKSPACE_SHARED "$env")" == 1 ]] || continue
+    root="$(env_val SH_WORKSPACE_ROOT "$env")"
+    [[ "$root" =~ $PLAIN_PATH_RE && -d "$root" ]] || continue
+    for m in "$root"/.moved-*; do
+      [[ -f "$m" && "${m##*/.moved-}" =~ $KEY_RE ]] || continue
+      t="$(head -c 32 "$m" 2>/dev/null | tr -d '[:space:]')" || t=''
+      [[ "$t" =~ ^[1-9][0-9]{0,11}$ ]] || t="$(file_mtime "$m")"
+      [[ "$t" =~ ^[0-9]+$ ]] && ((now - t >= MOVED_MARK_LIFE_S)) || continue
+      rm -f -- "$m" && n=$((n + 1))
+    done
+  done
+  ((n == 0)) || say "{\"agent\":\"moved_marks_dropped\",\"count\":$n}"
+}
+
 # migration: the --once step (see above), after activation and before distribution, under the lock.
 migration() {
   local wanted='' w
@@ -2616,6 +2681,7 @@ migration() {
     wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted")" || { error 'wanted state unreadable: the migration step skipped'; return 0; }
   fi
   mig_entries "$wanted"
+  mig_sweep_marks
   [[ -s "$WORK/migrate.tsv" ]] || compgen -G "$(mig_dir)/*.state" >/dev/null || return 0
   [[ -x "$MIGRATE_SCRIPT" ]] || { error "no migrate-workspaces.sh at $MIGRATE_SCRIPT (SBX_MIGRATE_SCRIPT; install-host.sh --host-agent installs it): no workspace moves"; return 0; }
   exec 6>"$SBX_SRV/.migrate.lock"
@@ -2661,9 +2727,12 @@ mig_move() {
   draining)
     ((has)) || return 0
     if [[ "$M_ATT" != "$E_ATT" || "$M_UNDO" != 0 ]]; then
+      # Files of an attempt to another target: back first (the newer attempt starts from the old root).
       case "$M_PHASE" in
-      moving | moved) M_WHY=superseded M_PHASE=back; msave_or_say "$w"; mig_back "$w" ;;
+      moving | moved | sent | back | fwd)
+        if [[ "$M_TO" != "$E_TO" ]]; then M_WHY=superseded M_PHASE=back; msave_or_say "$w"; mig_back "$w"; return 0; fi ;;
       esac
+      mig_adopt "$w"
       return 0
     fi
     case "$M_PHASE" in stopped | moving | moved) mig_forward "$w" ;; esac ;;
@@ -2693,7 +2762,9 @@ mig_forward() {
   if [[ "$M_PHASE" == stopped ]]; then
     mig_gate_ok || return 0
     { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; }
-    if ! "$MIGRATE_SCRIPT" --list "$MF" >"$(mig_dir)/$w.keys.tmp" 2>"$WORK/mig-move.out" || ! mv -f -- "$(mig_dir)/$w.keys.tmp" "$(mig_dir)/$w.keys"; then
+    # Merged with the keys an earlier attempt listed (and may have moved): never a shorter list.
+    if ! { "$MIGRATE_SCRIPT" --list "$MF" 2>"$WORK/mig-move.out" && { cat "$(mig_dir)/$w.keys" 2>/dev/null || true; }; } | { grep -E "$KEY_RE" || true; } | sort -u >"$(mig_dir)/$w.keys.tmp" ||
+      ! mv -f -- "$(mig_dir)/$w.keys.tmp" "$(mig_dir)/$w.keys"; then
       error "the keys of $MF could not be listed: $(tail -n 1 "$WORK/mig-move.out")"; return 0
     fi
     M_PHASE=moving
@@ -2752,12 +2823,39 @@ mig_send() {
     return 0
   fi
   case "$MCODE:$MREASON" in
-  409:stale | 409:host_silent | 409:not_open | 409:superseded)
+  409:stale | 409:host_silent | 409:not_open)
     mig_said migrate_refused "$w" "$MREASON"
     if ((M_UNDO)); then E_KEYS=''; M_PHASE=fwd; msave_or_say "$w"; mig_rollfwd "$w"
     else M_WHY="$MREASON" M_PHASE=back; msave_or_say "$w"; mig_back "$w"; fi ;;
+  409:superseded) mig_superseded "$w" ;;
+  400:*)
+    # A body this control plane cannot take: sent again a bounded number of times, then failed.
+    M_TRIES=$((M_TRIES + 1)); msave_or_say "$w"
+    if ((M_TRIES < MIG_BAD_MAX)); then error "migrated for worker $w was refused 400 ($M_TRIES of $MIG_BAD_MAX): sent again next run"; return 0; fi
+    error "migrated for worker $w was refused 400 $MIG_BAD_MAX times: the attempt ends here"
+    if ((M_UNDO)); then M_PHASE=failed:migrated_refused; mig_tell_failed "$w"; E_KEYS=''; M_PHASE=fwd; msave_or_say "$w"; mig_rollfwd "$w"
+    else M_WHY=migrated_refused M_PHASE=back; msave_or_say "$w"; mig_back "$w"; fi ;;
   *) error "migrated for worker $w was not taken (HTTP $MCODE${MREASON:+ $MREASON}): sent again next run" ;;
   esac
+}
+
+# mig_superseded WORKER: `migrated` answered superseded: a newer attempt exists. The answer read
+# again: its entry, of a newer attempt to the same target, is taken over (mig_adopt, the files kept
+# for it); one to another target, or none at all (the newer attempt failed too: the records name
+# the old worker), moves the keys back. An answer that still lists this attempt is a stale read:
+# sent again next run.
+mig_superseded() {
+  local w="$1" wanted
+  mig_said migrate_refused "$w" superseded
+  wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted")" || { error "superseded: the wanted state is unreadable: migrated sent again next run"; return 0; }
+  mig_entries "$wanted"
+  if e_get "$w"; then
+    if ((E_ATT <= M_ATT)); then error "superseded, but the answer lists attempt $E_ATT: migrated sent again next run"; return 0; fi
+    if [[ "$E_TO" == "$M_TO" ]]; then mig_adopt "$w"; return 0; fi
+  fi
+  M_UNDO=0 M_WHY=superseded M_PHASE=back
+  msave_or_say "$w"
+  mig_back "$w"
 }
 
 # mig_back WORKER: a forward attempt rolled back: the old worker kept stopped, every key it moved back
@@ -2778,10 +2876,12 @@ mig_back() {
     esac
   fi
   mig_restore_old "$w"
-  M_PHASE="failed:${M_WHY:-rolled_back}"
+  # Kept failed:<reason> until migrate_failed is taken (review S3); then this host's files go.
+  M_PHASE="failed:${M_WHY:-entry_left}" M_TOLD=0
+  msave_or_say "$w"
   mig_tell_failed "$w"
-  mclear "$w"
-  mig_said migrate_rolled_back "$w" "${M_WHY:-rolled_back}"
+  ((M_TOLD == 0)) || mclear "$w"
+  mig_said migrate_rolled_back "$w" "${M_WHY:-entry_left}"
 }
 
 # mig_undo_move WORKER: the keys of an undo moved back, from stopped, moving or moved; then `migrated {undo}`.
