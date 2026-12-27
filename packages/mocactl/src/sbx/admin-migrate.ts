@@ -34,6 +34,7 @@ export const MIGRATION_REFUSED: Record<string, string> = {
   open: 'this worker is being migrated already',
   done: 'it is migrated: undo it first (admin migrate WORKER --undo)',
   not_done: 'only a done migration is undone',
+  retired: 'its old build is retired: past the point of no return, the way back is a forward fix',
   stale: "the target's ownership record moved since the migration began",
   not_open: 'the migration is not in the state this asks for',
   moved:

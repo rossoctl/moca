@@ -187,10 +187,15 @@ function fail(
       opts.tooOld ?? 'sbx: that control plane has no sandbox routes: is it the sandbox service?',
     );
   } else if (err instanceof ApiError && err.code === 'template_retired') {
-    // 410 (template lifecycle spec §5.1): not a typo in the id, so say what retired means.
+    // 410 (template lifecycle spec §5.1): not a typo in the id, so say what retired means. A
+    // template retired after its worker's migration (plan 5 Task 12) names where to go itself
+    // ("create with 'default'"): said once, as given.
+    const msg = describeError(err);
     io.err(
-      `sbx: ${describeError(err)}: a retired template or build is never served again; ` +
-        'use another build (mocactl sbx templates show ID) or another template',
+      /; create with '[^']+'$/.test(err.message)
+        ? `sbx: ${msg}`
+        : `sbx: ${msg}: a retired template or build is never served again; ` +
+            'use another build (mocactl sbx templates show ID) or another template',
     );
   } else if (err instanceof ApiError) {
     io.err(`sbx: ${refusalText(err)}`);

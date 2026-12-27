@@ -1270,6 +1270,23 @@ describe('sbx templates retire (§5.1)', () => {
     expect(w.err()).toContain('never served again');
   });
 
+  it("a template retired after its worker's migration: the control plane's own advice, said once (plan 5 Task 12 N1)", async () => {
+    const w = world({
+      'POST /v1/sandboxes': () => ({
+        status: 410,
+        body: {
+          error: 'template_retired',
+          message:
+            "template 'default-w2' is retired: its worker was migrated to template 'default'; create with 'default'",
+        },
+      }),
+    });
+    expect(await w.run(['create', '--template', 'default-w2'])).toBe(1);
+    expect(w.err()).toBe(
+      "sbx: template 'default-w2' is retired: its worker was migrated to template 'default'; create with 'default'",
+    );
+  });
+
   it('refuses --reason with --build or elsewhere, and --timeout without --wait', async () => {
     const w = world({});
     for (const argv of [
