@@ -130,7 +130,9 @@ failover plan 5, design §5, §6.4, §6.5, §7, §10 item 6). Additive:
 - A worker refuses an Exec or a lease-mode change for a workspace key an undo moved out of its root
   (`.moved-<key>` in the root, for 3720 s: the longest token life and a leeway) with the retryable
   `worker_stopping: workspace moved: ...`, which a client retries after a fresh mint, as any
-  `worker_stopping:`. No proto change.
+  `worker_stopping:`. No proto change. Such a worker adds `sbx:moved-marks-v1` to its Hello
+  capabilities (so to its presence record), and an undo is refused `409 migration_refused`
+  `reason: target_too_old` unless the target's worker is attached and lists it.
 - Retiring a migrated declared worker (plan 5 Task 12). A retire of a build (or of a template)
   is refused `409 build_in_use` with `reason: migration_open` while its worker's migration is
   open or its `done` not yet acknowledged by the host, or while the build is an open migration's
@@ -173,7 +175,10 @@ Upgrade notes:
   control plane; the relay does not change. An older control plane never asks a new agent to
   migrate; a new control plane refuses a migration `agent_too_old` on a host whose agent is older;
   an old worker binary answers `/drain` 404 and fails the migration `worker_too_old`, moving
-  nothing. Restart (never reinstall) the old static workers on the plan 4c worker binary first.
+  nothing. Install this release's `microvm-worker` (`SBX_WORKER_BIN`, the operator's, not part
+  of the agent bundle) on every default host before the replica set is built, and restart
+  (never reinstall) the old static workers on it first: a replica on an older worker binary
+  does not refuse a moved key, and an undo onto it is refused `target_too_old`.
 - **Roll the control plane back only with no migration open**: an older one neither answers the
   `migrating` 503 nor rewrites records. Finish or undo an open one first.
 

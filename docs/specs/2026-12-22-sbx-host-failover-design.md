@@ -1942,8 +1942,10 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
      and never stops the target.
    - **The order** (plan 5 D9): (1) per host: plans 1 to 4c deployed, `SBX_SHARED` on its own
      directory of the shared storage (item 5), one egress CA across the hosts,
-     `SBX_AGENT_INSTALL=1`, `SH_WORKER_TOKENS=1`, and the old workers restarted (never reinstalled)
-     on the 4c worker binary, which serves `/drain` unshared; (2) this release's host bundle on every
+     `SBX_AGENT_INSTALL=1`, `SH_WORKER_TOKENS=1`, this release's `microvm-worker` on every default
+     host before the replica set is built (it serves `/drain` unshared and refuses a moved key,
+     advertising `sbx:moved-marks-v1`; an undo onto a replica whose worker does not is refused
+     `target_too_old`), and the old workers restarted on it (never reinstalled); (2) this release's host bundle on every
      host (`limits.migrate`, the move script, the install refusal below); (3) its control plane (the
      relay does not change); (4) the replica set, built, copied and staged, each replica attached
      once, while creates still resolve to the old build; (5) the migrations, one old worker at a

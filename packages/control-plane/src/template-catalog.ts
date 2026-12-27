@@ -485,6 +485,8 @@ export interface PresenceRecord {
   sandboxId: string;
   labels: Record<string, string>;
   capacityMax: number;
+  /** The worker's Hello.capabilities, as the relay mirrors them; absent from an older record. */
+  capabilities?: string[];
 }
 
 export interface PresenceReader {
@@ -514,6 +516,9 @@ export function redisPresenceReader(client: PresenceRedisLike): PresenceReader {
               sandboxId: r.sandboxId,
               labels: r.labels && typeof r.labels === 'object' ? r.labels : {},
               capacityMax: typeof r.capacityMax === 'number' ? r.capacityMax : 0,
+              ...(Array.isArray(r.capabilities)
+                ? { capabilities: r.capabilities.filter((c): c is string => typeof c === 'string') }
+                : {}),
             });
           }
         } catch {

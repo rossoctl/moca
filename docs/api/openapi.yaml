@@ -2061,7 +2061,10 @@ components:
         attach of the target since its record was made or moved), `draining` (its host drains,
         or the target is being moved), `host_busy` (another migration of its host is open),
         `open` (this one is), `done` (it is migrated: undo it first). The undo: `not_done`,
-        `stale`, and `retired` (its old build is retired: the point of no return). An agent's `migrated`: `stale` (the target's record moved since the migration
+        `stale`, `retired` (its old build is retired: the point of no return), and
+        `target_too_old` (the target's worker is not attached, or does not advertise
+        `sbx:moved-marks-v1`: restart it on this release's microvm-worker first). The abandon:
+        `host_heard` (its host was heard within 60 s: cancel instead, and its agent rolls back). An agent's `migrated`: `stale` (the target's record moved since the migration
         began: move the files back), `host_silent`, `not_open` (not in the state the report is
         for), `superseded` (a report of an attempt the migration no longer is: do nothing for
         it), `migrate_failed`'s and the cancel's `moved` (the records are already being
@@ -2087,6 +2090,8 @@ components:
           done,
           not_done,
           retired,
+          target_too_old,
+          host_heard,
           stale,
           not_open,
           moved,

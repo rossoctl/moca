@@ -62,6 +62,10 @@ export const MIGRATION_REFUSALS = [
   'not_done',
   // Its old build retired (plan 5 Task 12): past the point of no return.
   'retired',
+  // The undo's target worker older than the moved marks (final review I5).
+  'target_too_old',
+  // An abandon of a migration whose host is still heard (final review I4).
+  'host_heard',
   // The agent's reports.
   'stale',
   'not_open',
@@ -436,6 +440,45 @@ async function startMigration(
 }
 
 /**
+ * The Hello capability of a worker that refuses a key moved out of its root while a stale token may
+ * still route there (remote-worker vmpool moved.go CapabilityMovedMarksV1, pinned by a test that
+ * reads that source).
+ */
+export const MOVED_MARKS_CAPABILITY = 'sbx:moved-marks-v1';
+
+/**
+ * Refuses `target_too_old` unless the target's worker, attached now, advertises the moved marks
+ * (final review I5): an undo leaves a `.moved-<key>` mark in the target's root for each key it moves
+ * out, and only a worker of this release refuses a stale token's Exec on such a key; an older one
+ * makes it an empty workspace and reports its commands done into data no one reads again. Its
+ * presence record is the relay's mirror of its Hello; unreadable, `503 redis_unavailable`.
+ */
+async function targetMarks(deps: CpDeps, m: Migration): Promise<void> {
+  if (!deps.presence)
+    refuse(
+      'target_too_old',
+      `no relay presence is read here, so ${m.to.worker}'s capabilities are not known: an undo needs a worker that advertises ${MOVED_MARKS_CAPABILITY}`,
+    );
+  let recs: Awaited<ReturnType<NonNullable<CpDeps['presence']>['list']>>;
+  try {
+    recs = await deps.presence!.list();
+  } catch {
+    throw new CpError('redis_unavailable', 'redis is not answering');
+  }
+  const r = recs.find((x) => x.sandboxId === m.to.worker);
+  if (!r)
+    refuse(
+      'target_too_old',
+      `${m.to.worker} is not attached, so its capabilities are not known: an undo needs it attached, advertising ${MOVED_MARKS_CAPABILITY}`,
+    );
+  if (!(r!.capabilities ?? []).includes(MOVED_MARKS_CAPABILITY))
+    refuse(
+      'target_too_old',
+      `${m.to.worker} does not advertise ${MOVED_MARKS_CAPABILITY}: restart it on this release's microvm-worker before an undo`,
+    );
+}
+
+/**
  * An admin's undo of a done migration (D10), until the old build is retired: the keys it moved go
  * back to the old worker. The target must still be owned by the migration's host (the agent drains
  * its worker there and moves the keys back from its shared root); its current epoch is the one the
@@ -456,6 +499,7 @@ async function undoMigration(
   if (deps.config.workerTokens !== true || !deps.buildOwners)
     refuse('worker_tokens_off', 'a migration needs worker tokens (SH_WORKER_TOKENS=1)');
   hostChecks(deps, s, m.host, worker);
+  await targetMarks(deps, m);
   const o = await ownerOf(deps, m.to.buildId);
   if (!o || o.host !== m.host)
     refuse(

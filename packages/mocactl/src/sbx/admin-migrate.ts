@@ -35,6 +35,10 @@ export const MIGRATION_REFUSED: Record<string, string> = {
   done: 'it is migrated: undo it first (admin migrate WORKER --undo)',
   not_done: 'only a done migration is undone',
   retired: 'its old build is retired: past the point of no return, the way back is a forward fix',
+  target_too_old:
+    "the target's worker is not attached, or does not refuse a moved key (sbx:moved-marks-v1): restart it on this release's microvm-worker first",
+  host_heard:
+    'its host was heard within 60 s: an abandon is for a host lost for good; cancel instead, and its agent rolls back',
   stale: "the target's ownership record moved since the migration began",
   not_open: 'the migration is not in the state this asks for',
   moved:

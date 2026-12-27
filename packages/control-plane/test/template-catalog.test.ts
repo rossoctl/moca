@@ -426,15 +426,25 @@ describe('presence', () => {
             sandboxId: 'sbx_a',
             labels: { x: 'y' },
             capacityMax: 4,
-            capabilities: [],
+            capabilities: ['sbx:moved-marks-v1', 7],
             transport: 'grpc',
           }),
           b: '{not json',
           c: JSON.stringify({ labels: {} }),
+          d: JSON.stringify({ sandboxId: 'sbx_d', labels: {}, capacityMax: 1 }),
         };
       },
     });
-    expect(await r.list()).toEqual([{ sandboxId: 'sbx_a', labels: { x: 'y' }, capacityMax: 4 }]);
+    // The capabilities as strings (an undo reads them, final review I5); none on an older record.
+    expect(await r.list()).toEqual([
+      {
+        sandboxId: 'sbx_a',
+        labels: { x: 'y' },
+        capacityMax: 4,
+        capabilities: ['sbx:moved-marks-v1'],
+      },
+      { sandboxId: 'sbx_d', labels: {}, capacityMax: 1 },
+    ]);
   });
 });
 

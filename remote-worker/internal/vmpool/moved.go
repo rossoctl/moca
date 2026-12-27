@@ -16,6 +16,13 @@ import (
 // empty workspace here and run in it. The name starts with a dot, so no key resolves to it.
 const MovedMarkPrefix = ".moved-"
 
+// CapabilityMovedMarksV1 is the reserved Hello capability of a worker that honours the marks
+// (final review I5): every vmpool worker of this release advertises it (HelloCapabilities), and the
+// control plane starts an undo only onto a target whose presence record lists it, since an older
+// worker would re-create an empty workspace for a stale token's Exec there. The control plane
+// matches this exact string (packages/control-plane, MOVED_MARKS_CAPABILITY).
+const CapabilityMovedMarksV1 = "sbx:moved-marks-v1"
+
 // MovedMarkLife is how long a mark refuses its key: the longest token life the control plane
 // issues (SH_SANDBOX_TOKEN_TTL_SECONDS is at most 3600 s) and 120 s of leeway for clock skew
 // between it and this host. A fixed bound, so a shorter configured life costs only a longer wait.

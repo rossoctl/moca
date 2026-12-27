@@ -1741,10 +1741,15 @@ sandboxes answer `503` for its drain's grace and the move.
    with another CA is `incompatible`), `SBX_AGENT_INSTALL=1` (each replica is named by its handle),
    and `SH_WORKER_TOKENS=1`. Failover itself (`SH_FAILOVER`) is not needed for the migration, only
    for the drains and moves that follow.
-2. **The old static workers restarted, never reinstalled,** on the plan 4c worker binary, which
-   serves `POST /drain` without a shared root: `sudo systemctl restart sbx-worker@<old id>`. A
-   reinstall with `SBX_SHARED` set is refused (below), and the old worker must keep its own,
-   unshared root for the move.
+2. **This release's `microvm-worker` (`SBX_WORKER_BIN`) on every host that runs a default
+   worker, before the replica set is built,** and the old static workers restarted on it, never
+   reinstalled: `sudo systemctl restart sbx-worker@<old id>`. It serves `POST /drain` without a
+   shared root, and it refuses a key an undo moved out of its root while a stale token may still
+   reach it (it says so in its Hello, `sbx:moved-marks-v1`). The worker binary is the operator's,
+   not the agent bundle's: an older one (plan 4c's) under a replica lets a stale token make an
+   empty workspace after an undo, so the control plane refuses an undo onto a replica whose worker
+   does not say it (`target_too_old`). A reinstall with `SBX_SHARED` set is refused (below), and
+   the old worker must keep its own, unshared root for the move.
 3. **This release's host bundle on every host** (its agent says `limits.migrate`, and installs
    `sbx-migrate-workspaces.sh`), **then this release's control plane** (the relay does not
    change). A control plane upgraded first refuses each migration `agent_too_old`; an agent upgraded

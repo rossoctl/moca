@@ -14,7 +14,7 @@ import { FailoverMemory } from '../src/failover.js';
 import { HostLimitsStore } from '../src/host-limits.js';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, wantedVersion, workerIdOf } from '../src/host-handlers.js';
-import { resumeMigrations } from '../src/migration-handlers.js';
+import { MOVED_MARKS_CAPABILITY, resumeMigrations } from '../src/migration-handlers.js';
 import { templateUseLock } from '../src/sandbox-handlers.js';
 import {
   MIGRATE_CLOSE_S,
@@ -116,6 +116,8 @@ async function world(
   const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
   const base = makeDeps().config.sandbox!;
   const attached: string[] = [OLD, OLD2];
+  // Workers whose presence lists no capabilities (an older microvm-worker).
+  const oldCaps: string[] = [];
   const d = makeDeps({
     newId: nextId,
     templates: new FileTemplateCatalog({
@@ -133,7 +135,13 @@ async function world(
     failover: new FailoverMemory(),
     migrations: new MigrationStore({ dir, provenance }),
     presence: {
-      list: async () => attached.map((w) => ({ sandboxId: w, labels: {}, capacityMax: 3 })),
+      list: async () =>
+        attached.map((w) => ({
+          sandboxId: w,
+          labels: {},
+          capacityMax: 3,
+          ...(oldCaps.includes(w) ? {} : { capabilities: [MOVED_MARKS_CAPABILITY] }),
+        })),
     },
     config: {
       routeProfile: o.profile ?? 'sandbox',
@@ -196,7 +204,7 @@ async function world(
     o?.running ? { ...o, running: o.running.map((w) => (w === W0 ? w0 : w === W1 ? w1 : w)) } : o;
   await inventory(d, 'host-a', { holds: [H0, H1], running: [OLD, w0], ...named(o.a) });
   await inventory(d, 'host-b', { holds: [H0, H1], running: [OLD2, w1], ...named(o.b) });
-  return { d, dir, provenance, w0, w1, owners, wake, attached };
+  return { d, dir, provenance, w0, w1, owners, wake, attached, oldCaps };
 }
 
 function inventory(d: TestDeps, host: string, o: HostOpts) {
@@ -1154,6 +1162,34 @@ describe('more of the undo and the target (review S6)', () => {
       recorded: 'migrated',
     });
     expect(d.migrations!.get(OLD)?.state).toBe('undone');
+  });
+
+  it('target_too_old: an undo onto a target whose worker does not advertise the moved marks, or is not attached; unreadable presence, 503 (final review I5)', async () => {
+    const { d, w0, attached, oldCaps } = await world();
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: ['sbx-k1'] });
+    oldCaps.push(w0);
+    expect(await refusal(undo(d))).toBe('target_too_old');
+    oldCaps.length = 0;
+    attached.splice(attached.indexOf(w0), 1);
+    expect(await refusal(undo(d))).toBe('target_too_old');
+    attached.push(w0);
+    const list = d.presence!.list;
+    d.presence!.list = async () => {
+      throw new Error('redis down');
+    };
+    await expect(undo(d)).rejects.toMatchObject({ code: 'redis_unavailable' });
+    d.presence!.list = list;
+    expect(d.migrations!.get(OLD)!.state).toBe('done');
+    expect(((await undo(d)).body as Body).migration.state).toBe('undoing');
+  });
+
+  it("MOVED_MARKS_CAPABILITY is the worker's (remote-worker vmpool moved.go)", () => {
+    const src = readFileSync(
+      resolve(__dirname, '../../../remote-worker/internal/vmpool/moved.go'),
+      'utf8',
+    );
+    expect(src).toContain(`const CapabilityMovedMarksV1 = "${MOVED_MARKS_CAPABILITY}"`);
   });
 
   it("an undo's entry carries the target's ownership record now: another host's after a takeover (the agent then moves no key out, and the report is stale); absent when unreadable (final review I3)", async () => {
