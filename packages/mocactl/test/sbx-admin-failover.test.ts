@@ -302,6 +302,107 @@ describe('mocactl sbx admin failover: hosts and builds with no decision', () => 
   });
 });
 
+describe('mocactl sbx admin failover: replica sets, moves and migrations (plan 5)', () => {
+  const member = (replica: number, owner: string | null) => ({
+    buildId: id(String(replica)),
+    replica,
+    worker: `sbx_default_${String(replica).repeat(12)}`,
+    owner,
+  });
+  const body = {
+    ...VIEW,
+    replicaSets: [
+      { template: 'default', coLocated: true, members: [member(0, 'host-a'), member(1, 'host-a')] },
+      { template: 'other', coLocated: false, members: [member(2, 'host-a'), member(3, null)] },
+    ],
+    moves: [
+      {
+        buildId: id('1'),
+        template: 'default',
+        worker: 'sbx_default_111111111111',
+        host: 'host-a',
+        epoch: 4,
+        asked: 'host-b',
+        graceSeconds: 60,
+        by: 'github:1',
+        since: NOW - 5,
+        state: 'asked',
+        to: 'host-b',
+        hold: null,
+        holdDetail: null,
+      },
+      {
+        buildId: id('2'),
+        template: 'other',
+        worker: 'sbx_other',
+        host: 'host-a',
+        epoch: 1,
+        asked: null,
+        graceSeconds: 60,
+        by: 'github:1',
+        since: NOW - 5,
+        state: 'asked',
+        to: null,
+        hold: 'relay_unchecked',
+        holdDetail: null,
+      },
+    ],
+    migrations: [
+      {
+        worker: 'hf5_default_2',
+        host: 'host-b',
+        from: { template: 'default-b', buildId: 'imported:hf5_default_2' },
+        to: { template: 'default', buildId: id('1'), worker: 'sbx_default_111111111111' },
+        state: 'draining',
+        attempt: 1,
+        since: NOW - 300,
+        ageS: 300,
+        until: NOW - 60,
+        overdue: true,
+        endedAt: null,
+        keyCount: 0,
+        reason: null,
+        undoEnded: false,
+      },
+    ],
+  };
+
+  it('prints each set with COLOCATED, the moves with a provisional target, and the migrations', async () => {
+    const { code, out } = await run(['admin', 'failover'], viewRoute(body));
+    expect(code).toBe(0);
+    const lines = out.split('\n');
+    expect(lines).toContain('REPLICA SET  MEMBERS                 COLOCATED');
+    expect(lines).toContain('default      0 host-a, 1 host-a      yes');
+    expect(lines).toContain('other        2 host-a, 3 (no owner)  no');
+    expect(out).toContain(
+      "a co-located set has two replicas on one host: 'mocactl sbx admin move BUILD --to HOST' restores the spread (nothing does it by itself)",
+    );
+    expect(lines.find((l) => l.startsWith('MOVE'))).toMatch(
+      /^MOVE +TEMPLATE +OWNER +ASKED +STATE +TO +WHY$/,
+    );
+    expect(lines.find((l) => l.startsWith(`sha256:${'1'.repeat(12)} `))).toMatch(
+      / default +host-a@4 +host-b +asked +host-b \(provisional\) +released: its worker drains, then the release moves it$/,
+    );
+    expect(lines.find((l) => l.startsWith(`sha256:${'2'.repeat(12)} `))).toMatch(
+      new RegExp(` other +host-a@1 +best +asked +- +held: ${esc(DRAIN_HOLD.relay_unchecked!)}$`),
+    );
+    expect(lines.find((l) => l.startsWith('MIGRATION'))).toMatch(
+      /^MIGRATION +HOST +TO +STATE +ATTEMPT +AGE +DUE +KEYS +REASON$/,
+    );
+    expect(lines.find((l) => l.startsWith('hf5_default_2'))).toMatch(
+      /^hf5_default_2 +host-b +default sbx_default_111111111111 +draining +1 +300 s +2025-09-04T15:32:20Z \(overdue\) +0 +-$/,
+    );
+  });
+
+  it('an older control plane with none of them prints none of the sections', async () => {
+    const { moves: _m, replicaSets: _r, migrations: _g, ...old } = body;
+    const { code, out } = await run(['admin', 'failover'], viewRoute(old));
+    expect(code).toBe(0);
+    expect(out).not.toContain('REPLICA SET');
+    expect(out).not.toContain('MIGRATION');
+  });
+});
+
 describe('mocactl sbx admin drain|undrain', () => {
   it("refuses another deployment's login before the write, drain and undrain alike", async () => {
     for (const argv of [

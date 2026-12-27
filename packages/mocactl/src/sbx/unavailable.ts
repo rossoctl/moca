@@ -45,6 +45,8 @@ export const STUCK: Record<string, string> = {
     'every other host holding a verified copy reports its shared root not ok (stale, unreachable, recovering or unknown)',
   drain_overdue:
     'its host is being drained, but has not released it by the time its move was due (an operator must look at the host)',
+  migration_overdue:
+    "its worker's migration is past its due time (its host's agent may still be moving files, or failing to: see mocactl sbx admin migrations)",
 };
 
 /**
@@ -74,9 +76,11 @@ export const DRAIN_HOLD: Record<string, string> = {
 const isoS = (s: number): string => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
- * A build waiting on its host (`503 host_unavailable`'s `until`, `stuck` and `draining`, or a
+ * A build waiting on its host (`503 host_unavailable`'s `until`, `stuck`, `draining` and `migrating`, or a
  * build's `takeoverAt`, `takeoverStuck` and `takeoverDraining`), in words, `subject` naming the
  * host ("the sandbox's host", "its host"):
+ * - migrated (plan 5 D8): its worker is being migrated to the default's replicas, and serves again
+ *   by `until` (overdue past it, or once the server says `migration_overdue`);
  * - drained for maintenance (plan 4c D7): the move is due by `until`, and overdue past it or once
  *   the server says `drain_overdue`. Never "taken over": the build moves, its host is not lost;
  * - lost (host failover §6.4): another host is due to take it over at `until`, or that is overdue
@@ -84,10 +88,23 @@ const isoS = (s: number): string => new Date(s * 1000).toISOString().replace(/\.
  * - stuck: why no other host can take it over (STUCK; a reason not known here is named as sent).
  */
 export function takeoverText(
-  t: { until?: number | undefined; stuck?: string | undefined; draining?: boolean | undefined },
+  t: {
+    until?: number | undefined;
+    stuck?: string | undefined;
+    draining?: boolean | undefined;
+    migrating?: boolean | undefined;
+  },
   nowMs: number,
   subject: string,
 ): string {
+  // Migrated (plan 5 D8): its worker, not its host, is away, and comes back by `until`.
+  if (t.migrating) {
+    const head = `${subject.replace(/host$/, 'worker')} is being migrated to the default's replicas`;
+    if (t.until === undefined) return head;
+    return t.stuck === 'migration_overdue' || t.until * 1000 <= nowMs
+      ? `${head}; it was due to serve again by ${isoS(t.until)}, and is overdue (its host's agent may still be moving files)`
+      : `${head}; it serves again by ${isoS(t.until)}`;
+  }
   if (t.draining) {
     const head = `${subject} is being drained for maintenance`;
     if (t.until === undefined) return head;

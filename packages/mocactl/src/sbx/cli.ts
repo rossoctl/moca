@@ -56,6 +56,16 @@ import {
   type SbxCtx,
 } from './commands.js';
 import { cmdAdminDrain, cmdAdminFailover, cmdAdminUndrain } from './admin-failover.js';
+import {
+  cmdAdminClearCopy,
+  cmdAdminMigrate,
+  cmdAdminMigrateCancel,
+  cmdAdminMigrations,
+  cmdAdminMove,
+  cmdAdminMoveCancel,
+  cmdAdminUndo,
+  MIGRATE_WAIT_S,
+} from './admin-migrate.js';
 import { cmdDoctor, installedClaudeVersion } from './doctor.js';
 import { type ExecFactory } from './exec.js';
 import { cmdCodex, type CodexDeps } from './codex.js';
@@ -538,7 +548,7 @@ templates: what a sandbox is created from:
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
                                [--visibility private|deployment] [--gate-record F] [--dry-run]
-                               [--timeout S] [--json]
+                               [--replicas N [--hosts A,B,...]] [--timeout S] [--json]
                                                  create a template (or a new build of your own) from a
                                                  spec, or from a gate record's template block; --id
                                                  and --image (pinned by digest) default to the
@@ -557,22 +567,36 @@ templates: what a sandbox is created from:
                                                  yours: a new build of it (the same inputs: that
                                                  build, reused).
                                                  --dry-run: reads the policy, then its checks that
-                                                 need only the inputs; nothing created
+                                                 need only the inputs; nothing created.
+                                                 --replicas N (1 to 8; one --spec; admins, on a
+                                                 system-wide template, with worker tokens on):
+                                                 the build as a replica set of N builds of the
+                                                 same inputs, each with its own worker and build
+                                                 host; --hosts: the template host to build each
+                                                 on, in index order (default: the hosts heard
+                                                 within 60 s that install workers on the shared
+                                                 filesystem, fewest of the template's builds
+                                                 first); an index already built is reused, so a
+                                                 larger N adds replicas
   mocactl sbx templates build ID --spec F [--image REF] [--profile P] [--gate-record F] [--dry-run]
-                               [--timeout S] [--json]
+                               [--replicas N [--hosts A,B,...]] [--timeout S] [--json]
                                                  a new build of your template ID from the spec
                                                  --spec F (--image: default the spec's; --profile:
                                                  the policy profile it must pass; --gate-record:
                                                  the image's gate record; --dry-run: only the
                                                  checks, nothing built; --timeout: up to S seconds
-                                                 waiting for a queue slot, default 3600)
+                                                 waiting for a queue slot, default 3600).
+                                                 --replicas N [--hosts A,B,...]: as for create;
+                                                 the way an admin builds a built-in template
+                                                 such as default as replicas, one line per replica
   mocactl sbx templates show ID [--build BUILD] [--json]
                                                  a template, the guest memory and vCPUs of its
                                                  default build (the one mocactl sbx create
                                                  --template ID starts, while it is registered),
                                                  and a table of its builds (status, age,
                                                  readiness, tags, why a build failed; * marks the
-                                                 default); or, with --build, that one build's row
+                                                 default; a replica's index, and for an admin the
+                                                 host that owns it); or, with --build, that one build's row
                                                  (its tags say if it is the default), with its
                                                  spec under --json; BUILD is a build's handle or
                                                  build id, as the table lists them
@@ -703,7 +727,10 @@ admins only:
                                                  fence terms (missing ones named), its drain and
                                                  the builds it owns; per build its owner and epoch,
                                                  its state (owned, orphaned, stuck, draining, held,
-                                                 malformed, undecided), the wait left and why.
+                                                 malformed, undecided), the wait left and why;
+                                                 then the replica sets (COLOCATED: two on one
+                                                 host), the admins' moves (TO is provisional:
+                                                 the release decides it) and the migrations.
                                                  --host: that host and its builds only (admins
                                                  only; a read, changes nothing)
   mocactl sbx admin drain HOST [--grace S] [--reason TEXT] [--json]
@@ -718,6 +745,51 @@ admins only:
                                                  kept with the drain. Any admin
   mocactl sbx admin undrain HOST [--json]        HOST takes new builds again (builds already moved
                                                  stay); an admin named in the settings only
+  mocactl sbx admin migrate WORKER [--to BUILD] [--host HOST] [--grace S]
+                               [--wait [--timeout S]] [--json]
+                                                 migrate a declared worker's sandboxes to a store
+                                                 build on its host (--to: that build's id or
+                                                 handle; default: the default's kept-active
+                                                 replica its host owns): its agent drains, stops
+                                                 and disables the old worker, moves each
+                                                 workspace into the build's shared root, and then
+                                                 each sandbox's record names the build; its
+                                                 sandboxes wait (503 migrating) meanwhile. --host:
+                                                 the host of a stopped worker. --grace: for the
+                                                 commands in flight, 0 to 3600 s (default 60).
+                                                 --wait: follow it to done (exit 0), failed (exit
+                                                 1, the old worker serves again) or --timeout S
+                                                 (default ${MIGRATE_WAIT_S}; exit 5, it goes on). Any admin
+  mocactl sbx admin migrate WORKER --undo [--yes] [--wait [--timeout S]] [--json]
+                                                 --undo: undo a done migration: the workspaces it
+                                                 moved go back to WORKER and their records follow;
+                                                 sandboxes made on the build since stay. Without
+                                                 --yes, what it would do, and nothing changed.
+                                                 Tag default back first if it names the replica.
+                                                 --wait: follow it to undone (exit 0) or an undo
+                                                 ended early (exit 1), up to --timeout S
+  mocactl sbx admin migrate WORKER --cancel [--json]
+                                                 cancel a migration or an undo before its files
+                                                 are reported moved: its agent moves back what it
+                                                 moved
+  mocactl sbx admin migrations [--json]          every migration: its host, target, state,
+                                                 attempt, keys moved and why it failed
+  mocactl sbx admin move BUILD [--to HOST] [--grace S] [--yes] [--json]
+                                                 move one build off its owner, as a drain of its
+                                                 worker: its commands in flight get --grace (0 to
+                                                 3600 s, default 60), its open leases end
+                                                 host_drained, and it moves to --to HOST, or the
+                                                 best target, as its release decides (provisional
+                                                 until then); restores a co-located replica set's
+                                                 spread. Without --yes, what it would do, and
+                                                 nothing asked. Any admin
+  mocactl sbx admin move BUILD --cancel [--json] cancel the move: its worker runs on where it is
+  mocactl sbx admin clear-copy ID --build BUILD --host HOST [--json]
+                                                 clear --host HOST's sticky incompatible copy of
+                                                 --build BUILD of template ID (after fixing the
+                                                 host: its egress CA, kernel or firmware): the
+                                                 copy is listed to HOST again, and HOST is a move
+                                                 target once its probe passes. Any admin
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
@@ -772,7 +844,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   settings: 'the settings that apply to you, and who changes each',
   policy: "the deployment's template policy, and an admin's write of it",
   hosts: 'per KVM host: slots, memory, disk',
-  admin: 'settings, subjects and the admin role; failover; drain a host',
+  admin: 'settings, subjects, the admin role; failover, drains, migrations',
 };
 
 /** SBX_USAGE's note on where the control plane comes from, for `login --help` and `logout --help`. */
@@ -1395,6 +1467,11 @@ const SBX_OPTIONS = {
   'test-user': { type: 'string' },
   host: { type: 'string', multiple: true },
   grace: { type: 'string' },
+  to: { type: 'string' },
+  undo: { type: 'boolean' },
+  cancel: { type: 'boolean' },
+  replicas: { type: 'string' },
+  hosts: { type: 'string' },
   kind: { type: 'string' },
   preset: { type: 'string' },
   'renew-every': { type: 'string' },
@@ -1411,6 +1488,12 @@ const SBX_OPTIONS = {
   yes: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } satisfies ParseArgsConfig['options'];
+
+/** A template host's id (openapi `host` pattern), and a declared worker's (plan 5 D8). */
+const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+const WORKER_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** The most replicas one create makes (the control plane's REPLICAS_MAX). */
+const REPLICAS_MAX = 8;
 
 /** The commands whose `ls` subcommand is now `list` (#1183). */
 const LS_PARENTS = new Set(['proc', 'templates', 'credentials']);
@@ -1559,9 +1642,13 @@ async function sbxMainWith(
     io.err(`sbx: --only only applies to credentials grant\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.yes !== undefined && !confirming && !grantingOnly) {
+  // `admin migrate --undo` and `admin move` preview what they do, and write only with --yes.
+  const adminConfirming =
+    command === 'admin' &&
+    ((arg === 'migrate' && values.undo === true) || (arg === 'move' && !values.cancel));
+  if (values.yes !== undefined && !confirming && !grantingOnly && !adminConfirming) {
     io.err(
-      `sbx: --yes only applies to policy apply, policy trust remove and credentials grant --only\n${usage}`,
+      `sbx: --yes only applies to policy apply, policy trust remove and credentials grant --only, and to admin migrate --undo and admin move\n${usage}`,
     );
     return SBX_EXIT.usage;
   }
@@ -1595,15 +1682,111 @@ async function sbxMainWith(
   const sub = command === 'templates' ? arg : undefined;
   const activating = sub === 'activate';
   const retiring = sub === 'retire';
+  // `admin migrate|move|clear-copy` (host failover plan 5): the admin subcommand, for its flags.
+  const adminSub = command === 'admin' ? arg : undefined;
+  const migrating = adminSub === 'migrate';
+  const moving = adminSub === 'move';
+  const clearingCopy = adminSub === 'clear-copy';
+  // A migration's start or undo waits with --wait; a cancel does not.
+  const migrateWaits = migrating && !values.cancel;
   if (
     values.timeout !== undefined &&
     command !== 'run' &&
-    !(sub !== undefined && TAKES_TIMEOUT.includes(sub))
+    !(sub !== undefined && TAKES_TIMEOUT.includes(sub)) &&
+    !migrateWaits
   ) {
     io.err(
-      `sbx: --timeout only applies to run and templates ${TAKES_TIMEOUT.join(', ')}\n${usage}`,
+      `sbx: --timeout only applies to run and templates ${TAKES_TIMEOUT.join(', ')}, and to admin migrate --wait\n${usage}`,
     );
     return SBX_EXIT.usage;
+  }
+  if (values.timeout !== undefined && migrateWaits && !values.wait) {
+    io.err(`sbx: --timeout with admin migrate needs --wait\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.undo !== undefined && !migrating) {
+    io.err(`sbx: --undo only applies to admin migrate\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.cancel !== undefined && !(migrating || moving)) {
+    io.err(`sbx: --cancel only applies to admin migrate and admin move\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.undo && values.cancel) {
+    io.err(`sbx: admin migrate takes --undo or --cancel, not both\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  // The start's flags: neither an undo nor a cancel takes them (the migration names them).
+  const starting = (migrating || moving) && !values.undo && !values.cancel;
+  if (values.to !== undefined && !starting) {
+    io.err(
+      `sbx: --to only applies to admin migrate (not --undo or --cancel) and admin move (not --cancel)\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  if (moving && values.to !== undefined && !HOST_ID_RE.test(values.to)) {
+    io.err(`sbx: --to must be a host id (got '${sanitizeRemote(values.to)}')\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (migrating && values.to !== undefined && !values.to.trim()) {
+    io.err(`sbx: --to needs a build id or handle\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (migrating && extra.length === 1 && !WORKER_ID_RE.test(extra[0]!)) {
+    io.err(
+      `sbx: admin migrate takes a declared worker id (letters, digits and _; got '${sanitizeRemote(extra[0]!)}')\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  // `--replicas N [--hosts A,B,...]` (plan 5 D2, D3): a replica set of one template's builds.
+  let replicas: { n: number; hosts?: string[] } | undefined;
+  if (
+    (values.replicas !== undefined || values.hosts !== undefined) &&
+    !(sub === 'create' || sub === 'build')
+  ) {
+    io.err(
+      `sbx: --${values.replicas !== undefined ? 'replicas' : 'hosts'} only applies to templates create and build\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  if (values.hosts !== undefined && values.replicas === undefined) {
+    io.err(`sbx: --hosts needs --replicas N (one host per replica)\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.replicas !== undefined) {
+    const raw = values.replicas.trim();
+    const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isSafeInteger(n) || n < 1 || n > REPLICAS_MAX) {
+      io.err(
+        `sbx: --replicas must be a whole number, 1 to ${REPLICAS_MAX} (got '${sanitizeRemote(values.replicas)}')\n${usage}`,
+      );
+      return SBX_EXIT.usage;
+    }
+    replicas = { n };
+    if (values.hosts !== undefined) {
+      const hosts = values.hosts.split(',').map((h) => h.trim());
+      const bad = hosts.find((h) => !HOST_ID_RE.test(h));
+      if (bad !== undefined) {
+        io.err(`sbx: --hosts: '${sanitizeRemote(bad)}' is not a host id\n${usage}`);
+        return SBX_EXIT.usage;
+      }
+      const twice = hosts.find((h, i) => hosts.indexOf(h) !== i);
+      if (twice !== undefined) {
+        io.err(`sbx: --hosts names ${sanitizeRemote(twice)} twice: one host per replica\n${usage}`);
+        return SBX_EXIT.usage;
+      }
+      if (hosts.length !== n) {
+        io.err(
+          `sbx: --hosts names ${hosts.length} host${hosts.length === 1 ? '' : 's'} for ${n} replicas: one per replica, in index order\n${usage}`,
+        );
+        return SBX_EXIT.usage;
+      }
+      replicas.hosts = hosts;
+    }
+    if ((values.spec?.length ?? 0) > 1) {
+      io.err(`sbx: --replicas makes one template's replica set: give one --spec\n${usage}`);
+      return SBX_EXIT.usage;
+    }
   }
   const createFlag = (['spec', 'image', 'profile', 'gate-record', 'dry-run'] as const).find(
     (f) => values[f] !== undefined,
@@ -1644,8 +1827,10 @@ async function sbxMainWith(
     io.err(`sbx: --lease only applies to templates activate\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.wait !== undefined && !(activating || retiring)) {
-    io.err(`sbx: --wait only applies to templates activate and templates retire\n${usage}`);
+  if (values.wait !== undefined && !(activating || retiring || migrateWaits)) {
+    io.err(
+      `sbx: --wait only applies to templates activate, templates retire and admin migrate (not --cancel)\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   const draining = command === 'admin' && arg === 'drain';
@@ -1761,20 +1946,37 @@ async function sbxMainWith(
     return SBX_EXIT.usage;
   }
   // `admin failover --host H`: one host's view; `--host` is otherwise credentials add's.
+  // `--host` is otherwise credentials add's: one host's view, a stopped worker's host, a copy's host.
   const failoverView = command === 'admin' && arg === 'failover';
-  if (failoverView && (values.host?.length ?? 0) > 1) {
-    io.err(`sbx: admin failover takes one --host\n${usage}`);
+  const adminHost = failoverView || (migrating && starting) || clearingCopy;
+  if (adminHost && (values.host?.length ?? 0) > 1) {
+    io.err(`sbx: admin ${arg} takes one --host\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (
+    adminHost &&
+    !failoverView &&
+    values.host !== undefined &&
+    !HOST_ID_RE.test(values.host[0]!)
+  ) {
+    io.err(`sbx: --host must be a host id (got '${sanitizeRemote(values.host[0]!)}')\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (clearingCopy && (values.host === undefined || values.build === undefined)) {
+    io.err(`sbx: admin clear-copy needs --build BUILD and --host HOST\n${usage}`);
     return SBX_EXIT.usage;
   }
   const credFlag = (['host', 'kind', 'preset'] as const).find(
-    (f) => values[f] !== undefined && !(f === 'host' && failoverView),
+    (f) => values[f] !== undefined && !(f === 'host' && adminHost),
   );
   if (credFlag && !(command === 'credentials' && arg === 'add')) {
     io.err(`sbx: --${credFlag} only applies to credentials add\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.grace !== undefined && !(command === 'admin' && arg === 'drain')) {
-    io.err(`sbx: --grace only applies to admin drain\n${usage}`);
+  if (values.grace !== undefined && !(draining || starting)) {
+    io.err(
+      `sbx: --grace only applies to admin drain, admin migrate (not --undo or --cancel) and admin move (not --cancel)\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   let graceSeconds: number | undefined;
@@ -1870,8 +2072,14 @@ async function sbxMainWith(
     io.err(`sbx: templates tag takes a template ID and at least one TAG\n${usage}`);
     return SBX_EXIT.usage;
   }
-  if (values.build !== undefined && !(sub !== undefined && TAKES_BUILD.includes(sub))) {
-    io.err(`sbx: --build only applies to templates ${TAKES_BUILD.join(', ')}\n${usage}`);
+  if (
+    values.build !== undefined &&
+    !(sub !== undefined && TAKES_BUILD.includes(sub)) &&
+    !clearingCopy
+  ) {
+    io.err(
+      `sbx: --build only applies to templates ${TAKES_BUILD.join(', ')}, and admin clear-copy\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   if (sub === 'cancel' && values.build === undefined) {
@@ -1958,6 +2166,10 @@ async function sbxMainWith(
     (command === 'admin'
       ? ((arg === 'settings' || arg === 'failover') && extra.length === 0) ||
         ((arg === 'drain' || arg === 'undrain') && extra.length === 1) ||
+        ((arg === 'migrate' || arg === 'move' || arg === 'clear-copy') &&
+          extra.length === 1 &&
+          !!extra[0]!.trim()) ||
+        (arg === 'migrations' && extra.length === 0) ||
         (arg === 'subjects' &&
           (extra.length === 0 ||
             (['enroll', 'unenroll', 'grant', 'revoke'].includes(extra[0]!) && extra.length === 2)))
@@ -2149,7 +2361,7 @@ async function sbxMainWith(
       io.err(`sbx: ${read}`);
       return SBX_EXIT.usage;
     }
-    createInputs = read;
+    createInputs = replicas ? read.map((r) => ({ ...r, body: { ...r.body, replicas } })) : read;
   }
   // `policy apply`'s file too: one that is not a policy, or has no digest to expect, is refused here.
   let policyInput: Exclude<ReturnType<typeof readPolicyFile>, string> | undefined;
@@ -2452,6 +2664,39 @@ async function sbxMainWith(
           ...(values.reason !== undefined ? { reason: values.reason } : {}),
         });
       if (arg === 'undrain') return cmdAdminUndrain(ctx, extra[0]!);
+      if (arg === 'migrations') return cmdAdminMigrations(ctx);
+      if (arg === 'migrate') {
+        const wait = {
+          wait: values.wait === true,
+          ...(timeout !== undefined ? { timeoutS: timeout } : {}),
+        };
+        if (values.cancel) return cmdAdminMigrateCancel(ctx, extra[0]!);
+        if (values.undo) return cmdAdminUndo(ctx, extra[0]!, { yes: values.yes === true, ...wait });
+        return cmdAdminMigrate(
+          ctx,
+          extra[0]!,
+          {
+            ...(values.to !== undefined ? { to: values.to } : {}),
+            ...(values.host !== undefined ? { host: values.host[0]! } : {}),
+            ...(graceSeconds !== undefined ? { graceSeconds } : {}),
+          },
+          wait,
+        );
+      }
+      if (arg === 'move') {
+        if (values.cancel) return cmdAdminMoveCancel(ctx, extra[0]!);
+        return cmdAdminMove(
+          ctx,
+          extra[0]!,
+          {
+            ...(values.to !== undefined ? { to: values.to } : {}),
+            ...(graceSeconds !== undefined ? { graceSeconds } : {}),
+          },
+          values.yes === true,
+        );
+      }
+      if (arg === 'clear-copy')
+        return cmdAdminClearCopy(ctx, extra[0]!, values.build!, values.host![0]!);
       if (extra.length === 0) return cmdSubjects(ctx);
       return cmdSubjectChange(
         ctx,

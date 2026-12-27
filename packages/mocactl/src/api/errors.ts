@@ -31,6 +31,11 @@ export class ApiError extends Error {
   readonly stuck?: string;
   /** `host_unavailable` (plan 4c D7): the build's host is being drained, and it moves by `until`. */
   readonly draining?: true;
+  /**
+   * `host_unavailable` (host failover plan 5 D8): the sandbox's worker is being migrated to a store
+   * build (or is a migration's target), and serves again by `until`.
+   */
+  readonly migrating?: true;
   constructor(
     readonly source: ErrorSource,
     readonly status: number,
@@ -53,6 +58,7 @@ export class ApiError extends Error {
     if (details.until !== undefined) this.until = details.until;
     if (details.stuck !== undefined) this.stuck = details.stuck;
     if (details.draining) this.draining = true;
+    if (details.migrating) this.migrating = true;
   }
 }
 
@@ -66,6 +72,7 @@ export interface ApiErrorDetails {
   until?: number;
   stuck?: string;
   draining?: boolean;
+  migrating?: boolean;
 }
 
 /** One entry of a memory refusal's `heldBy`: a charged template and its cost. */
@@ -103,6 +110,7 @@ export async function errorFromResponse(source: ErrorSource, res: Response): Pro
     if (Number.isSafeInteger(body.until)) details.until = body.until as number;
     if (typeof body.stuck === 'string') details.stuck = body.stuck;
     if (body.draining === true) details.draining = true;
+    if (body.migrating === true) details.migrating = true;
     if (Array.isArray(body.heldBy)) {
       details.heldBy = body.heldBy.flatMap((h: unknown) => {
         const x = h as Record<string, unknown> | null;

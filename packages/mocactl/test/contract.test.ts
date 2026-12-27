@@ -8,6 +8,7 @@ import { readSse, toFrame } from '../src/api/sse-parser.js';
 import { json, scriptedFetch } from './helpers/fake-fetch.js';
 import { streamOf } from './helpers/sse.js';
 import { DRAIN_HOLD, STUCK } from '../src/sbx/unavailable.js';
+import { COPY_REFUSED, MIGRATION_REFUSED, MOVE_REFUSED } from '../src/sbx/admin-migrate.js';
 
 const root = new URL('../../../', import.meta.url);
 const openapi = parse(readFileSync(new URL('docs/api/openapi.yaml', root), 'utf8')) as {
@@ -248,14 +249,14 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
   {
     method: 'post',
     path: '/v1/templates',
-    reads: ['templateId', 'buildId', 'build', 'status', 'reused'],
-    sends: ['id', 'image', 'spec', 'profile', 'gateRecord', 'visibility'],
+    reads: ['templateId', 'buildId', 'build', 'status', 'reused', 'replicas'],
+    sends: ['id', 'image', 'spec', 'profile', 'gateRecord', 'visibility', 'replicas'],
   },
   {
     method: 'post',
     path: '/v1/templates/{id}/builds',
-    reads: ['templateId', 'buildId', 'build', 'status', 'reused'],
-    sends: ['image', 'spec', 'profile', 'gateRecord'],
+    reads: ['templateId', 'buildId', 'build', 'status', 'reused', 'replicas'],
+    sends: ['image', 'spec', 'profile', 'gateRecord', 'replicas'],
   },
   {
     method: 'post',
@@ -315,6 +316,9 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
       'fence',
       'hosts',
       'builds',
+      'moves',
+      'replicaSets',
+      'migrations',
       'malformed',
     ],
   },
@@ -326,6 +330,30 @@ const SBX_USED: Array<{ method: string; path: string; reads?: string[]; sends?: 
     sends: ['graceSeconds', 'reason'],
   },
   { method: 'delete', path: '/v1/hosts/{host}/drain', reads: ['id', 'drain', 'record'] },
+  // `sbx admin migrate|migrations` (host failover plan 5 D8, D10): a declared worker's migration.
+  {
+    method: 'post',
+    path: '/v1/admin/migrations',
+    reads: ['migration', 'record'],
+    sends: ['worker', 'to', 'host', 'graceSeconds'],
+  },
+  { method: 'get', path: '/v1/admin/migrations', reads: ['migrations'] },
+  { method: 'post', path: '/v1/admin/migrations/{worker}/undo', reads: ['migration', 'record'] },
+  { method: 'post', path: '/v1/admin/migrations/{worker}/cancel', reads: ['migration'] },
+  // `sbx admin move` (plan 5 D7): one build's move, and its cancel.
+  {
+    method: 'put',
+    path: '/v1/admin/builds/{build}/move',
+    reads: ['move', 'record'],
+    sends: ['to', 'graceSeconds'],
+  },
+  { method: 'delete', path: '/v1/admin/builds/{build}/move', reads: ['move', 'record'] },
+  // `sbx admin clear-copy` (#1454): a host's sticky incompatible copy cleared.
+  {
+    method: 'delete',
+    path: '/v1/templates/{id}/builds/{build}/copies/{host}/failure',
+    reads: ['templateId', 'buildId', 'host', 'cleared', 'record'],
+  },
 ];
 
 // The fields of each Sandbox and template `mocactl sbx list` / `templates list` print.
@@ -564,7 +592,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it("host_unavailable's body holds what the waits say, and every stuck reason has words", () => {
     const e = resolveSchema(openapi.components.schemas.Error);
-    for (const f of ['until', 'stuck', 'draining']) expect(Object.keys(e.properties)).toContain(f);
+    for (const f of ['until', 'stuck', 'draining', 'migrating'])
+      expect(Object.keys(e.properties)).toContain(f);
     for (const k of e.properties.stuck.enum as string[]) expect(STUCK[k], k).toBeDefined();
     const b = resolveSchema(openapi.components.schemas.TemplateBuild);
     for (const k of b.properties.takeoverStuck.enum as string[]) expect(STUCK[k], k).toBeDefined();
@@ -578,6 +607,31 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     const notHolds = ['not_draining', 'host_silent', 'live', 'stale', 'missing'];
     for (const k of refused.filter((r) => !notHolds.includes(r)))
       expect(DRAIN_HOLD[k], k).toBeDefined();
+  });
+
+  // Plan 5: each refusal of a migration, a move and a copy clear has words in mocactl.
+  it('every migration_refused reason has words', () => {
+    const reasons = openapi.components.schemas.MigrationRefusal.enum as string[];
+    expect(reasons.length).toBeGreaterThan(10);
+    for (const k of reasons) expect(MIGRATION_REFUSED[k], k).toBeDefined();
+  });
+
+  it('every move_refused reason the move route names has words', () => {
+    // The route lists its reasons in prose (no enum): every backticked word but the code itself.
+    const text = openapi.paths['/v1/admin/builds/{build}/move'].put.responses['409']
+      .description as string;
+    const reasons = [...text.matchAll(/`([a-z_]+)`/g)]
+      .map((m) => m[1]!)
+      .filter((r) => !['move_refused', 'reason', 'to'].includes(r));
+    expect(reasons).toEqual(
+      expect.arrayContaining(['to_conflict', 'migration_open', 'no_common_target']),
+    );
+    for (const k of reasons) expect(MOVE_REFUSED[k], k).toBeDefined();
+  });
+
+  it('every copy_refused reason has words', () => {
+    for (const k of openapi.components.schemas.CopyRefusal.enum as string[])
+      expect(COPY_REFUSED[k], k).toBeDefined();
   });
 
   it('the policy holds the fields sbx policy prints and the dry run reads', () => {
@@ -610,7 +664,7 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
 
   it('covers every call SandboxApiClient adds', async () => {
     const reply = () => json({ templates: [], sandboxes: [], sandbox: {} });
-    const { fetch, calls } = scriptedFetch(...Array.from({ length: 43 }, () => reply));
+    const { fetch, calls } = scriptedFetch(...Array.from({ length: 50 }, () => reply));
     const c = new SandboxApiClient('http://cp', () => 't', fetch);
     await c.sandboxDiscovery();
     await c.listTemplates();
@@ -675,6 +729,13 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
     await c.getFailoverView('HOST');
     await c.putHostDrain('HOST', { graceSeconds: 1 });
     await c.deleteHostDrain('HOST');
+    await c.startMigration({ worker: 'WRK', graceSeconds: 1 });
+    await c.listMigrations();
+    await c.undoMigration('WRK');
+    await c.cancelMigration('WRK');
+    await c.putBuildMove('BID', { to: 'h1' });
+    await c.deleteBuildMove('BID');
+    await c.clearCopyFailure('TID', 'BID', 'HOST');
     const seen = calls.map(
       (k) =>
         `${k.method.toLowerCase()} ${new URL(k.url).pathname
@@ -683,7 +744,8 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
           .replace('/BID', '/{build}')
           .replace('/TAG', '/{tag}')
           .replace('/SUBJ', '/{subject}')
-          .replace('/HOST', '/{host}')}`,
+          .replace('/HOST', '/{host}')
+          .replace('/WRK', '/{worker}')}`,
     );
     expect(new Set(seen)).toEqual(new Set(SBX_USED.map((u) => `${u.method} ${u.path}`)));
     // A new method on SandboxApiClient must be called above and listed in SBX_USED.
@@ -734,6 +796,13 @@ describe('sandbox-service contract (docs/api/openapi.yaml, SBX0 §5.1)', () => {
         'getFailoverView',
         'putHostDrain',
         'deleteHostDrain',
+        'startMigration',
+        'listMigrations',
+        'undoMigration',
+        'cancelMigration',
+        'putBuildMove',
+        'deleteBuildMove',
+        'clearCopyFailure',
       ]),
     );
   });

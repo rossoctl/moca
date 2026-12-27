@@ -1073,8 +1073,16 @@ function createdText(createdAt: number, nowMs: number): string {
  * has one). With `defaultBuild`, one of `bs`, that build's id is marked `* ` (and every other
  * `  `, so the ids stay aligned).
  */
-function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: SbxBuild): string {
+function buildTable(
+  bs: SbxBuild[],
+  nowMs: number,
+  defaultBuild?: SbxBuild,
+  owners?: ReadonlyMap<string, string | null>,
+): string {
   const withReason = bs.some((b) => b.reason);
+  // A replica set's builds (plan 5 D11): their index, and with the admin view their owner host.
+  const withReplica = bs.some((b) => typeof b.replica === 'number');
+  const withOwner = withReplica && owners !== undefined;
   const mark = (b: SbxBuild | null): string =>
     defaultBuild === undefined ? '' : b === defaultBuild ? '* ' : '  ';
   const header = [
@@ -1083,6 +1091,8 @@ function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: SbxBuild): str
     'CREATED',
     'READINESS',
     'TAGS',
+    ...(withReplica ? ['REPLICA'] : []),
+    ...(withOwner ? ['OWNER'] : []),
     ...(withReason ? ['REASON'] : []),
   ];
   const rows = bs.map((b) => [
@@ -1094,6 +1104,8 @@ function buildTable(bs: SbxBuild[], nowMs: number, defaultBuild?: SbxBuild): str
     createdText(b.createdAt, nowMs),
     (b.readiness !== null ? readinessText(b) : '') || '-',
     b.tags.map(sanitizeRemote).join(',') || '-',
+    ...(withReplica ? [typeof b.replica === 'number' ? String(b.replica) : '-'] : []),
+    ...(withOwner ? [sanitizeRemote(owners!.get(b.buildId) ?? '') || '-'] : []),
     ...(withReason ? [b.reason ? reasonText(b.reason) : '-'] : []),
   ]);
   return columns(header, rows);
@@ -1110,6 +1122,28 @@ const visibilityText = (v: string): string =>
 /** A spec's whole, positive number as text, `after` following it; else `-`. */
 function specCount(n: unknown, after = ''): string {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? `${n}${after}` : '-';
+}
+
+/**
+ * The owner host of each replica (plan 5 D11), from the admin's failover view (`replicaSets`):
+ * read only when a build is a replica. A caller the view refuses (not an admin) gets no OWNER
+ * column, silently; any other failure says why on stderr, and the table goes on without it.
+ */
+async function replicaOwners(
+  c: SbxCtx,
+  builds: SbxBuild[],
+): Promise<Map<string, string | null> | undefined> {
+  if (!builds.some((b) => typeof b.replica === 'number')) return undefined;
+  try {
+    const v = await c.api.getFailoverView();
+    const out = new Map<string, string | null>();
+    for (const s of v.replicaSets ?? []) for (const m of s.members) out.set(m.buildId, m.owner);
+    return out;
+  } catch (err) {
+    if (!(err instanceof ApiError && err.status === 403))
+      c.io.err(`sbx: the replicas' owner hosts are not shown: ${describeError(err)}`);
+    return undefined;
+  }
 }
 
 /**
@@ -1174,7 +1208,7 @@ export async function cmdShowTemplate(c: SbxCtx, id: string, build?: string): Pr
     for (const [k, v] of fields) c.io.out(`${k.padEnd(width)}  ${v}\n`);
     if (!builds.length) c.io.out('\nno builds\n');
     else {
-      c.io.out('\n' + buildTable(builds, clock(c).now(), def));
+      c.io.out('\n' + buildTable(builds, clock(c).now(), def, await replicaOwners(c, builds)));
       // create --template starts the default build only while it is registered: retiring the last
       // registered build leaves the tag on it (a retire moves `default` only to another registered
       // build), and create then refuses it (resolveForUse).
@@ -1654,10 +1688,17 @@ export async function cmdCreateTemplates(
     try {
       const q = await createOne(c, body, opts.build, end, inputs.length - i);
       if (q === 'timeout') return timedOut(c, `a queue slot for ${id}`, timeoutS);
+      const reusedText = (r?: boolean) => (r ? ' (reused: the same inputs as this build)' : '');
       if (c.json) c.io.out(JSON.stringify(q) + '\n');
+      // A replica set (plan 5 D2): every replica on its own line, by index.
+      else if (q.replicas?.length)
+        for (const r of q.replicas)
+          c.io.out(
+            `${sanitizeRemote(q.templateId)} replica ${r.replica} ${sanitizeRemote(r.buildId ?? r.handle)} ${sanitizeRemote(r.status)}${reusedText(r.reused)}\n`,
+          );
       else
         c.io.out(
-          `${sanitizeRemote(q.templateId)} ${sanitizeRemote(handleOf(q))} ${sanitizeRemote(q.status)}${q.reused ? ' (reused: the same inputs as this build)' : ''}\n`,
+          `${sanitizeRemote(q.templateId)} ${sanitizeRemote(handleOf(q))} ${sanitizeRemote(q.status)}${reusedText(q.reused)}\n`,
         );
     } catch (err) {
       if (err instanceof Interrupted || c.signal?.aborted) return interrupted(c);

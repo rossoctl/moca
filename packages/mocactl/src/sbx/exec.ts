@@ -200,6 +200,7 @@ export const gaveUp = (err: ApiError, nowMs: number, subject?: string, hint?: st
           ...(err.until !== undefined ? { until: err.until } : {}),
           ...(err.stuck !== undefined ? { stuck: err.stuck } : {}),
           ...(err.draining ? { draining: true } : {}),
+          ...(err.migrating ? { migrating: true } : {}),
         },
       );
 

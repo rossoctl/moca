@@ -4163,3 +4163,181 @@ describe('sbx policy: the targeted verbs (#1393; admins)', () => {
     expect(w2.cp.calls.filter((r) => r.method !== 'GET')).toEqual([]);
   });
 });
+
+describe('templates build --replicas and the replica column (host failover plan 5 D2, D11)', () => {
+  const H0 = 'b-00000000000000000000000000';
+  const H1 = 'b-11111111111111111111111111';
+  const R0 = `sha256:${'0'.repeat(64)}`;
+  const R1 = `sha256:${'1'.repeat(64)}`;
+  const replicasAnswer = {
+    templateId: 'default',
+    buildId: null,
+    build: `/v1/templates/default/builds/${H0}`,
+    status: 'queued',
+    replicas: [
+      {
+        replica: 0,
+        handle: H0,
+        buildId: null,
+        build: `/v1/templates/default/builds/${H0}`,
+        status: 'queued',
+      },
+      { replica: 1, handle: H1, buildId: R1, build: R1, status: 'registered', reused: true },
+    ],
+  };
+  const specFile = () => {
+    const { id: _id, ...spec } = SPEC;
+    return files({ 'spec.json': spec })['spec.json']!;
+  };
+
+  it('build ID --replicas N --hosts A,B: sends replicas with the hosts, and lists every replica', async () => {
+    const w = world({
+      'POST /v1/templates/default/builds': () => ({ status: 202, body: replicasAnswer }),
+    });
+    const spec = specFile();
+    expect(
+      await w.run([
+        'templates',
+        'build',
+        'default',
+        '--spec',
+        spec,
+        '--replicas',
+        '2',
+        '--hosts',
+        'hf5-a,hf5-b',
+      ]),
+    ).toBe(0);
+    expect(w.cp.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/v1/templates/default/builds',
+      body: { id: 'default', image: IMAGE, replicas: { n: 2, hosts: ['hf5-a', 'hf5-b'] } },
+    });
+    expect(w.out()).toBe(
+      `default replica 0 ${H0} queued\n` +
+        `default replica 1 ${R1} registered (reused: the same inputs as this build)\n`,
+    );
+    // No --hosts: n alone (the control plane picks the hosts).
+    expect(await w.run(['templates', 'build', 'default', '--spec', spec, '--replicas', '3'])).toBe(
+      0,
+    );
+    expect(w.cp.calls.at(-1)!.body).toMatchObject({ replicas: { n: 3 } });
+    expect((w.cp.calls.at(-1)!.body as { replicas: object }).replicas).toEqual({ n: 3 });
+    expect(
+      await w.run(['templates', 'build', 'default', '--spec', spec, '--replicas', '2', '--json']),
+    ).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(replicasAnswer);
+  });
+
+  it('templates create takes --replicas too (one spec)', async () => {
+    const f = files({ 'spec.json': SPEC });
+    const w = world({ 'POST /v1/templates': () => ({ status: 202, body: QUEUED }) });
+    expect(await w.run(['templates', 'create', '--spec', f['spec.json']!, '--replicas', '1'])).toBe(
+      0,
+    );
+    expect(w.cp.calls.at(-1)!.body).toMatchObject({ id: 'my-python', replicas: { n: 1 } });
+  });
+
+  it('usage: --replicas 1 to 8, --hosts needs it and names N distinct host ids, one spec', async () => {
+    const spec = specFile();
+    const f = files({ 'a.json': SPEC, 'b.json': { ...SPEC, id: 'other' } });
+    const w = world({});
+    for (const [argv, msg] of [
+      [['--replicas', '0'], /--replicas must be a whole number, 1 to 8/],
+      [['--replicas', '9'], /--replicas must be a whole number, 1 to 8/],
+      [['--replicas', 'two'], /--replicas must be a whole number, 1 to 8/],
+      [['--hosts', 'hf5-a'], /--hosts needs --replicas N/],
+      [['--replicas', '2', '--hosts', 'hf5-a'], /--hosts names 1 host for 2 replicas/],
+      [['--replicas', '2', '--hosts', 'hf5-a,hf5-a'], /--hosts names hf5-a twice/],
+      [['--replicas', '1', '--hosts', 'HF5_A'], /--hosts: 'HF5_A' is not a host id/],
+    ] as const) {
+      w.io.errs.length = 0;
+      expect(
+        await w.run(['templates', 'build', 'default', '--spec', spec, ...argv]),
+        argv.join(' '),
+      ).toBe(2);
+      expect(w.err()).toMatch(msg);
+    }
+    expect(
+      await w.run([
+        'templates',
+        'create',
+        '--spec',
+        f['a.json']!,
+        '--spec',
+        f['b.json']!,
+        '--replicas',
+        '2',
+      ]),
+    ).toBe(2);
+    expect(w.err()).toMatch(/--replicas makes one template's replica set: give one --spec/);
+    expect(await w.run(['templates', 'show', 'default', '--replicas', '2'])).toBe(2);
+    expect(w.err()).toMatch(/--replicas only applies to templates create and build/);
+    expect(w.cp.calls).toEqual([]);
+  });
+
+  it("templates show: a REPLICA column, and each replica's owner host from the admin view", async () => {
+    const detail = template({
+      id: 'default',
+      owner: null,
+      visibility: 'deployment',
+      tags: { default: BUILD_ID },
+      builds: [
+        build({ buildId: R0, tags: [], replica: 0, readiness: 'active' }),
+        build({ buildId: R1, tags: [], replica: 1, readiness: 'active' }),
+        build({ buildId: BUILD_ID }),
+      ],
+    });
+    const view = {
+      replicaSets: [
+        {
+          template: 'default',
+          coLocated: false,
+          members: [
+            { buildId: R0, replica: 0, worker: 'sbx_default_000000000000', owner: 'hf5-a' },
+            { buildId: R1, replica: 1, worker: 'sbx_default_111111111111', owner: null },
+          ],
+        },
+      ],
+    };
+    const w = world({
+      'GET /v1/templates/default': () => ({ status: 200, body: detail }),
+      'GET /v1/admin/failover': () => ({ status: 200, body: view }),
+    });
+    expect(await w.run(['templates', 'show', 'default'])).toBe(0);
+    const lines = w.out().split('\n');
+    expect(lines.find((l) => l.includes('BUILD'))).toMatch(
+      /BUILD +STATUS +CREATED +READINESS +TAGS +REPLICA +OWNER$/,
+    );
+    expect(lines.find((l) => l.includes(R0))).toMatch(/active +- +0 +hf5-a$/);
+    expect(lines.find((l) => l.includes(R1))).toMatch(/active +- +1 +-$/);
+    expect(lines.find((l) => l.includes(BUILD_ID))).toMatch(/default +- +-$/);
+    // --json: the template as answered, no view read.
+    const calls = w.cp.calls.length;
+    expect(await w.run(['templates', 'show', 'default', '--json'])).toBe(0);
+    expect(JSON.parse(w.out())).toEqual(detail);
+    expect(w.cp.calls.slice(calls).map((c) => c.path)).toEqual(['/v1/templates/default']);
+  });
+
+  it('templates show: no OWNER column for a caller the view refuses, and no view read without replicas', async () => {
+    const detail = template({
+      id: 'default',
+      builds: [build({ buildId: R0, replica: 0 }), build({ buildId: R1, replica: 1, tags: [] })],
+    });
+    const w = world({
+      'GET /v1/templates/default': () => ({ status: 200, body: detail }),
+      'GET /v1/admin/failover': () => ({ status: 403, body: { error: 'forbidden' } }),
+      'GET /v1/templates/my-python': () => ({ status: 200, body: template() }),
+    });
+    expect(await w.run(['templates', 'show', 'default'])).toBe(0);
+    const header = w
+      .out()
+      .split('\n')
+      .find((l) => l.includes('BUILD'))!;
+    expect(header).toMatch(/TAGS +REPLICA$/);
+    expect(w.err()).toBe('');
+    expect(await w.run(['templates', 'show', 'my-python'])).toBe(0);
+    expect(w.out()).not.toContain('REPLICA');
+    expect(w.cp.calls.filter((c) => c.path === '/v1/admin/failover')).toHaveLength(1);
+  });
+});
