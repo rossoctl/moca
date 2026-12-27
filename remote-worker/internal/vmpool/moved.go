@@ -39,12 +39,12 @@ func movedAt(root, key string) (time.Time, bool) {
 	return fi.ModTime(), true
 }
 
-// refuseMoved is ExecPhased's refusal of an Exec for a key moved out of this root within
-// MovedMarkLife (RefuseMoved, worker_stopping: on the wire, which the relay maps to a retryable
-// status: the client mints again, and the new token names the worker the key moved to). A key
-// with a run in this process is not looked up: a moved key has none here (the undo drained and
-// restarted this worker), so the mark costs one stat on a cold acquire only.
-func (p *pool) refuseMoved(key string) error {
+// movedRefusal is the refusal of key while it was moved out of this root within MovedMarkLife
+// (RefuseMoved, worker_stopping: on the wire, which the relay maps to a retryable status: the client
+// mints again, and the new token names the worker the key moved to), nil otherwise. A key with a run
+// in this process is not looked up: a moved key has none here (the undo drained and restarted this
+// worker), so the mark costs one stat on a cold path only. Not counted: the caller counts an Exec's.
+func (p *pool) movedRefusal(key string) *RefusalError {
 	p.mu.Lock()
 	_, live := p.runs[key]
 	p.mu.Unlock()
@@ -55,9 +55,17 @@ func (p *pool) refuseMoved(key string) error {
 	if !ok || p.clk.Now().Sub(at) >= MovedMarkLife {
 		return nil
 	}
-	return p.countRefusal(refusal(RefuseMoved,
+	return refusal(RefuseMoved,
 		"workspace moved: workspace_key %q was moved out of this worker's root at %s (a migration's undo): "+
-			"mint a new token, which names the worker it moved to", key, at.UTC().Format(time.RFC3339)))
+			"mint a new token, which names the worker it moved to", key, at.UTC().Format(time.RFC3339))
+}
+
+// refuseMoved is ExecPhased's: movedRefusal, counted as an Exec refusal.
+func (p *pool) refuseMoved(key string) error {
+	if re := p.movedRefusal(key); re != nil {
+		return p.countRefusal(re)
+	}
+	return nil
 }
 
 // dropExpiredMark removes root/<name>, a moved mark, once it is older than MovedMarkLife (the

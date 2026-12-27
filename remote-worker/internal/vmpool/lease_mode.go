@@ -313,6 +313,12 @@ func (p *pool) SetMode(key string, m Mode, epoch uint64) ([]TrackedProcess, erro
 	if re := p.refuseNotAttached(key); re != nil {
 		return nil, re
 	}
+	// A key moved out of this root (moved.go): its state file must not be written here, where a
+	// later roll-forward of the key would meet it. The only lease op that writes for a key with no
+	// run: EndLease and LeaseStatus write nothing without one, and Release only remembers the key.
+	if re := p.movedRefusal(key); re != nil {
+		return nil, re
+	}
 	if m > ModeLeaseProcesses {
 		return nil, fmt.Errorf("vmpool: SetMode: unknown mode %s", m)
 	}

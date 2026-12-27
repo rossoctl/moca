@@ -91,3 +91,36 @@ func TestStartupSweepDropsAnExpiredMovedMark(t *testing.T) {
 		t.Fatalf("a young mark was dropped: %v", err)
 	}
 }
+
+// A lease-control op that writes the key's state (set_mode saves .lease-state/<key>.json even with no
+// run) is refused the same, retryably, while the mark is young (Task 9 review follow-up): a stale
+// token's set_mode must not leave a state file in this root, which would make a later roll-forward
+// of the key a conflict. Once the mark is older, it is applied.
+func TestSetModeRefusesAKeyMovedOutWhileItsMarkIsYoung(t *testing.T) {
+	p, _, clk := testPool(t)
+	root := p.(*pool).cfg.WorkspaceRoot
+	writeMark(t, root, "run-a", clk.Now().Add(-time.Minute))
+	state := filepath.Join(root, ".lease-state", "run-a.json")
+
+	_, err := p.SetMode("run-a", ModePerExec, 2)
+	if ReasonOf(err) != RefuseMoved {
+		t.Fatalf("SetMode of a moved key: err = %v, want a %s refusal", err, RefuseMoved)
+	}
+	if got := wireError(err).Error(); !strings.HasPrefix(got, "worker_stopping: workspace moved: ") {
+		t.Fatalf("wire string %q, want the retryable worker_stopping: prefix", got)
+	}
+	if _, statErr := os.Stat(state); !os.IsNotExist(statErr) {
+		t.Fatalf("the refused SetMode wrote %s", state)
+	}
+	if n := p.Stats().Refusals[RefuseMoved]; n != 0 {
+		t.Fatalf("Refusals[%s] = %d after a SetMode, want 0 (refusal counts are Exec errors)", RefuseMoved, n)
+	}
+
+	clk.Advance(MovedMarkLife)
+	if _, err := p.SetMode("run-a", ModePerExec, 2); err != nil {
+		t.Fatalf("SetMode once the mark is older than MovedMarkLife: %v", err)
+	}
+	if _, statErr := os.Stat(state); statErr != nil {
+		t.Fatalf("SetMode after the mark expired wrote no state: %v", statErr)
+	}
+}
