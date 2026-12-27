@@ -1,7 +1,7 @@
 import type { BundleRedisLike } from '@moca/config-bundle';
 import type { BundleBudgetRedisLike } from '../../src/bundle-budget.js';
 import type { CpRedisLike } from '../../src/ownership.js';
-import { REPIN_SESSION_LUA } from '../../src/ownership.js';
+import { POINT_AFFINITY_LUA, REPIN_SESSION_LUA } from '../../src/ownership.js';
 import { CAS_STATE_LUA, RESERVE_RUNNING_LUA } from '../../src/turn-store.js';
 import { compareCursor } from '../../src/turn-record.js';
 import type { ResultRedisLike } from '../../src/turn-result.js';
@@ -205,6 +205,27 @@ export function fakeRedis() {
             keys[1]!,
             (zsets.get(keys[1]!) ?? []).filter((m) => m.value !== argv[4]),
           );
+        return 1;
+      }
+      if (script === POINT_AFFINITY_LUA) {
+        // KEYS: the affinity key. ARGV: from worker, to worker, TTL ms. Mirrors the script (a TTL
+        // is recorded only for a new entry, in seconds, as `expires` reads elsewhere).
+        ops.push(`eval affinity ${keys[0]}`);
+        const raw = strings.get(keys[0]!);
+        let d: { sandboxId?: unknown; tier?: unknown } | undefined;
+        try {
+          d = raw === undefined ? undefined : (JSON.parse(raw) as typeof d);
+        } catch {
+          d = undefined;
+        }
+        if (d && typeof d === 'object' && typeof d.sandboxId === 'string' && d.sandboxId !== '') {
+          if (d.sandboxId !== argv[0]) return 0;
+          const tier = typeof d.tier === 'string' ? d.tier : '';
+          strings.set(keys[0]!, JSON.stringify({ sandboxId: argv[1], tier }));
+          return 1;
+        }
+        strings.set(keys[0]!, JSON.stringify({ sandboxId: argv[1], tier: '' }));
+        expires.push({ key: keys[0]!, seconds: Number(argv[2]) / 1000 });
         return 1;
       }
       if (script !== CAS_STATE_LUA) throw new Error(`this fake does not know this script`);

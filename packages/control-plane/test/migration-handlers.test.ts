@@ -23,7 +23,7 @@ import {
   type Migration,
 } from '../src/migrations.js';
 import { ProvenanceStore } from '../src/provenance.js';
-import { buildSessionsKey, sessionKey, type CpRedisLike } from '../src/ownership.js';
+import { affinityKey, buildSessionsKey, sessionKey, type CpRedisLike } from '../src/ownership.js';
 import type { SandboxRecord } from '../src/sandbox-store.js';
 import { FileTemplateCatalog, importedBuildId } from '../src/template-catalog.js';
 import { FilePolicyStore } from '../src/template-policy-store.js';
@@ -1024,6 +1024,33 @@ describe('sessions follow the records (review M1)', () => {
     });
     expect((await d.index.get(since.sid))!.sandboxBuildId).toBe(H0);
     expect(await exchangeCredential(token, d)).toMatchObject({ sandboxTemplate: 'default' });
+  });
+
+  it("a session's data-plane affinity follows its files: to the target at done, back to the old worker at the undo; one naming another sandbox is left (final review I2)", async () => {
+    const { d, w0, w1 } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const a = (await session(d, 'default')).sid;
+    const moved = (await session(d, 'default')).sid;
+    const none = (await session(d, 'default')).sid;
+    const aff = (sid: string) => JSON.parse(d.kv.get(affinityKey(sid)) ?? 'null');
+    d.kv.set(affinityKey(a), JSON.stringify({ sandboxId: OLD, tier: 'fast' }));
+    // Its last turn ran elsewhere since (a reset moved it on): not this migration's to move.
+    d.kv.set(affinityKey(moved), JSON.stringify({ sandboxId: w1, tier: '' }));
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [a, moved, none] });
+    expect(aff(a)).toEqual({ sandboxId: w0, tier: 'fast' });
+    expect(aff(moved)).toEqual({ sandboxId: w1, tier: '' });
+    expect(aff(none)).toEqual({ sandboxId: w0, tier: '' });
+    expect(d.migrations!.get(OLD)!.state).toBe('done');
+    await report(d, { event: 'migrate_ack', worker: OLD });
+    await undo(d);
+    await report(d, { event: 'migrated', worker: OLD, undo: true });
+    expect(d.migrations!.get(OLD)!.state).toBe('undone');
+    // Pinned back to the imported build (which selects by template alone), each follows its key
+    // to the old worker, not to the still-attached replica.
+    expect(aff(a)).toEqual({ sandboxId: OLD, tier: 'fast' });
+    expect(aff(none)).toEqual({ sandboxId: OLD, tier: '' });
+    expect(aff(moved)).toEqual({ sandboxId: w1, tier: '' });
   });
 
   it("the fold's undo: a `default-w2` sandbox and session get their template back (review S6, M18)", async () => {

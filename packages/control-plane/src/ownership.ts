@@ -199,6 +199,38 @@ if b ~= '' then redis.call('ZREM', KEYS[2], ARGV[5]) end
 return 1
 `;
 
+/**
+ * The data plane's session-to-sandbox affinity key (harness sandbox-affinity.ts affinityKey, pinned
+ * by ownership.test.ts reading that source): the sandbox that served the session's last turn, which
+ * the harness's selection prefers (select-sandbox.ts). A worker's sandbox id is its worker id.
+ */
+export const affinityKey = (sid: string): string => `sh:sandbox:affinity:${sid}`;
+/** The TTL of an affinity entry a migration writes where none was: the harness's default, ms. */
+export const AFFINITY_TTL_MS = 86_400_000;
+
+/**
+ * A migration's affinity move (host failover plan 5, final review I2), one session: while its entry
+ * names the worker its workspace left (ARGV[1]), or it has none (or a corrupt one), it names the
+ * worker the workspace is in now (ARGV[2]), its tier and TTL kept (a new one: tier '', ARGV[3] ms).
+ * An entry naming another sandbox (the session moved on since, with a reset) is left. 1 when it
+ * wrote. KEYS: the affinity key. ARGV: from worker, to worker, TTL ms.
+ */
+export const POINT_AFFINITY_LUA = `
+local v = redis.call('GET', KEYS[1])
+if v then
+  local ok, d = pcall(cjson.decode, v)
+  if ok and type(d) == 'table' and type(d.sandboxId) == 'string' and d.sandboxId ~= '' then
+    if d.sandboxId ~= ARGV[1] then return 0 end
+    local tier = d.tier
+    if type(tier) ~= 'string' then tier = '' end
+    redis.call('SET', KEYS[1], cjson.encode({sandboxId = ARGV[2], tier = tier}), 'KEEPTTL')
+    return 1
+  end
+end
+redis.call('SET', KEYS[1], cjson.encode({sandboxId = ARGV[2], tier = ''}), 'PX', ARGV[3])
+return 1
+`;
+
 /** The most SCAN rounds scanSessionIds makes (COUNT SCAN_COUNT each): a bound, logged when hit. */
 export const SCAN_ROUNDS_MAX = 100_000;
 const SCAN_COUNT = 1000;
@@ -357,6 +389,23 @@ export class OwnershipIndex {
       this.redis.eval(REPIN_SESSION_LUA, {
         keys: [sessionKey(sid), buildSessionsKey(from.buildId), buildSessionsKey(to.buildId)],
         arguments: [from.buildId, from.template, to.buildId, to.template, sid],
+      }),
+    );
+    return Number(done) === 1;
+  }
+
+  /**
+   * A migration's move of one session's data-plane affinity (final review I2) from the worker its
+   * workspace left to the one it is in now (POINT_AFFINITY_LUA): so its next turn goes where its
+   * files are, not to a sandbox of the same template that is still attached (a replica its undo
+   * moved the files off, or, forward, a sibling) or to a reset. False when the entry names another
+   * sandbox, and then nothing changes.
+   */
+  async pointAffinity(sid: string, fromWorker: string, toWorker: string): Promise<boolean> {
+    const done = await this.guard(() =>
+      this.redis.eval(POINT_AFFINITY_LUA, {
+        keys: [affinityKey(sid)],
+        arguments: [fromWorker, toWorker, String(AFFINITY_TTL_MS)],
       }),
     );
     return Number(done) === 1;

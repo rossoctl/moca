@@ -2,9 +2,13 @@
 // REPIN_SESSION_LUA rewrites a session's pin only while it names the old build, and the build
 // index follows. The fake (helpers/fake-redis.ts) mirrors the script; this pins the script itself.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createClient } from 'redis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  AFFINITY_TTL_MS,
+  affinityKey,
   buildSessionsKey,
   ownerKey,
   OwnershipIndex,
@@ -157,5 +161,50 @@ describe('OwnershipIndex.repinSession on Redis (plan 5, review M1)', () => {
       ]);
       await client.zRem(ownerKey('github:1'), [a.sessionId]);
     }
+  });
+});
+
+describe('OwnershipIndex.pointAffinity on Redis (plan 5, final review I2)', () => {
+  it('moves an entry naming the old worker, its tier and TTL kept; writes one where none is; leaves one naming another sandbox', async () => {
+    const index = new OwnershipIndex(client as unknown as CpRedisLike);
+    const [a, b, c, bad] = ['a', 'b', 'c', 'bad'].map((x) => `test-aff-${x}-${randomUUID()}`);
+    try {
+      await client.set(affinityKey(a!), JSON.stringify({ sandboxId: 'sbx_old', tier: 'fast' }), {
+        PX: 3_600_000,
+      });
+      await client.set(affinityKey(b!), JSON.stringify({ sandboxId: 'sbx_other', tier: '' }));
+      await client.set(affinityKey(bad!), 'not json');
+      expect(await index.pointAffinity(a!, 'sbx_old', 'sbx_new')).toBe(true);
+      expect(JSON.parse((await client.get(affinityKey(a!)))!)).toEqual({
+        sandboxId: 'sbx_new',
+        tier: 'fast',
+      });
+      const ttl = await client.pTTL(affinityKey(a!));
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(3_600_000);
+      expect(await index.pointAffinity(b!, 'sbx_old', 'sbx_new')).toBe(false);
+      expect(JSON.parse((await client.get(affinityKey(b!)))!).sandboxId).toBe('sbx_other');
+      expect(await index.pointAffinity(c!, 'sbx_old', 'sbx_new')).toBe(true);
+      expect(JSON.parse((await client.get(affinityKey(c!)))!)).toEqual({
+        sandboxId: 'sbx_new',
+        tier: '',
+      });
+      expect(await client.pTTL(affinityKey(c!))).toBeGreaterThan(AFFINITY_TTL_MS - 60_000);
+      // A corrupt entry is repaired, as the harness's own claim repairs it.
+      expect(await index.pointAffinity(bad!, 'sbx_old', 'sbx_new')).toBe(true);
+      // A second run changes nothing.
+      expect(await index.pointAffinity(a!, 'sbx_old', 'sbx_new')).toBe(false);
+    } finally {
+      await client.del([a!, b!, c!, bad!].map(affinityKey));
+    }
+  });
+
+  it("is the harness's key (sandbox-affinity.ts affinityKey)", () => {
+    const src = readFileSync(
+      resolve(__dirname, '../../../harness/src/sandbox-affinity.ts'),
+      'utf8',
+    );
+    expect(src).toContain('return `sh:sandbox:affinity:${sessionId}`;');
+    expect(affinityKey('s1')).toBe('sh:sandbox:affinity:s1');
   });
 });

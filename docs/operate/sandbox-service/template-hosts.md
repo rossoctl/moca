@@ -1825,7 +1825,8 @@ through the maintenance drain before any key leaves it.
    is not restarted: its worker ends each such lease `worker_restart` at the key's first command.
 5. **The control plane checks** the target still owned by that host at the epoch the migration
    began with, the host heard, then rewrites each sandbox record that names the old worker, live
-   and retained, to the replica's template, worker and build, and repins the sessions. Each
+   and retained, to the replica's template, worker and build, and repins the sessions (and points
+   each one's affinity at the replica's worker, so its next turn goes there, with no reset). Each
    sandbox's 503 ends as its record is rewritten. Then `done`, and the agent acknowledges it.
 
 Any failure before the report moves the files back, enables and starts the old worker, and ends
@@ -1891,7 +1892,8 @@ mocactl sbx admin migrate sbx_default --undo --yes --wait
 
 The control plane answers the 503 for the replica's sandboxes; the agent drains the replica's
 worker, moves exactly the keys the migration moved back to the old root, and on the control
-plane's answer starts the old unit again; the records it rewrote are rewritten back. Sandboxes
+plane's answer starts the old unit again; the records it rewrote are rewritten back, and the
+sessions it repinned are pinned back, their affinity with them. Sandboxes
 created on the replica since stay there. A key leaves the replica's root only while the
 replica's ownership record names the undo's host at the epoch the undo began with: if a crash
 takeover moved the replica to another host meanwhile, that host's worker serves the root, so the

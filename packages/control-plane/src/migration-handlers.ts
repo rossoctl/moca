@@ -600,7 +600,7 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
     // is repinned (sessionsToRepin), so a resumed rewrite and the undo act on the same set.
     const set = await sessionsToRepin(deps, s, worker);
     let repinned = 0;
-    for (const sid of set)
+    for (const sid of set) {
       if (
         await deps.index.repinSession(
           sid,
@@ -609,6 +609,10 @@ function finishMigration(deps: CpDeps, s: MigrationStore, worker: string): Promi
         )
       )
         repinned++;
+      // Its data-plane affinity follows its files (final review I2): its next turn goes to the
+      // target's worker, not to a reset after the stopped old worker's grace.
+      await deps.index.pointAffinity(sid, m.worker, m.to.worker);
+    }
     const { migration } = await s.change(
       worker,
       (cur) => (cur?.state === 'moved' ? { ...cur, state: 'done' } : cur!),
@@ -692,7 +696,7 @@ function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Mi
     // none, and then its moved keys, a session's key being its id), pinned back to the old build and
     // template (review M1); one created on the target since keeps it.
     let repinned = 0;
-    for (const sid of m.sessions ?? keys)
+    for (const sid of m.sessions ?? keys) {
       if (
         await deps.index.repinSession(
           sid,
@@ -701,6 +705,11 @@ function finishUndo(deps: CpDeps, s: MigrationStore, worker: string): Promise<Mi
         )
       )
         repinned++;
+      // And its affinity back to the old worker (final review I2): pinned back to an `imported:`
+      // build, which selects by template alone, it would otherwise follow its affinity to the
+      // replica, still attached and of the same template, whose mark refuses the key.
+      await deps.index.pointAffinity(sid, m.to.worker, m.worker);
+    }
     const { migration } = await s.change(
       worker,
       (cur) => {

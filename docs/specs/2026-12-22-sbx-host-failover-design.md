@@ -1903,7 +1903,11 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
      plane's start; then `done`. Sessions pinned to the old build are repinned in one script each,
      the build index with them: of the same template, those whose key moved; for a fold, every
      session of the old template, by the index and a bounded scan. The set is fixed once, as the
-     migration's `sessions`. Any failure before `migrated` is the agent's rollback (the keys moved
+     migration's `sessions`. Each one's data-plane affinity (`sh:sandbox:affinity:<id>`) follows
+     too, from the old worker to the target's (an entry naming another sandbox is left), so its
+     next turn goes where its files are, with no wait for the stopped old worker and no workspace
+     reset; an undo moves it back, since a session pinned back to an `imported:` build selects by
+     template alone and would otherwise follow its affinity to the still-attached replica. Any failure before `migrated` is the agent's rollback (the keys moved
      back, the old unit enabled and started, `migrate_failed`), and `failed` ends the 503 at once.
      Once the agent has sent `migrated` it never rolls back because the entry left: it sends it
      again and follows the answer (200 keeps the files; `stale`, `host_silent` or `not_open` moves
