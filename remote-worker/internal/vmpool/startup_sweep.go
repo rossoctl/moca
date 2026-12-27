@@ -35,7 +35,8 @@ import (
 // logged once, in one line; each directory it detaches is logged by path.
 //
 // Tombstones (.reclaiming-*) are removed whatever their age: at startup none is this
-// process's, so each one is a previous process's detachment it never finished deleting.
+// process's, so each one is a previous process's detachment it never finished deleting. A
+// migration's moved mark (.moved-<key>, moved.go) is removed once older than MovedMarkLife.
 //
 // The decision and the rename happen under p.mu; the recursive delete runs on the reclaim
 // goroutine (doReclaim), so a host full of old 2 GiB images does not delay the first
@@ -66,6 +67,13 @@ func (p *pool) startupSweep() (swept, tombs int) {
 		if strings.HasPrefix(name, tombstonePrefix) {
 			b.dirs = append(b.dirs, path)
 			tombs++
+			continue
+		}
+		if strings.HasPrefix(name, MovedMarkPrefix) {
+			// A migration's undo's mark (moved.go): dropped once no token can still name its key.
+			if dropExpiredMark(root, name, now) {
+				log.Printf("vmpool: startup sweep: removed the expired moved mark %s", path)
+			}
 			continue
 		}
 		if checkKey(name) != nil {
