@@ -4543,7 +4543,8 @@ printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
 printf '{"drained":true}' >"$TMP/state/drain-$WA"; printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WA"
 jq -n --arg h "$HA" --arg w "$WA" --arg o "$MW" '{run: [{template: "tpl-a", buildId: $h, worker: $w}], stop: [], starting: [],
     preempt: [{worker: $w, buildId: $h}],
-    migrate: [{worker: $o, toWorker: $w, toBuild: $h, ownerEpoch: 4, graceSeconds: 30, since: 1000, attempt: 2, state: "undoing", undo: true, keys: []}]}' \
+    migrate: [{worker: $o, toWorker: $w, toBuild: $h, ownerEpoch: 4, graceSeconds: 30, since: 1000, attempt: 2, state: "undoing", undo: true, keys: [],
+      toOwner: {host: "host-1", epoch: 4}}]}' \
   >"$TMP/state/wanted-answer"
 SBX_WORKER_BIN="$TMP/fence-worker" SBX_SHARED="$DSH" MOCK_NOW=100 ai || fail 'the held-target run failed'
 grep -q "^POST $WA " "$TMP/state/ctl-calls" || fail "the undo's target was not asked to drain: $(cat "$TMP/state/ctl-calls" 2>/dev/null)"

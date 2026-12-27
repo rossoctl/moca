@@ -1913,7 +1913,11 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
      again and follows the answer (200 keeps the files; `stale`, `host_silent` or `not_open` moves
      them back; after `superseded` the newer attempt takes the files over). A `done` entry stays
      listed until the agent's `migrate_ack`. `POST /v1/admin/migrations/{worker}/cancel` ends one
-     before `moved`.
+     before `moved`; `POST /v1/admin/migrations/{worker}/abandon` ends one whose host was lost for
+     good (silent past HOST_SILENT_S) without its agent: a migration `failed`, an undo `done` and
+     acknowledged, the records left as they are, and the keys an admin found moved back (by their
+     mark) recorded with it. A host that comes back after all rolls back (a migration) or forward
+     (an undo), which the records then match.
    - **The fold.** A per-host template such as `default-w2` is folded into `default`: its worker's
      default target is a replica of `default`, and its records' and sessions' template is rewritten
      to `default`. Until its build is retired, a create that names a done migration's old build (a
