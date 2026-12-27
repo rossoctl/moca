@@ -22,8 +22,11 @@ sha() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
 # The shims, on PATH only where a case asks (XPATH): mv copies and removes, as mv does across
 # filesystems (a new inode: the probe reads EXDEV), and with MOCK_MV_KILL it kills its caller (the
 # script) at the rename of a verified copy into place; cp logs each call to $TMP/cp.log, drops GNU's
-# --sparse=always for a BSD cp, and with MOCK_CP_CORRUPT appends a byte to every file it copied; df
-# reports MOCK_DF_AVAIL KiB free when it is set.
+# --sparse=always for a BSD cp, and after its copy: MOCK_CP_CORRUPT appends a byte to every file it
+# copied, MOCK_CP_CORRUPT_JSON to a state file only, MOCK_CP_TOUCH sets an old mtime, MOCK_CP_CHMOD
+# another mode, MOCK_CP_FLIP changes an image's first byte (same size and mtime), MOCK_CP_KILL kills
+# its caller, MOCK_CP_FAIL fails it; MOCK_CP_FAIL_CLOSE closes the gate and fails instead
+# (a cut under the copy). df reports MOCK_DF_AVAIL KiB free when it is set ($TMP/dfbin has df alone).
 mkdir -p "$TMP/xbin"
 REAL_CP="$(command -v cp)"
 cat >"$TMP/xbin/mv" <<MOCK
@@ -37,8 +40,18 @@ cat >"$TMP/xbin/cp" <<MOCK
 #!/usr/bin/env bash
 printf 'cp %s\n' "\$*" >>"$TMP/cp.log"
 args=(); for a in "\$@"; do [[ "\$a" == --sparse=always ]] && ! "$REAL_CP" --version >/dev/null 2>&1 && continue; args+=("\$a"); done
+dst="\${args[\${#args[@]}-1]}"
+if [[ -n "\${MOCK_CP_FAIL_CLOSE:-}" && "\$1" == -a ]]; then rm -f "$TMP/gate/ok"; exit 1; fi
 "$REAL_CP" "\${args[@]}" || exit
-if [[ -n "\${MOCK_CP_CORRUPT:-}" ]]; then find "\${args[\${#args[@]}-1]}" -type f -exec sh -c 'printf x >>"\$1"' sh {} \\;; fi
+if [[ -n "\${MOCK_CP_CORRUPT:-}" ]]; then find "\$dst" -type f -exec sh -c 'printf x >>"\$1"' sh {} \\;; fi
+if [[ -n "\${MOCK_CP_CORRUPT_JSON:-}" && "\$dst" == *.json ]]; then printf x >>"\$dst"; fi
+if [[ -n "\${MOCK_CP_TOUCH:-}" ]]; then find "\$dst" -type f -exec touch -t 200001010000 {} +; fi
+if [[ -n "\${MOCK_CP_CHMOD:-}" ]]; then find "\$dst" -type f -exec chmod 0640 {} +; fi
+if [[ -n "\${MOCK_CP_FLIP:-}" ]]; then
+  find "\$dst" -type f -name workspace.img | while IFS= read -r f; do "$REAL_CP" -p "\$f" "\$f.ref"; printf X | dd of="\$f" bs=1 count=1 conv=notrunc 2>/dev/null; touch -r "\$f.ref" "\$f"; rm -f "\$f.ref"; done
+fi
+if [[ -n "\${MOCK_CP_FAIL:-}" && "\$1" == -a ]]; then exit 1; fi
+if [[ -n "\${MOCK_CP_KILL:-}" && "\$1" == -a ]]; then kill -9 "\$PPID"; exit 1; fi
 MOCK
 cat >"$TMP/xbin/df" <<MOCK
 #!/usr/bin/env bash
@@ -47,6 +60,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 10000000
 MOCK
 chmod +x "$TMP/xbin/"*
 XPATH="$TMP/xbin:$PATH"
+mkdir -p "$TMP/dfbin"; cp "$TMP/xbin/df" "$TMP/dfbin/df"
 
 G="$TMP/gate" OLD="$TMP/old/w_old" NEW="$TMP/shared/workspaces/w_new"
 mkdir -p "$G"
@@ -235,5 +249,54 @@ done
 run --journal "$TMP/jd/x" "$TMP/missing" "$NEW"
 [[ "$rc" == 1 ]] && grep -q 'no_root' "$TMP/out" || fail "a missing root: rc $rc"
 pass 'bad options, keys and paths are usage errors (exit 2); a missing root is no_root'
+
+# 12. The verify covers the state file, the mtimes and the modes: each mismatch removes the copy and
+#     keeps the source (exit 1 verify). A copy cut by a closing gate is a resume (75), not a failure.
+# (Each case changes one thing of one item: a state file's content; a workspace file's mtime, mode or
+# content at the same size and mtime, on sbx-aaaa, which has no state file.)
+for c in MOCK_CP_CORRUPT_JSON:sbx-bbbb MOCK_CP_TOUCH:sbx-aaaa MOCK_CP_CHMOD:sbx-aaaa MOCK_CP_FLIP:sbx-aaaa; do
+  m="${c%%:*}" k="${c#*:}"
+  seed
+  rc=0; env "$m=1" PATH="$XPATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j12" "$OLD" "$NEW" "$k" >"$TMP/out" 2>&1 || rc=$?
+  [[ "$rc" == 1 ]] && grep -q 'migrate-workspaces.sh: verify: ' "$TMP/out" || fail "$m: rc $rc"
+  same "$k" "$OLD" && [[ "$(cat "$OLD/.lease-state/sbx-bbbb.json")" == *'"vm_id":"v1"}}' ]] || fail "$m: the source is not whole"
+  ! compgen -G "$NEW/.migrating-*" >/dev/null && ! compgen -G "$NEW/.lease-state/.migrating-*" >/dev/null && [[ ! -e "$NEW/$k" ]] || fail "$m: a copy was left"
+done
+# A step that fails with the gate open is a failure (exit 1 io), the source kept.
+seed
+MOCK_CP_FAIL=1 xrun --journal "$TMP/jd/j12c" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 1 ]] && grep -q 'migrate-workspaces.sh: io: the copy of ' "$TMP/out" && same sbx-aaaa "$OLD" || fail "a failed copy with the gate open: rc $rc"
+seed
+MOCK_CP_FAIL_CLOSE=1 xrun --journal "$TMP/jd/j12b" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 75 ]] && grep -q "resume: the shared root's gate closed during" "$TMP/out" && same sbx-aaaa "$OLD" || fail "a copy cut by the gate: rc $rc"
+touch "$G/ok"
+pass 'the verify catches a state file, an mtime, a mode or a same-size content change (the copy removed, the source kept); a failed copy is io with the gate open, a resume when the gate closed under it'
+
+# 13. Killed mid-copy (the journal at copying): the next run copies again and finishes; across a
+#     mount no rename's room check applies to a rename: one mount with no room left still renames.
+seed
+MOCK_CP_KILL=1 xrun --journal "$TMP/jd/j13" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 137 && "$(last "$TMP/jd/j13" sbx-aaaa)" == copying ]] && same sbx-aaaa "$OLD" || fail "killed mid-copy: rc $rc"
+xrun --journal "$TMP/jd/j13" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 0 ]] && same sbx-aaaa "$NEW" && [[ ! -e "$OLD/sbx-aaaa" && ! -e "$NEW/.migrating-sbx-aaaa" ]] || fail "the run after a mid-copy kill: rc $rc"
+seed
+rc=0; MOCK_DF_AVAIL=10 PATH="$TMP/dfbin:$PATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j13b" "$OLD" "$NEW" >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 0 ]] && same sbx-aaaa "$NEW" || fail "a rename with no room left was refused: rc $rc"
+rc=0; MOCK_DF_AVAIL=10 PATH="$TMP/dfbin:$PATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --back --journal "$TMP/jd/j13b" "$OLD" "$NEW" sbx-aaaa >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 0 ]] && same sbx-aaaa "$OLD" || fail "a --back rename with no room left was refused: rc $rc"
+pass 'a run killed mid-copy copies again and finishes; a rename (forward or --back) needs no room check'
+
+# 14. --back leaves a .moved-<key> marker (its time, in seconds) in the root the key left, so the
+#     worker there refuses a stale token's Exec for it; a forward move back into that root removes it.
+seed
+run --journal "$TMP/jd/j14" "$OLD" "$NEW"
+run --back --journal "$TMP/jd/j14" "$OLD" "$NEW" sbx-aaaa sbx-bbbb
+[[ "$rc" == 0 && "$(cat "$NEW/.moved-sbx-aaaa")" =~ ^[1-9][0-9]{9}$ && -f "$NEW/.moved-sbx-bbbb" && ! -e "$NEW/.moved-sbx-cccc" && ! -e "$OLD/.moved-sbx-aaaa" ]] ||
+  fail "the markers after --back: $(ls -a "$NEW")"
+run --list "$NEW"
+grep -q moved "$TMP/out" && fail 'a marker is listed as a key'
+run --journal "$TMP/jd/j14" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 0 && ! -e "$NEW/.moved-sbx-aaaa" && -f "$NEW/.moved-sbx-bbbb" ]] && same sbx-aaaa "$NEW" || fail 'a forward move did not remove its key'"'"'s marker only'
+pass '--back marks each key it moves out of a root (.moved-<key>, the time); a forward move back into that root removes the mark'
 
 echo 'all migrate-workspaces.sh tests passed'

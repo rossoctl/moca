@@ -20,15 +20,23 @@
 #     the other first, and its device and inode compared (mv copies across mounts; a rename keeps
 #     both). Mtimes and everything else are the rename's.
 #   - otherwise (EXDEV) by a verified copy: the free space of TO's filesystem is checked first (the
-#     keys' allocated size and SBX_MIGRATE_RESERVE_KB, default 1 GiB); the directory to
-#     TO/.migrating-<key> and the state file to TO/.lease-state/.migrating-<key>.json (dot names,
-#     which no worker reads as a key), with cp -a (--sparse=always with GNU cp), synced; then every
-#     entry compared with its source: the same names, types, link targets and mtimes, and each
-#     file's size and sha256. A mismatch removes the copy and leaves the source (exit 1, verify).
-#     Then the copy is renamed into place, synced, and only then is the source removed.
+#     keys' allocated size, du -sk, and SBX_MIGRATE_RESERVE_KB, default 1 GiB; a rename needs no
+#     room and is never checked). du counts a sparse image's allocated blocks, which the sparse copy
+#     keeps, so the check holds for it; a filesystem that cannot keep holes would need the image's
+#     full size, which the check does not see. The directory to TO/.migrating-<key> and the state
+#     file to TO/.lease-state/.migrating-<key>.json (dot names, which no worker reads as a key), with
+#     cp -a (--sparse=always with GNU cp), synced; then the copy's listing compared with its source's
+#     byte for byte (listing(): each entry's mtime, type, mode, path, a file's size and a link's
+#     target in one find pass, then every file's sha256 in one batched pass). A mismatch removes the
+#     copy and leaves the source (exit 1, verify). Then the copy is renamed into place, synced, and
+#     only then is the source removed. A run killed mid-copy copies that key again from the start.
 #   - before each key that needs any change, the shared root's gate is read
 #     ($SBX_SHARED_STATE/ok, default /run/sbx/shared/ok): closed, the run stops (exit 75), and a later
 #     run resumes. A step that fails while the gate is closed is a resume too, not a failure.
+#   - --back first leaves a mark in the root each key leaves, TO/.moved-<key> holding the time in
+#     seconds (mark_moved): the worker of that root refuses an Exec for the key, retryably, while the
+#     mark is younger than a token's longest life, since a token minted before an undo still routes
+#     there; its start sweep drops an old mark, and a forward move into that root removes it.
 #   - the budget (--budget S, default 1800): once S seconds have passed, no further key is started
 #     (exit 75 with keys left); one key is always done (0 does one key a run).
 #
@@ -101,19 +109,34 @@ jwrite() {
 }
 said() { printf '{"migrate":"%s","key":"%s"}\n' "$2" "$1"; }
 
-# sig PATH: one line per entry of the tree at PATH (or the file), name quoted, then its type and what
-# the copy must keep: a link's target, a directory's mtime, a file's size, mtime and sha256.
-sig() {
-  local r="$1" p f
-  if ! is_dir "$r"; then printf '. f %s %s %s\n' "$(size_of "$r")" "$(mtime_of "$r")" "$(sha_of "$r")"; return 0; fi
-  (cd "$r" && find . -print0) | while IFS= read -r -d '' p; do
-    f="$r/$p"
-    if [[ -L "$f" ]]; then printf '%q l %s\n' "$p" "$(readlink "$f")"
-    elif [[ -d "$f" ]]; then printf '%q d %s\n' "$p" "$(mtime_of "$f")"
-    elif [[ -f "$f" ]]; then printf '%q f %s %s %s\n' "$p" "$(size_of "$f")" "$(mtime_of "$f")" "$(sha_of "$f")"
-    else printf '%q o\n' "$p"; fi
-  done | sort
+# listing PATH OUT: what the copy must keep of the tree at PATH (or the file), written to OUT and
+# sorted: per entry its mtime (whole seconds), type, mode and path below PATH, a regular file's size
+# and a link's target; then each regular file's sha256, in one batched pass (sha256sum over xargs).
+# A directory's size is left out: it is the filesystem's own (CephFS reports the bytes below it).
+# GNU find's -printf on Linux; elsewhere (a developer's Mac) BSD stat over find -exec, batched too.
+GNU_FIND=''; ! find --version >/dev/null 2>&1 || GNU_FIND=1
+listing() {
+  local r="$1" out="$2"
+  if [[ -n "$GNU_FIND" ]]; then
+    {
+      find "$r" ! -type f -printf '%T@ %y %m %l %P\0'
+      find "$r" -type f -printf '%T@ f %m %s %P\0'
+    } | sed -z 's/^\([0-9]*\)\.[0-9]* /\1 /' | sort -z >"$out"
+    if is_dir "$r"; then
+      (cd "$r" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum --) >>"$out"
+    else
+      sha256sum <"$r" >>"$out"
+    fi
+  elif is_dir "$r"; then
+    (cd "$r" && { find . ! -type f -exec stat -f '%m %HT %Lp %Y %N' {} +; find . -type f -exec stat -f '%m f %Lp %z %N' {} +; } | sort) >"$out"
+    (cd "$r" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256) >>"$out"
+  else
+    stat -f '%m f %Lp %z' "$r" >"$out"
+    shasum -a 256 <"$r" >>"$out"
+  fi
 }
+# same_tree A B: the listings of A and B are byte for byte the same.
+same_tree() { listing "$1" "$SCRATCH/a" && listing "$2" "$SCRATCH/b" && cmp -s "$SCRATCH/a" "$SCRATCH/b"; }
 
 # probe: whether S and T are on one mount (a rename keeps a probe directory's device and inode); once
 # per run. The probe goes before any key moves, behind the gate (it writes both roots).
@@ -224,14 +247,26 @@ fresh() {
   sync_paths "$T" "$T/.lease-state"
   for it in "${items[@]}"; do
     if [[ "$it" == d ]]; then
-      [[ "$(sig "$d")" == "$(sig "$(dm_of "$T")")" ]] || { clean_copies "$T"; die verify "the copy of $d in $T does not match it (names, types, sizes, mtimes or sha256): removed; the source is kept"; }
+      same_tree "$d" "$(dm_of "$T")" || { clean_copies "$T"; die verify "the copy of $d in $T does not match it (names, types, modes, sizes, mtimes, link targets or sha256): removed; the source is kept"; }
     else
-      [[ "$(sig "$l")" == "$(sig "$(lm_of "$T")")" ]] || { clean_copies "$T"; die verify "the copy of $l in $T does not match it (size, mtime or sha256): removed; the source is kept"; }
+      same_tree "$l" "$(lm_of "$T")" || { clean_copies "$T"; die verify "the copy of $l in $T does not match it (mode, size, mtime or sha256): removed; the source is kept"; }
     fi
   done
   jwrite "$K" "${PRE}copied"
   finish_copy
 }
+
+# mark_moved: --back's mark in the root the key leaves (S), .moved-<key> holding the time in seconds:
+# its worker refuses an Exec for the key while the mark is young (a token minted before the undo still
+# routes there), and the worker's start sweep drops an old one. A forward move into a root removes
+# its key's mark (unmark). Written first, before the key changes, and synced.
+mark_moved() {
+  local m="$S/.moved-$K"
+  [[ -f "$m" ]] && return 0
+  (umask 077 && date +%s >"$m.tmp" && mv -f -- "$m.tmp" "$m") || step_failed "the moved mark $m"
+  sync_paths "$m" "$S"
+}
+unmark() { [[ ! -e "$T/.moved-$K" ]] || { rm -f -- "$T/.moved-$K" || step_failed "the removal of $T/.moved-$K"; sync_paths "$T"; }; }
 
 # move_key KEY: the key put in T (see the header for what each journal step says). WORK is set when
 # it changed anything, for the budget.
@@ -244,6 +279,7 @@ move_key() {
   esac
   gate_ok || resume "the shared root's gate is closed ($GATE_DIR/ok): $K and the keys after it wait"
   WORK=1
+  if [[ -n "$BACK" ]]; then mark_moved; else unmark; fi
   case "$last" in
   "${PRE}copying") fresh ;;
   "${PRE}copied" | "${PRE}removing") finish_copy ;;
@@ -300,6 +336,9 @@ main() {
   for k in "$from" "$to"; do is_dir "$k" || die no_root "$k is not a directory"; done
   [[ -d "${journal%/*}" ]] || die io "the journal's directory ${journal%/*} does not exist"
   JOURNAL="$journal"
+  SCRATCH="$(mktemp -d)" || die io 'no scratch directory for the verify'
+  trap 'rm -rf -- "$SCRATCH"' EXIT
+  BACK="$back"
   if [[ -n "$back" ]]; then S="$to" T="$from" PRE=back- OPRE=''; else S="$from" T="$to" PRE='' OPRE=back-; fi
   local keys=()
   if (($#)); then keys=("$@"); else while IFS= read -r k; do keys+=("$k"); done < <(list_keys "$from"); fi
