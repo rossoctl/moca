@@ -355,7 +355,26 @@ It accepts a host id from
 template host serves egress for the workers its agent installs, which no list names. Its egress
 bundle is written as for any egress host. Every other check is unchanged: a listed worker must be a
 declared template's worker in `SBX_WORKERS`, every declared template's worker is owned by exactly
-one host, and a host that is not a template host must list at least one.
+one host, and a host that is not a template host must list at least one. A store build's egress
+is served by the host that owns the build now, after a crash takeover, a drain or a move, not only
+by the host that built it (API 1.68.0), so every template host needs the same egress CA.
+
+**The default template on template hosts.** With auto-install on, run the default as a replica set
+of store builds (`mocactl sbx templates build default --spec F --replicas N --hosts A,B`), one
+replica per host, so its sandboxes fail over; existing default sandboxes move to it by a migration
+([The default template as replica builds](template-hosts.md#the-default-template-as-replica-builds),
+[Migrating the default template](template-hosts.md#migrating-the-default-template)). Each replica
+always runs, so raise `SBX_HOST_ACTIVE_LIMIT` by N. A host agent's migration copy runs for at most
+`SBX_AGENT_MIGRATE_BUDGET_S` per `--once` run (60-7200 s, default 1800), a `host-agent.env` line of
+your own.
+
+**A retired declared entry.** Once a declared template's worker is migrated to a store build and
+its build retired in the control plane, its `SBX_TEMPLATES_FILE` entry carries `"retired": true`
+and its worker leaves `SBX_WORKERS` (`template-register.sh --retire-migrated WORKER` does both),
+so the next run revokes its attach token. The entry stays: its worker stays declared, so the
+control plane never issues it a worker token. `setup.sh` refuses a retired entry without
+`SBX_TEMPLATE_STORE=1`, one whose worker is still in `SBX_WORKERS` or listed in
+`SBX_EGRESS_HOSTS`, and a file in which every entry is retired.
 
 **On each template host,** install the agent from its bundle, after the host's egress bundle when
 egress credentials are on ([Install, step 6](install.md#6-optional-let-users-make-their-own-templates);

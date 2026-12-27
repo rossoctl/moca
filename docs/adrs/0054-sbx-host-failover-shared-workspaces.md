@@ -53,7 +53,7 @@ Facts that shape the choice:
    record, which carries a bounded `live` marker the relay refreshes, so a dead host's marker
    expires instead of blocking the move. The check fails closed: an unreadable or missing record, or a signed token with no
    epoch, is refused. It covers signed worker tokens only; static-token workers (declared
-   templates, and the default template until it is copied builds) stay pinned to their host. The
+   templates not migrated to store builds, amendment v0.16) stay pinned to their host. The
    relay is upgraded first, and the worker enforces it: a relay with the check acknowledges an
    accepted attach, and a worker on shared storage serves nothing without that acknowledgement, so
    an old relay fails closed.
@@ -164,6 +164,53 @@ What remains: the two-host live run of a drain is deferred to the failover relea
 crash acceptance; the default template stays on its hosts until it is copied builds. Status stays
 Proposed.
 
+### Amended (spec v0.16, 2026-12-27): host failover plan 5
+
+Plan 5 is the last rollout item: the default template as store builds that fail over, and the
+move of its sandboxes off the per-host static-token workers. What it decided, and why:
+
+- **The default template is a replica set of one template, not one build and not N templates.** A
+  deployment that spread its default over hosts declared one template per host, one worker each,
+  and nothing chose among them. An admin now makes N store builds of the template `default` (N 1 to
+  8, the admin's, one per old per-host worker), each with its own handle, worker, build id and
+  ownership record, so the ownership, copies, tokens and holds of plans 2 to 4c apply to each
+  unchanged. One build would put every default VM on one host, halving the capacity; one build id
+  with N owners would rewrite every record keyed by build id.
+- **Each replica is built on its own host, and a create chooses a member.** The claim gives a
+  replica to its build host while that host is heard, and the builder becomes the owner, so the
+  spread is made where the build is made, with no change to placement. A tagged or staged set is
+  always wanted, with no lease, as the old workers always ran. A bare `default` resolves to a
+  member a create would not refuse, by a hash of the sandbox id.
+- **Replicas are kept apart by a preference on every move, never a hold.** A move's target ranks
+  hosts by how many of the unit's siblings they own before their running count. A hold would leave
+  a two-host drain unable to move any replica, the opposite of what a drain is for. So a drain or a
+  crash can leave two replicas on one host; an admin's one-build move (a drain of one worker, with
+  every drain hold) restores the spread. Automatic rebalance is not built: each would end a
+  replica's leases with nobody asking.
+- **The migration moves files first and records second, one old worker at a time.** The control
+  plane decides and answers `503 host_unavailable` with `migrating` for the old worker's sandboxes;
+  the host agent drains, stops, disables and attests the old worker, then moves each workspace and
+  its lease state into the replica's shared root (a rename, or a copy verified by size, mode, mtime
+  and sha256, journaled and reversible), and reports; only then does the control plane rewrite each
+  record that names the old worker, conditionally. A record therefore never names a worker whose
+  root lacks its workspace. Any failure before the report moves the files back and starts the old
+  worker; once the agent has reported, it follows the control plane's answer, never its own guess.
+  A done migration has an undo until its old build is retired, the point of no return. Keeping the
+  old worker id on the new build, or rewriting lazily at mint, was rejected: every reader of a
+  record's worker would need the mapping for good.
+- **A moved build's owner gets its egress credentials.** The credential route admitted only the
+  host that built a build, so every egress sandbox a crash or a drain moved lost its credentials: a
+  defect of plans 4 and 4c, fixed here because the default is the first egress build that moves. It
+  now admits the host the ownership record names, and no other; it fails closed on a malformed or
+  unreadable record.
+- **A worker refuses an Exec for a key an undo moved out of its root**, for a token's longest life,
+  since a token minted before the undo still routes to it. It is the plan's one worker change; the
+  relay and the proto do not change.
+
+What remains: the migration end to end runs at the failover release gate, on an isolated two-host
+stack, with the crash and drain runs; until then it is verified by its tests and the move script's
+live run on CephFS (spec §9.6). Status stays Proposed.
+
 ## Consequences
 
 - Users keep their sandboxes and files across host maintenance and crashes. A crash costs minutes
@@ -183,7 +230,8 @@ Proposed.
   past the move. Plan 4b closes both (the amendment above, spec §6.4), leaving the narrowed
   in-flight residual and the worker-only freeze, which plan 4c's watch closes.
 - A drain moves only builds another host already holds; one with no target, and every
-  static-token worker, stays on the drained host and keeps running.
+  static-token worker not migrated, stays on the drained host and keeps running.
+- Each replica of the default is copied to every shared host: N snapshots per host.
 - The relay must be upgraded before the control plane's failover is turned on: only a relay with
   the 60 s live-lost drop makes a lapsed live marker mean the old worker stopped. Its live writes
   mark the ownership record, and a build without the mark does not move (`relay_too_old`). That

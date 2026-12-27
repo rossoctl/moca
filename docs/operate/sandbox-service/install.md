@@ -208,6 +208,9 @@ agent also installs the workers of the builds it made, so no operator step is le
    mocactl sbx templates quota github:<id> --memory-mib 16384     # one user
    ```
 
+On template hosts, the default template can then run as a replica set of store builds, one per
+host, whose sandboxes fail over ([The default template as replica builds](template-hosts.md#the-default-template-as-replica-builds)).
+
 The details (worker tokens, egress hosts, active limits) are in
 [Self-serve templates](settings.md#self-serve-templates-the-template-store-and-auto-install) and
 [Template hosts and auto-install](template-hosts.md). To offer a template to everyone, see
