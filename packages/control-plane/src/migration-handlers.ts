@@ -535,6 +535,9 @@ async function undoMigration(
       worker,
       (cur) => {
         if (cur?.state !== 'done') refuse('not_done', `${worker}'s migration is ${cur?.state}`);
+        // Again under the store's lock, as a start checks it: one migration of a host at a time.
+        if (s.all().some((x) => x.host === m.host && x.worker !== worker && isOpen(x)))
+          refuse('host_busy', `host ${m.host} already migrates another worker`);
         const { reason: _r, drainedAt: _d, movedBack: _b, undoEnded: _e, ...rest } = cur;
         return {
           ...rest,
@@ -887,8 +890,15 @@ export async function migrationReport(
   const nowS = seconds(deps);
   if (event === 'migrate_ack') {
     if (!awaitingAck(m)) return nullAnswer;
-    await s.change(worker, (cur) => ({ ...cur!, acked: cur!.attempt }), `host:${host}`);
-    return { status: 200, body: { recorded: event } };
+    // Checked again under the store's lock: an undo started meanwhile is a newer attempt, never
+    // acknowledged by this one's ack (PR #1457 review).
+    const { record } = await s.change(
+      worker,
+      (cur) =>
+        cur!.attempt !== b.attempt || !awaitingAck(cur!) ? cur! : { ...cur!, acked: cur!.attempt },
+      `host:${host}`,
+    );
+    return { status: 200, body: { recorded: record ? event : null } };
   }
   if (event === 'migrate_drained') {
     // Progress only: one in another state (a repeat after `migrated`, say) changes nothing, and is
@@ -896,7 +906,12 @@ export async function migrationReport(
     if (m.state !== (undo ? 'undoing' : 'draining')) return nullAnswer;
     const { record } = await s.change(
       worker,
-      (cur) => (cur!.drainedAt !== undefined ? cur! : { ...cur!, drainedAt: nowS }),
+      (cur) =>
+        cur!.drainedAt !== undefined ||
+        cur!.attempt !== b.attempt ||
+        cur!.state !== (undo ? 'undoing' : 'draining')
+          ? cur!
+          : { ...cur!, drainedAt: nowS },
       `host:${host}`,
     );
     return { status: 200, body: { recorded: record ? event : null } };

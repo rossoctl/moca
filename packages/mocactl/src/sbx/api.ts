@@ -316,6 +316,8 @@ export interface SbxMigration {
   attempt: number;
   movedBack?: true;
   undoEnded?: true;
+  /** The attempt whose outcome its host's agent has acknowledged. */
+  acked?: number;
   endedAt?: number;
   /** An admin's abandon: its host was lost, and it was ended without its agent (final review I4). */
   abandoned?: { at: number; by: string; movedBack?: string[] };

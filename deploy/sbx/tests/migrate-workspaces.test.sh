@@ -26,7 +26,8 @@ sha() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
 # copied, MOCK_CP_CORRUPT_JSON to a state file only, MOCK_CP_TOUCH sets an old mtime, MOCK_CP_CHMOD
 # another mode, MOCK_CP_FLIP changes an image's first byte (same size and mtime), MOCK_CP_KILL kills
 # its caller, MOCK_CP_FAIL fails it; MOCK_CP_FAIL_CLOSE closes the gate and fails instead
-# (a cut under the copy). df reports MOCK_DF_AVAIL KiB free when it is set ($TMP/dfbin has df alone).
+# (a cut under the copy). df reports MOCK_DF_AVAIL KiB free when it is set, none while the path
+# MOCK_DF_NONE_IF exists (a partial copy holding the room) ($TMP/dfbin has df alone).
 mkdir -p "$TMP/xbin"
 REAL_CP="$(command -v cp)"
 cat >"$TMP/xbin/mv" <<MOCK
@@ -56,7 +57,8 @@ MOCK
 cat >"$TMP/xbin/df" <<MOCK
 #!/usr/bin/env bash
 [[ -n "\${MOCK_DF_AVAIL:-}" ]] || exec "$(command -v df)" "\$@"
-printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 100000000 1 %s 1%% /\n' "\$MOCK_DF_AVAIL"
+a="\$MOCK_DF_AVAIL"; [[ -z "\${MOCK_DF_NONE_IF:-}" || ! -e "\$MOCK_DF_NONE_IF" ]] || a=0
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 100000000 1 %s 1%% /\n' "\$a"
 MOCK
 chmod +x "$TMP/xbin/"*
 XPATH="$TMP/xbin:$PATH"
@@ -277,14 +279,17 @@ pass 'the verify catches a state file, an mtime, a mode or a same-size content c
 seed
 MOCK_CP_KILL=1 xrun --journal "$TMP/jd/j13" "$OLD" "$NEW" sbx-aaaa
 [[ "$rc" == 137 && "$(last "$TMP/jd/j13" sbx-aaaa)" == copying ]] && same sbx-aaaa "$OLD" || fail "killed mid-copy: rc $rc"
-xrun --journal "$TMP/jd/j13" "$OLD" "$NEW" sbx-aaaa
+[[ -d "$NEW/.migrating-sbx-aaaa" ]] || fail 'the kill left no partial copy'
+# The partial copy's room is not counted against the copy again: the up-front check comes after
+# it is removed (PR #1457 review).
+MOCK_DF_AVAIL=100000000 MOCK_DF_NONE_IF="$NEW/.migrating-sbx-aaaa" xrun --journal "$TMP/jd/j13" "$OLD" "$NEW" sbx-aaaa
 [[ "$rc" == 0 ]] && same sbx-aaaa "$NEW" && [[ ! -e "$OLD/sbx-aaaa" && ! -e "$NEW/.migrating-sbx-aaaa" ]] || fail "the run after a mid-copy kill: rc $rc"
 seed
 rc=0; MOCK_DF_AVAIL=10 PATH="$TMP/dfbin:$PATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j13b" "$OLD" "$NEW" >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" == 0 ]] && same sbx-aaaa "$NEW" || fail "a rename with no room left was refused: rc $rc"
 rc=0; MOCK_DF_AVAIL=10 PATH="$TMP/dfbin:$PATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --back --journal "$TMP/jd/j13b" "$OLD" "$NEW" sbx-aaaa >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" == 0 ]] && same sbx-aaaa "$OLD" || fail "a --back rename with no room left was refused: rc $rc"
-pass 'a run killed mid-copy copies again and finishes; a rename (forward or --back) needs no room check'
+pass 'a run killed mid-copy copies again and finishes, its partial copy removed before the room check; a rename (forward or --back) needs no room check'
 
 # 14. --back leaves a .moved-<key> marker (its time, in seconds) in the root the key left, so the
 #     worker there refuses a stale token's Exec for it; a forward move back into that root removes it.

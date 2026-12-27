@@ -324,10 +324,15 @@ export async function cmdAdminMigrateCancel(
         c.io.err(`sbx: ${w}: no migration of it is listed (see mocactl sbx admin migrations)`);
         return SBX_EXIT.failed;
       }
-      if (m.state !== 'draining' && m.state !== 'undoing') {
+      // As the server refuses it: files reported moved (`moved`, or an undo's keys moved back).
+      if (
+        m.state === 'moved' ||
+        m.movedBack === true ||
+        (m.state !== 'draining' && m.state !== 'undoing')
+      ) {
         c.io.err(
           `sbx: ${w}: its migration is ${cell(m.state)}: ${
-            m.state === 'moved'
+            m.state === 'moved' || m.movedBack === true
               ? MIGRATION_REFUSED.moved
               : 'only a draining migration or an undoing one is cancelled'
           }`,
@@ -380,7 +385,18 @@ export async function cmdAdminMigrateAbandon(
         c.io.err(`sbx: ${w}: no migration of it is listed (see mocactl sbx admin migrations)`);
         return SBX_EXIT.failed;
       }
-      const undo = m.state === 'undoing' || (m.state === 'done' && m.undoEnded === true);
+      // The server's rule: an undo, or one ended early and not yet rolled forward (acknowledged).
+      const undo =
+        m.state === 'undoing' ||
+        (m.state === 'done' && m.undoEnded === true && m.acked !== m.attempt);
+      if (m.state === 'moved' || m.movedBack === true) {
+        c.io.err(`sbx: ${w}: its migration is ${cell(m.state)}: ${MIGRATION_REFUSED.moved}`);
+        return SBX_EXIT.failed;
+      }
+      if (movedBack && !undo) {
+        c.io.err(`sbx: ${w}: --moved-back is for an undo only: its migration is ${cell(m.state)}`);
+        return SBX_EXIT.failed;
+      }
       if (m.state !== 'draining' && !undo) {
         c.io.err(
           `sbx: ${w}: its migration is ${cell(m.state)}: only a draining migration, or an undo not yet rolled forward, waits on its host`,

@@ -1262,9 +1262,9 @@ components:
             built-in (no owner) or system-wide template (`400 invalid_request` otherwise, a new id
             included), and only with worker tokens on (`400 invalid_request` without
             SH_WORKER_TOKENS: a store build's worker is then named from its image, so the replicas
-            of one image would share one worker). `POST /v1/templates` takes it only for an id the
-            caller owns or is creating (a system-wide template of the admin's); a built-in
-            template such as `default` uses POST /v1/templates/{id}/builds. Each index is reused as a build without one is: a replica registered and
+            of one image would share one worker). `POST /v1/templates` takes it only for an existing id
+            the caller owns (a system-wide template of the admin's); a built-in template such as
+            `default` uses POST /v1/templates/{id}/builds. Each index is reused as a build without one is: a replica registered and
             held, or on its way there, is answered for its index, and only the missing indexes are
             queued, so a larger `n` adds replicas. A create without `replicas` never reuses a
             replica, nor a replica create a build without an index

@@ -2212,9 +2212,10 @@ M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OP
 E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' E_EPOCH='' E_OHOST='' E_OEPOCH='' MCODE='' MREASON=''
 KEY_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' # the worker's checkKey rule (migrate-workspaces.sh's)
 ONCE_TIMEOUT_S=7200 MIGRATE_MARGIN_S=300 # sbx-host-agent.service's TimeoutStartSec=2h, kept in step by hand
-# An undo's move out of the target's root and an undo's roll-forward run at most this long a run (the
-# script still finishes the key it began, and moves one at least), so each --once run reads the
-# wanted state, and the target's toOwner, again between keys (final re-review R1).
+# An undo's move out of the target's root and an undo's roll-forward start no key after this long a
+# run (the script's --budget: it finishes the key it began, and moves one at least), so each --once run
+# reads the wanted state, and the target's toOwner, again between keys (final re-review R1). The
+# timeout kill is never this budget: it is what is left of the unit's bound (mig_script).
 MIGRATE_UNDO_BUDGET_S=60 MIG_CAP=''
 MIG_BAD_MAX=5 # the 400s to `migrated` before the attempt ends
 
@@ -2645,12 +2646,15 @@ mig_script_undo() {
   return "$rc"
 }
 # mig_script ARGS...: migrate-workspaces.sh with the gate's state directory, under timeout when the
-# host has it (bounded at what is left of the unit's bound: a key's copy killed there resumes from its
-# journal). Its exit status is the script's (124 or 137: stopped at the bound, a resume).
+# host has it. --budget (mig_budget) stops the script between keys only; the kill comes at what is
+# left of the unit's own bound, never at the budget, since a key's copy killed mid-way starts again
+# from the beginning on the next run (its journal says `copying`): a kill at the budget would stop a
+# key longer than one budget at the same point on every run (PR #1457 review). Its exit status is the
+# script's (124 or 137: stopped at the bound, a resume).
 mig_script() {
-  local b pre=()
-  b="$(mig_budget)"
-  ! command -v timeout >/dev/null || pre=(timeout -k 30 "$((b + MIGRATE_MARGIN_S / 2))")
+  local b left pre=()
+  b="$(mig_budget)" left=$((ONCE_TIMEOUT_S - MIGRATE_MARGIN_S - SECONDS))
+  ! command -v timeout >/dev/null || pre=(timeout -k 30 "$((left + MIGRATE_MARGIN_S / 2))")
   SBX_SHARED_STATE="$SHARED_STATE_DIR" ${pre[@]+"${pre[@]}"} "$MIGRATE_SCRIPT" --budget "$b" "$@" </dev/null >"$WORK/mig-move.out" 2>&1
 }
 mig_script_why() { tail -n 1 "$WORK/mig-move.out" | sed -n 's/^migrate-workspaces.sh: \([a-z_]*\): .*/\1/p'; }

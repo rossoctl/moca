@@ -361,7 +361,13 @@ main() {
   if [[ "$RENAME" == no ]]; then
     local todo=()
     for k in "${keys[@]}"; do
-      case "$(jphase "$k")" in "${PRE}renamed" | "${PRE}moved" | "${PRE}present" | "${PRE}copied" | "${PRE}removing") ;; *) todo+=("$k") ;; esac
+      case "$(jphase "$k")" in
+      "${PRE}renamed" | "${PRE}moved" | "${PRE}present" | "${PRE}copied" | "${PRE}removing") ;;
+      # A killed run's partial copy is garbage (`copying`): removed before the count, so the room
+      # it holds is not counted against the copy that replaces it (PR #1457 review).
+      "${PRE}copying") K="$k" && clean_copies "$T" && todo+=("$k") ;;
+      *) todo+=("$k") ;;
+      esac
     done
     ((${#todo[@]} == 0)) || space_check "${todo[@]}"
   fi

@@ -4335,12 +4335,18 @@ grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock -X POST" "$MOCK_LOG" &&
 # Taken over mid-undo: one key back (a budget of one key a run), then the owner changes.
 undo_setup
 mwo || fail 'the undo drain run failed'
-MOCK_MIG_BUDGET0=1 monce || fail 'the one-key undo run failed'
+mkdir -p "$TMP/tbin"
+printf '#!/usr/bin/env bash\nprintf "timeout %%s\\n" "$*" >>"$MOCK_LOG"\nshift 3\nexec "$@"\n' >"$TMP/tbin/timeout"; chmod +x "$TMP/tbin/timeout"
+PATH="$TMP/tbin:$PATH" MOCK_MIG_BUDGET0=1 monce || fail 'the one-key undo run failed'
 [[ "$(mstate)" == moving ]] && in_old sbx-k1 && [[ -f "$NEWR/.moved-sbx-k1" ]] && in_new sbx-k2 || fail "not part way back: $(mstate) $(ls -a "$OLDR" "$NEWR")"
 # The undo's --back runs within 60 s, not the forward move's 1800 (final re-review R1): its budget
 # spent (0 here), the run stops after the key it began, and the next one reads toOwner again first.
 grep -q "^migrate-workspaces --budget 60 --back --journal $MJ $OLDR $NEWR sbx-k1 sbx-k2\$" "$MOCK_LOG" ||
   fail "the undo's --back did not run within 60 s: $(grep migrate-workspaces "$MOCK_LOG")"
+# ...but the timeout kill is what is left of the unit's bound, never the 60 s budget: a key longer
+# than the budget to copy is killed nowhere short of the unit's bound, so it can finish (PR #1457 review).
+tk="$(sed -n "s|^timeout -k 30 \([0-9]*\) $TMP/bin/mig-wrap --budget 60 --back .*|\1|p" "$MOCK_LOG")"
+[[ "$tk" =~ ^[0-9]+$ ]] && ((tk > 7000 && tk <= 7050)) || fail "the undo's --back is killed at '$tk' s, not at the unit's bound: $(grep -E '^timeout' "$MOCK_LOG")"
 MIG_OWNER='{"host":"host-2","epoch":5}' mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
 monce || fail 'the run after the takeover failed'
 grep -q -- '--back' "$MOCK_LOG" && fail 'a key left the root after another host took it over'
@@ -4515,7 +4521,8 @@ mkdir -p "$TMP/tbin"
 printf '#!/usr/bin/env bash\nprintf "timeout %%s\\n" "$*" >>"$MOCK_LOG"\nshift 3\nexec "$@"\n' >"$TMP/tbin/timeout"; chmod +x "$TMP/tbin/timeout"
 : >"$TMP/state/worker-reports"; : >"$MOCK_LOG"
 PATH="$TMP/tbin:$PATH" SBX_AGENT_MIGRATE_BUDGET_S=120 env "${MENV[@]}" bash "$A" --once >"$TMP/out" 2>&1 || fail 'the timeout run failed'
-grep -q "^timeout -k 30 270 $TMP/bin/mig-wrap --budget 120 --journal $MJ" "$MOCK_LOG" || fail "the move was not bounded: $(grep -E '^(timeout|migrate)' "$MOCK_LOG")"
+tk="$(sed -n "s|^timeout -k 30 \([0-9]*\) $TMP/bin/mig-wrap --budget 120 --journal $MJ.*|\1|p" "$MOCK_LOG")"
+[[ "$tk" =~ ^[0-9]+$ ]] && ((tk > 7000 && tk <= 7050)) || fail "the move was not bounded at the unit's bound: $(grep -E '^(timeout|migrate)' "$MOCK_LOG")"
 grep -qx 'TimeoutStartSec=2h' "$SRC/deploy/sbx/sbx-host-agent.service" && grep -q '^ONCE_TIMEOUT_S=7200 ' "$A" || fail "the agent's bound is not the unit's TimeoutStartSec"
 for bad in 59 7201 x 0600; do
   rc=0; SBX_AGENT_MIGRATE_BUDGET_S="$bad" bash "$A" --wanted-only >"$TMP/out" 2>&1 || rc=$?
@@ -4533,7 +4540,7 @@ mwo || fail 'the malformed entry run failed'
 grep -q '"why":"a migrate entry is malformed' "$TMP/out" && ! grep -qF "$MPOST" "$MOCK_LOG" || fail 'a malformed entry was acted on'
 mig_setup; rm -rf "$DSH" "$TMP/srv/migrate" "$TMP/srv/workspaces"; rm -f "$TMP/workers/"* "$TMP/state/active-"* "$TMP/state/ctl-"* "$TMP/state/mig-"*
 printf '{"run":[],"stop":[]}' >"$TMP/state/wanted-answer"
-pass 'the move runs with SBX_AGENT_MIGRATE_BUDGET_S as its budget, under timeout at what is left of the unit'"'"'s 2 h bound; bad budgets are refused; a held lock skips; a malformed entry is an error line'
+pass 'the move runs with SBX_AGENT_MIGRATE_BUDGET_S as its budget, under timeout at what is left of the unit'"'"'s 2 h bound (not the budget); bad budgets are refused; a held lock skips; a malformed entry is an error line'
 
 # 87. a migration's workers are its steps' alone (review R11-R13): an undo's target listed in
 #     preempt, with stale defaults, its drain asked and draining: never asked drain-if-idle,

@@ -738,6 +738,49 @@ describe('undo (plan 5, D10)', () => {
     return { ...r, s, keys };
   }
 
+  it('host_busy again under the lock: a start of another worker on the host landing during the undo’s checks refuses the undo (PR #1457 review)', async () => {
+    const { d, w0, w1 } = await migrated();
+    await inventory(d, 'host-a', { holds: [H0, H1], running: [w0, OLD2] });
+    await inventory(d, 'host-b', { holds: [H0, H1], running: [w1] });
+    const s = d.migrations!;
+    // The start lands while the undo reads the target's owner: past its first check, before its lock.
+    const owners = d.buildOwners!;
+    const get = owners.get.bind(owners);
+    let raced = false;
+    vi.spyOn(owners, 'get').mockImplementation(async (buildId) => {
+      if (!raced) {
+        raced = true;
+        await start(d, { worker: OLD2, to: H0 });
+      }
+      return get(buildId);
+    });
+    expect(await refusal(undo(d))).toBe('host_busy');
+    expect(raced).toBe(true);
+    expect(s.get(OLD)).toMatchObject({ state: 'done', attempt: 1 });
+    expect(s.get(OLD2)).toMatchObject({ state: 'draining', host: 'host-a' });
+  });
+
+  it('an ack of a done attempt landing after an undo started is not the undo’s ack (PR #1457 review)', async () => {
+    const { d, w0 } = await migrated();
+    await inventory(d, 'host-a', { holds: [H0, H1], running: [w0] });
+    const s = d.migrations!;
+    const change = s.change.bind(s);
+    let raced = false;
+    vi.spyOn(s, 'change').mockImplementation(async (worker, next, subject) => {
+      if (subject === 'host:host-a' && !raced) {
+        raced = true;
+        await undo(d);
+      }
+      return change(worker, next, subject);
+    });
+    expect((await report(d, { event: 'migrate_ack', worker: OLD, attempt: 1 })).body).toEqual({
+      recorded: null,
+    });
+    expect(raced).toBe(true);
+    expect(s.get(OLD)).toMatchObject({ state: 'undoing', attempt: 2 });
+    expect(s.get(OLD)?.acked).toBeUndefined();
+  });
+
   it('only a done migration: 409 not_done otherwise; a non-admin 403; none 404', async () => {
     const { d } = await world();
     await expect(undo(d)).rejects.toMatchObject({ code: 'not_found' });

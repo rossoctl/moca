@@ -144,11 +144,21 @@ describe('keptActive and the wanted order (plan 5, D5)', () => {
     ];
     const next = [member('c', 0, { spec: 's2', atMs: 2000 })];
     expect(kept(docOf([...old, ...next], { default: hash('c') }))).toEqual([hash('c')]);
-    // ...and a member that failed counts toward the age (a re-queue does not make a set newer);
-    // neither it nor a retired one is ever wanted.
+    // ...and a failed member's re-queue does not make a set with other builds newer; neither the
+    // failed build nor a retired one is ever wanted.
+    const requeued = [
+      member('a', 0, { atMs: 1000 }),
+      member('g', 1, { atMs: 500, status: 'failed' }),
+      member('h', 1, { atMs: 2500 }),
+    ];
+    expect(kept(docOf([...requeued, ...next], { default: hash('c') }))).toEqual([hash('c')]);
     const aged = [member('g', 0, { atMs: 500, status: 'failed' }), member('h', 1, { atMs: 2500 })];
-    expect(kept(docOf([...aged, ...next], { default: hash('c') }))).toEqual([hash('c')]);
     expect(kept(docOf([...aged, member('i', 1, { status: 'retired' })]))).toEqual([hash('h')]);
+    // A set whose builds all failed, made again after a newer set was tagged: as new as its new
+    // builds, so staged (PR #1457 review).
+    expect(kept(docOf([...aged, ...next], { default: hash('c') }))).toEqual(
+      [hash('c'), hash('h')].sort(),
+    );
   });
 
   it('a set made again after its builds were retired (or rejected by an admin) is as new as its new builds: staged (review S1)', () => {
@@ -166,13 +176,15 @@ describe('keptActive and the wanted order (plan 5, D5)', () => {
     expect(kept(docOf([rejected, s1, again], { default: hash('c') }))).toEqual(
       [hash('c'), hash('e')].sort(),
     );
-    // A build rejected at registration (a T.unique clash, re-queued) still ages the set, as a
-    // failed one does.
+    // ...as after a build rejected at registration (a T.unique clash, re-queued), as after a failed
+    // one (PR #1457 review).
     const clashed: TemplateBuild = {
       ...member('a', 0, { atMs: 1000, status: 'rejected' }),
       reason: { rule: 'T.unique', message: 'clash' },
     };
-    expect(kept(docOf([clashed, s1, again], { default: hash('c') }))).toEqual([hash('c')]);
+    expect(kept(docOf([clashed, s1, again], { default: hash('c') }))).toEqual(
+      [hash('c'), hash('e')].sort(),
+    );
   });
 
   it('two sets queued in the same millisecond: the one whose first build has the larger handle is the later (review nit)', () => {

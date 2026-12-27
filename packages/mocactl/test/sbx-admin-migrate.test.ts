@@ -513,6 +513,44 @@ describe('mocactl sbx admin migrate --abandon (final review I4)', () => {
     expect(d.err).toContain(
       'its migration is done: only a draining migration, or an undo not yet rolled forward',
     );
+    // As the server: an undo ended early and acknowledged (rolled forward) waits on no host; one
+    // whose keys are reported moved back is `moved`; --moved-back on a draining one is refused
+    // (PR #1457 review).
+    const ended = { state: 'done', undoEnded: true as const, attempt: 2, keys: ['sbx-k1'] };
+    const e = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--abandon'],
+      listing([migration(ended)]),
+    );
+    expect(e.out).toContain("would abandon hf5_default_2's undo");
+    const k = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--abandon'],
+      listing([migration({ ...ended, acked: 2 })]),
+    );
+    expect(k.code).toBe(1);
+    expect(k.err).toContain(
+      'its migration is done: only a draining migration, or an undo not yet rolled forward',
+    );
+    const b = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--abandon'],
+      listing([{ ...undoing, movedBack: true as const }]),
+    );
+    expect(b.code).toBe(1);
+    expect(b.err).toContain(
+      `sbx: hf5_default_2: its migration is undoing: ${MIGRATION_REFUSED.moved}`,
+    );
+    const r = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--abandon', '--moved-back', 'sbx-k1'],
+      listing([migration()]),
+    );
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(
+      'sbx: hf5_default_2: --moved-back is for an undo only: its migration is draining',
+    );
+    expect([...k.calls, ...b.calls, ...r.calls].map((c) => c.method)).toEqual([
+      'GET',
+      'GET',
+      'GET',
+    ]);
     const h = await run(['admin', 'migrate', 'hf5_default_2', '--abandon', '--yes'], {
       'POST /v1/admin/migrations/hf5_default_2/abandon': refusal('migration_refused', 'host_heard'),
     });
@@ -572,7 +610,20 @@ describe('mocactl sbx admin migrate --cancel', () => {
     expect(d.err).toContain(
       'sbx: hf5_default_2: its migration is done: only a draining migration or an undoing one is cancelled',
     );
-    expect([...m.calls, ...d.calls].map((c) => c.method)).toEqual(['GET', 'GET']);
+    // An undo whose keys are reported moved back: refused as the server refuses it (PR #1457 review).
+    const b = await run(
+      ['admin', 'migrate', 'hf5_default_2', '--cancel'],
+      listing([migration({ state: 'undoing', attempt: 2, movedBack: true })]),
+    );
+    expect(b.code).toBe(1);
+    expect(b.err).toContain(
+      `sbx: hf5_default_2: its migration is undoing: ${MIGRATION_REFUSED.moved}`,
+    );
+    expect([...m.calls, ...d.calls, ...b.calls].map((c) => c.method)).toEqual([
+      'GET',
+      'GET',
+      'GET',
+    ]);
   });
 
   it('a cancel once moved is refused, in words', async () => {
