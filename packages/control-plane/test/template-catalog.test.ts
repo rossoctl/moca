@@ -186,7 +186,13 @@ describe('FileTemplateCatalog: the env list imported once (§3.1)', () => {
   it('counts a retired entry as declared: no warning for a template retired after its migration; a fresh import keeps it retired (plan 5 Task 12)', async () => {
     const dir = freshDir();
     const prov = new ProvenanceStore({ dir });
-    await new FileTemplateCatalog({ dir, declared: DECLARED, provenance: prov }).list();
+    const first = new FileTemplateCatalog({ dir, declared: DECLARED, provenance: prov });
+    await first.list();
+    // Retired in the catalog (the control plane's retire), then marked so in the env list.
+    await first.update!('django-django-11133', async (d) => ({
+      ...d!,
+      builds: d!.builds.map((b) => ({ ...b, status: 'retired' as const })),
+    }));
     const warnings: string[] = [];
     const retired = [DECLARED[0]!, { ...DECLARED[1]!, retired: true as const }];
     await new FileTemplateCatalog({
@@ -207,6 +213,33 @@ describe('FileTemplateCatalog: the env list imported once (§3.1)', () => {
       ['default', ['registered']],
       ['django-django-11133', ['retired']],
     ]);
+  });
+
+  it('warns at the start when an entry marked retired still has its build registered in the catalog; quiet once it is retired (review S5)', async () => {
+    const dir = freshDir();
+    const prov = new ProvenanceStore({ dir });
+    const cat = new FileTemplateCatalog({ dir, declared: DECLARED, provenance: prov });
+    await cat.list();
+    const retired = [DECLARED[0]!, { ...DECLARED[1]!, retired: true as const }];
+    const open = async () => {
+      const warnings: string[] = [];
+      await new FileTemplateCatalog({
+        dir,
+        declared: retired,
+        provenance: prov,
+        warn: (m) => warnings.push(m),
+      }).list();
+      return warnings;
+    };
+    const build = importedBuildId(DECLARED[1]!.worker);
+    expect(await open()).toEqual([
+      `SH_SANDBOX_TEMPLATES marks template 'django-django-11133' retired, but its build ${build} is still registered in the template catalog: retire it there (mocactl sbx templates retire django-django-11133 --build ${build}); it is served until then`,
+    ]);
+    await cat.update!('django-django-11133', async (d) => ({
+      ...d!,
+      builds: d!.builds.map((b) => ({ ...b, status: 'retired' as const })),
+    }));
+    expect(await open()).toEqual([]);
   });
 
   it('resumes an import a crash cut short: the missing templates, no second create record', async () => {

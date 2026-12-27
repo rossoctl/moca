@@ -341,6 +341,18 @@ export class FileTemplateCatalog implements TemplateCatalog {
             '(it was imported once, into an empty catalog); the env list is ignored',
         );
       }
+      // An entry marked retired after its worker's migration (plan 5 Task 12) whose build the
+      // catalog still serves: a warning, not a refusal (review S5); the catalog decides.
+      for (const t of this.declared) {
+        if (!t.retired) continue;
+        const b = have
+          .find((d) => d.id === t.id)
+          ?.builds.find((x) => x.worker === t.worker && x.status === 'registered');
+        if (b)
+          this.warn(
+            `SH_SANDBOX_TEMPLATES marks template '${t.id}' retired, but its build ${b.buildId} is still registered in the template catalog: retire it there (mocactl sbx templates retire ${t.id} --build ${b.buildId}); it is served until then`,
+          );
+      }
       return;
     }
     const done = new Set(have.map((d) => d.id));

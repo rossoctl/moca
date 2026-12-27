@@ -1051,6 +1051,27 @@ export function indexPage(profile: RouteProfile, version?: string): string {
   return lines.join('\n') + '\n';
 }
 
+/**
+ * Discovery's session templates: each declared entry's id, description and tools. A retired entry
+ * (plan 5 Task 12) is kept for the catalog, and offered only while its id still has a registered
+ * build there: `default` stays offered after its imported worker retires (its replicas serve it),
+ * a folded `default-w2` does not (review S1).
+ */
+async function offeredTemplates(
+  deps: CpDeps,
+  templates: SandboxTemplate[],
+): Promise<{ id: string; description: string; tools: string[] }[]> {
+  const out = [];
+  for (const t of templates) {
+    if (t.retired) {
+      const doc = await deps.templates?.get(t.id);
+      if (!doc?.builds.some((b) => b.status === 'registered')) continue;
+    }
+    out.push({ id: t.id, description: t.description, tools: t.tools });
+  }
+  return out;
+}
+
 export const HANDLERS: Record<string, Handler> = {
   healthz: async () => ({ status: 200, body: 'ok' }),
 
@@ -1103,16 +1124,7 @@ export const HANDLERS: Record<string, Handler> = {
         // Only when declared (session-templates spec §3.3), so discovery elsewhere is byte-identical.
         // The seed is the harness's business: clients see what they choose between.
         ...(deps.config.sessionTemplates
-          ? {
-              // A retired entry (plan 5 Task 12) is kept for the catalog, not offered.
-              sandboxTemplates: deps.config.sessionTemplates
-                .filter((t) => !t.retired)
-                .map((t) => ({
-                  id: t.id,
-                  description: t.description,
-                  tools: t.tools,
-                })),
-            }
+          ? { sandboxTemplates: await offeredTemplates(deps, deps.config.sessionTemplates) }
           : {}),
         version: deps.config.version ?? null,
         profile,

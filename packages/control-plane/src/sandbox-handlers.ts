@@ -2697,12 +2697,22 @@ async function buildsInUse(
   if (typeof deps.index?.hasActiveSessionOnBuild === 'function') {
     for (const x of builds) {
       if (out.has(x.buildId) || !x.buildId) continue;
+      // An `imported:` pin selects no worker (exchange.ts sends only a manifest-hash build id), so
+      // once that build's worker is migrated (done and acknowledged) a session still pinned to it
+      // (one whose key the migration did not move) holds nothing there (plan 5 Task 12 review S2).
+      if (x.buildId.startsWith('imported:') && migratedAway(deps, x.buildId)) continue;
       if (await deps.index.hasActiveSessionOnBuild(x.buildId))
         out.set(x.buildId, 'is pinned by an active session');
     }
   }
   return out;
 }
+
+/** Whether a declared build's worker was migrated away: a migration from it is done and acked. */
+const migratedAway = (deps: CpDeps, buildId: string): boolean =>
+  (deps.migrations?.all() ?? []).some(
+    (m) => m.from.buildId === buildId && m.state === 'done' && m.acked === m.attempt,
+  );
 
 /**
  * Refuses (`409 build_in_use`) to end a build a declared worker's migration still works on (host

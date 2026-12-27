@@ -1661,6 +1661,30 @@ describe('retiring a migrated declared worker (plan 5 Task 12, D9 step 7, D10)',
     expect(d.migrations!.get(OLD2)!.state).toBe('done');
   });
 
+  it('a session still pinned to the imported build: refused before its migration is done and acknowledged, not after (review S2; such a pin selects no worker)', async () => {
+    const { d } = await world({ profile: 'combined' });
+    await seedCredential(d, alice.sub);
+    const r = await HANDLERS.createSession!(
+      ctx({ principal: alice, body: { sandbox: { template: 'default' } } }),
+      d,
+    );
+    const sid = (r.body as Body).sessionId as string;
+    const old = importedBuildId(OLD);
+    expect((await d.index.get(sid))!.sandboxBuildId).toBe(old);
+    // Unmigrated: the pin holds the retire, as before plan 5.
+    expect(await held(retireBuild(d, 'default', old))).toMatchObject({
+      code: 'build_in_use',
+      message: expect.stringMatching(/pinned by an active session/),
+    });
+    // Same-template migration whose keys never named it (M-D): its pin stays on the old build.
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    expect((await d.index.get(sid))!.sandboxBuildId).toBe(old);
+    expect(await held(retireBuild(d, 'default', old))).toMatchObject({ reason: 'migration_open' });
+    await report(d, { event: 'migrate_ack', worker: OLD });
+    expect((await retireBuild(d, 'default', old)).status).toBe(200);
+  });
+
   it("an open migration's target is not retired under it", async () => {
     const { d } = await world();
     await start(d, { worker: OLD });

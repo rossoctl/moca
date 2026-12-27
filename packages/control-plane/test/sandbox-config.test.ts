@@ -12,6 +12,7 @@ import {
   isEnrolledForSandbox,
   parseTemplates,
   routeProfileFromEnv,
+  sessionTemplatesFromEnv,
 } from '../src/sandbox-config.js';
 import { MEMBER_SUBJECT_RE } from '../src/identity.js';
 
@@ -406,6 +407,15 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     expect(c.sandbox!.templates.find((t) => t.id === 'default-w2')?.retired).toBe(true);
     // Both reach the config: the catalog, not the env list, says what is served.
     expect(c.sandbox!.templates).toHaveLength(2);
+    // The harness profile's list too (review N2).
+    expect(() => sessionTemplatesFromEnv({ SH_SANDBOX_TEMPLATES: list })).toThrow(
+      /retired needs the template store/,
+    );
+    expect(
+      sessionTemplatesFromEnv({ SH_SANDBOX_TEMPLATES: list, SH_PROVENANCE_DIR: dir })?.map(
+        (x) => x.id,
+      ),
+    ).toEqual(['default', 'default-w2']);
   });
 
   it('refuses an allow-list entry that is not a github:<numeric id> subject, without echoing it', () => {

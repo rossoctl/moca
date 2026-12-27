@@ -180,8 +180,9 @@ export const SETTINGS: readonly SettingRow[] = [
     writeRole: OPERATOR,
     writer: `${SETUP} (SBX_TEMPLATES_FILE; with a template store, imported once)`,
     applies: sandbox,
-    // The ids only: the worker each names is deployment plumbing, as in every template read.
-    read: (i) => i.config.sandbox!.templates.map((t) => t.id),
+    // The ids only: the worker each names is deployment plumbing, as in every template read. A
+    // retired entry (plan 5 Task 12) is kept for the catalog, not a template in use (review N5).
+    read: (i) => i.config.sandbox!.templates.filter((t) => !t.retired).map((t) => t.id),
   },
   {
     key: 'sandbox.allowedSubjects',
