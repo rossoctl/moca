@@ -1902,8 +1902,9 @@ mocactl sbx admin migrate sbx_default --abandon                                #
 mocactl sbx admin migrate sbx_default --abandon --moved-back sbx-k1,sbx-k2 --yes
 ```
 
-The control plane refuses it (`host_heard`) unless the host has sent nothing for 60 s: while the
-host lives, cancel instead, and its agent rolls back. It ends the migration without the agent
+The control plane refuses it (`host_heard`) unless the host has sent nothing for 60 s, and for the
+first 60 s after a control-plane restart, before any host has reported: while the host lives,
+cancel instead, and its agent rolls back. It ends the migration without the agent
 (`failed`, reason `abandoned`; an undo `done`, its undo ended, acknowledged), its sandboxes no
 longer wait, and it is audited `migration_abandoned`. The records are left as they are:
 

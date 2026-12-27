@@ -882,6 +882,17 @@ describe('abandon: a migration whose host was lost for good (final review I4)', 
     expect((await rec(u.d, u.s.live))!.worker).toBe(u.w0);
   });
 
+  it('host_heard right after a restart: a host this process has not heard counts as heard for HOST_SILENT_S from its start (final re-review R2)', async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD });
+    // A control plane restarted now: no host heard yet, so each looks silent in memory.
+    d.hosts = new HostRegistry(undefined, NOW_S);
+    d.now = () => NOW_MS + (HOST_SILENT_S - 1) * 1000;
+    expect(await refusal(abandon(d))).toBe('host_heard');
+    d.now = () => NOW_MS + (HOST_SILENT_S + 1) * 1000;
+    expect(((await abandon(d)).body as Body).migration.state).toBe('failed');
+  });
+
   it('an undo ended early, not yet rolled forward: acknowledged, the moved keys released', async () => {
     const { d, w0, s } = await undoing();
     await cancel(d);

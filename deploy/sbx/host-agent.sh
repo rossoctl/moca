@@ -2212,6 +2212,10 @@ M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OP
 E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' E_EPOCH='' E_OHOST='' E_OEPOCH='' MCODE='' MREASON=''
 KEY_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' # the worker's checkKey rule (migrate-workspaces.sh's)
 ONCE_TIMEOUT_S=7200 MIGRATE_MARGIN_S=300 # sbx-host-agent.service's TimeoutStartSec=2h, kept in step by hand
+# An undo's move out of the target's root and an undo's roll-forward run at most this long a run (the
+# script still finishes the key it began, and moves one at least), so each --once run reads the
+# wanted state, and the target's toOwner, again between keys (final re-review R1).
+MIGRATE_UNDO_BUDGET_S=60 MIG_CAP=''
 MIG_BAD_MAX=5 # the 400s to `migrated` before the attempt ends
 
 env_val() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -n 1 | cut -d= -f2-; }
@@ -2627,8 +2631,18 @@ mig_apply() {
 # mig_budget: the seconds the move may take this run: SBX_AGENT_MIGRATE_BUDGET_S, within what is left
 # of the --once unit's own bound (ONCE_TIMEOUT_S, less MIGRATE_MARGIN_S for the report); 0 or less, none.
 mig_budget() {
-  local left=$((ONCE_TIMEOUT_S - MIGRATE_MARGIN_S - SECONDS))
-  if ((left < SBX_AGENT_MIGRATE_BUDGET_S)); then printf '%d' "$left"; else printf '%d' "$SBX_AGENT_MIGRATE_BUDGET_S"; fi
+  local left=$((ONCE_TIMEOUT_S - MIGRATE_MARGIN_S - SECONDS)) b="$SBX_AGENT_MIGRATE_BUDGET_S"
+  [[ -z "$MIG_CAP" ]] || ((b <= MIG_CAP)) || b="$MIG_CAP"
+  if ((left < b)); then printf '%d' "$left"; else printf '%d' "$b"; fi
+}
+# mig_script_undo ARGS...: mig_script for an undo's moves (--back, the roll-forward), within
+# MIGRATE_UNDO_BUDGET_S.
+mig_script_undo() {
+  local rc=0
+  MIG_CAP="$MIGRATE_UNDO_BUDGET_S"
+  mig_script "$@" || rc=$?
+  MIG_CAP=''
+  return "$rc"
 }
 # mig_script ARGS...: migrate-workspaces.sh with the gate's state directory, under timeout when the
 # host has it (bounded at what is left of the unit's bound: a key's copy killed there resumes from its
@@ -2961,7 +2975,7 @@ mig_undo_move() {
     mig_keys_args
     if ((${#MKEYS[@]} > 0)); then
       rc=0
-      mig_script --back --journal "$(mig_dir)/$w" "$MF" "$MT" "${MKEYS[@]}" || rc=$?
+      mig_script_undo --back --journal "$(mig_dir)/$w" "$MF" "$MT" "${MKEYS[@]}" || rc=$?
       case "$rc" in
       0) ;;
       75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
@@ -3003,7 +3017,7 @@ mig_rollfwd() {
     if [[ -n "$need" ]]; then
       mig_gate_ok || return 0
       rc=0
-      mig_script --journal "$(mig_dir)/$w" "$MF" "$MT" "${roll[@]}" || rc=$?
+      mig_script_undo --journal "$(mig_dir)/$w" "$MF" "$MT" "${roll[@]}" || rc=$?
       case "$rc" in
       0) ;;
       75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;

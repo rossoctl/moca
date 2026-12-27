@@ -4160,7 +4160,7 @@ grep -q "systemctl start $MTU" "$MOCK_LOG" && fail 'the start loop started the s
 monce || fail 'the undo move run failed'
 in_old sbx-k1 && in_old sbx-k2 && [[ -f "$OLDR/.lease-state/sbx-k2.json" && -d "$NEWR/sbx-k3" && ! -e "$OLDR/sbx-k3" ]] ||
   fail "the undo did not move exactly the listed keys: $(ls "$OLDR" "$NEWR")"
-grep -q "^migrate-workspaces --budget 1800 --back --journal $MJ $OLDR $NEWR sbx-k1 sbx-k2\$" "$MOCK_LOG" || fail "the undo's move: $(grep migrate-workspaces "$MOCK_LOG")"
+grep -q "^migrate-workspaces --budget 60 --back --journal $MJ $OLDR $NEWR sbx-k1 sbx-k2\$" "$MOCK_LOG" || fail "the undo's move, within 60 s: $(grep migrate-workspaces "$MOCK_LOG")"
 [[ "$(mevents)" == migrated ]] && jq -e '.[0].undo == true and .[0].attempt == 2' <<<"$(mrep)" >/dev/null || fail "the undo's migrated: $(mrep)"
 grep -q "systemctl enable $MU" "$MOCK_LOG" && grep -q "systemctl start $MU" "$MOCK_LOG" || fail 'the undo did not enable and start the old unit'
 grep -q "systemctl start $MTU" "$MOCK_LOG" && fail 'the target started in the undo run'
@@ -4337,6 +4337,10 @@ undo_setup
 mwo || fail 'the undo drain run failed'
 MOCK_MIG_BUDGET0=1 monce || fail 'the one-key undo run failed'
 [[ "$(mstate)" == moving ]] && in_old sbx-k1 && [[ -f "$NEWR/.moved-sbx-k1" ]] && in_new sbx-k2 || fail "not part way back: $(mstate) $(ls -a "$OLDR" "$NEWR")"
+# The undo's --back runs within 60 s, not the forward move's 1800 (final re-review R1): its budget
+# spent (0 here), the run stops after the key it began, and the next one reads toOwner again first.
+grep -q "^migrate-workspaces --budget 60 --back --journal $MJ $OLDR $NEWR sbx-k1 sbx-k2\$" "$MOCK_LOG" ||
+  fail "the undo's --back did not run within 60 s: $(grep migrate-workspaces "$MOCK_LOG")"
 MIG_OWNER='{"host":"host-2","epoch":5}' mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
 monce || fail 'the run after the takeover failed'
 grep -q -- '--back' "$MOCK_LOG" && fail 'a key left the root after another host took it over'
@@ -4345,7 +4349,7 @@ jq -e 'map(select(.event == "migrate_failed")) | .[0].reason == "stale"' <<<"$(m
 touch "$TMP/state/active-$MTU" # another unit of that root may run: never stopped
 mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
 monce || fail 'the roll-forward after the takeover failed'
-grep -q "^migrate-workspaces --budget 1800 --journal $MJ $OLDR $NEWR sbx-k1\$" "$MOCK_LOG" || fail "the roll-forward did not put back only the marked key: $(grep migrate-workspaces "$MOCK_LOG")"
+grep -q "^migrate-workspaces --budget 60 --journal $MJ $OLDR $NEWR sbx-k1\$" "$MOCK_LOG" || fail "the roll-forward did not put back only the marked key, within the undo's 60 s: $(grep migrate-workspaces "$MOCK_LOG")"
 in_new sbx-k1 && in_new sbx-k2 && [[ ! -e "$NEWR/.moved-sbx-k1" ]] || fail 'the marked key is not back in place, or its mark stayed'
 grep -qE "systemctl (stop|restart) $MTU" "$MOCK_LOG" && fail 'the roll-forward stopped the target'
 [[ "$(mevents)" == migrate_ack && ! -e "$TMP/srv/migrate/$MW.state" ]] || fail "the roll-forward did not finish and get acknowledged: $(mstate) $(mrep)"

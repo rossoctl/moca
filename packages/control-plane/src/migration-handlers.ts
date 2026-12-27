@@ -146,6 +146,17 @@ const heard = (deps: CpDeps, host: string): boolean => {
   return st !== undefined && seconds(deps) - st.at <= HOST_SILENT_S;
 };
 
+/**
+ * Whether the host may still be alive, for an abandon (final re-review R2): heard within
+ * HOST_SILENT_S, or not heard by this process yet while it started less than HOST_SILENT_S ago (Task
+ * 2's startup grace: right after a restart every host looks silent, though none is).
+ */
+const mayBeHeard = (deps: CpDeps, host: string): boolean => {
+  if (heard(deps, host)) return true;
+  const nowS = seconds(deps);
+  return deps.hosts?.get(host) === undefined && nowS - deps.hosts!.startTime(nowS) < HOST_SILENT_S;
+};
+
 /** The ownership records, or `503 redis_unavailable`: a migration is never judged without them. */
 async function ownersOf(deps: CpDeps): Promise<Map<string, BuildOwner>> {
   try {
@@ -1114,11 +1125,6 @@ async function abandonMigration(
     );
   if (m.state !== 'draining' && !undoing)
     refuse('not_open', `${worker}'s migration is ${m.state}: nothing waits on its host`);
-  if (heard(deps, m.host))
-    refuse(
-      'host_heard',
-      `host ${m.host} was heard within ${HOST_SILENT_S} s: cancel the migration instead, and its agent rolls back`,
-    );
   const nowS = seconds(deps);
   const abandoned = { at: nowS, by: p.sub, ...(movedBack ? { movedBack } : {}) };
   const { migration } = await s.change(
@@ -1127,6 +1133,12 @@ async function abandonMigration(
       // Decided under the lock: a report or a cancel that landed meanwhile wins.
       if (cur?.attempt !== m.attempt || cur.state !== m.state || cur.movedBack === true)
         refuse('not_open', `${worker}'s migration is ${cur?.state} now: read it again`);
+      // Under the lock (final re-review R3), so an inventory that landed meanwhile counts.
+      if (mayBeHeard(deps, m.host))
+        refuse(
+          'host_heard',
+          `host ${m.host} was heard within ${HOST_SILENT_S} s, or this control plane started less than ${HOST_SILENT_S} s ago and has not heard it yet: cancel the migration instead, and its agent rolls back`,
+        );
       if (cur.state === 'draining')
         return { ...cur, state: 'failed', reason: 'abandoned', abandoned };
       return {

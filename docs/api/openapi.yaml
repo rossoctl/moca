@@ -5702,7 +5702,8 @@ paths:
       summary: End a migration, or an undo, whose host was lost for good (an admin)
       description: |
         1.68.0 (final review I4). Only once the migration's host has sent no inventory for longer
-        than 60 s (HOST_SILENT_S), and only while `draining`, `undoing` (before its keys were
+        than 60 s (HOST_SILENT_S), and not in the first 60 s of this control plane's run for a host
+        it has not heard yet; and only while `draining`, `undoing` (before its keys were
         reported back) or `done` with `undoEnded` and not yet acknowledged: the states that wait on
         the host's agent. It ends the migration without the agent and releases its `503 migrating`:
         a migration is `failed` (reason `abandoned`); an undo is `done` with `undoEnded`
