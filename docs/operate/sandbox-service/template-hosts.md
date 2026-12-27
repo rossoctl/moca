@@ -1797,10 +1797,13 @@ heard host, its host silent, draining, unshared or with an older agent, another 
 host open (one at a time per host), no target, or a target the host does not own, hold, or has
 not attached through a relay of this release.
 
-**Why this order.** Before the flip the replicas carry no other sandbox, so a restart for a moved
-open lease touches nobody else, and creates of `default` wait only during the tagged worker's own
-migration. A create that names a migrated worker's old build (`default` before the flip,
-`default@imported:<id>`, `default-w2`) already goes to the replica set.
+**Why this order.** Creates of `default` wait only during the tagged worker's own migration. The
+replicas can serve sandboxes before the flip all the same: a create that names a migrated worker's
+old build (`default` before the flip, `default@imported:<id>`, `default-w2`) goes to the replica
+set, and so does a `default@<replica>` pin. So no step of a migration restarts or stops a replica
+that may serve: the moved keys arrive beside its own, a moved lease left open is ended by the
+replica's worker at that key's first command (`worker_restart`), and an undo drains the replica
+through the maintenance drain before any key leaves it.
 
 ### What happens
 
@@ -1818,8 +1821,8 @@ migration. A create that names a migrated worker's old build (`default` before t
    mount, else a copy verified by every entry's size, mode, mtime and sha256 before the source is
    removed. Each step is journaled in `/srv/sbx/migrate/<old id>`, so a killed run resumes. A run
    moves for at most `SBX_AGENT_MIGRATE_BUDGET_S` (default 1800 s) and leaves the rest to the next.
-4. **If a moved lease was open**, it restarts the replica's worker once, which ends it
-   `worker_restart` on the same host. Then it reports `migrated` with the keys.
+4. **It reports `migrated`** with the keys and how many moved leases were left open. The replica
+   is not restarted: its worker ends each such lease `worker_restart` at the key's first command.
 5. **The control plane checks** the target still owned by that host at the epoch the migration
    began with, the host heard, then rewrites each sandbox record that names the old worker, live
    and retained, to the replica's template, worker and build, and repins the sessions. Each
@@ -1832,8 +1835,8 @@ the cause; a failed migration is replaced.
 **What users see.** An Exec in flight finishes within the grace or fails naming the drain; one sent
 after the drain began is refused before it starts and sent again after a fresh mint, which waits
 on the 503 (`mocactl` says the template is being migrated, and until when). A lease whose syncs
-returned ends `host_drained` ("Every file is kept"); one left open ends `worker_restart` at the
-replica's restart. A token minted before the migration gets `no live worker` once after the old
+returned ends `host_drained` ("Every file is kept"); one left open (its worker stopped outside a
+drain) ends `worker_restart` at the key's first command on the replica. A token minted before the migration gets `no live worker` once after the old
 worker stops. Sandboxes of a folded `default-w2` now read template `default`, and
 `mocactl sbx up --template default-w2` no longer reuses them. Afterwards a drain and a crash
 takeover move default sandboxes too.
@@ -1963,8 +1966,7 @@ Things to know:
 
 - `{"agent":"draining",...,"why":"migration"}`, then `migrate_stopped`: drained, stopped, disabled;
 - `migrate_waiting` (the shared root's gate is not `ok`), `migrate_resume` (the gate closed or the
-  budget spent: the next run goes on), `migrate_moved` (every key in the replica's root),
-  `migrate_restarted` (the replica restarted for a moved open lease);
+  budget spent: the next run goes on), `migrate_moved` (every key in the replica's root);
 - `migrated` (the records follow the files), `migrate_acked`;
 - `migrate_failed` with its reason, `migrate_rolled_back` (the keys back, the old worker started),
   `restored`, `migrate_refused` (the control plane's answer to the report);

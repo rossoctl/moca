@@ -335,7 +335,6 @@ func (p *pool) endLeasesOpenAtStart() {
 		}
 		return
 	}
-	now := p.clk.Now()
 	for _, ent := range ents {
 		// saveLeaseState's temp files start with a dot and do not end in .json; checkKey
 		// refuses anything else that is not a key.
@@ -343,27 +342,43 @@ func (p *pool) endLeasesOpenAtStart() {
 		if !ok || ent.IsDir() || checkKey(key) != nil {
 			continue
 		}
-		s := loadLeaseState(root, key)
-		o := s.Open
-		if o == nil {
-			continue
-		}
-		age := now.Sub(o.Started)
-		reason := leaseEndAtStart(o.Host, p.cfg.Hostname)
-		s.Open = nil
-		// The processes running when the mirror was last saved (Review Focus 4): the
-		// guest died with this worker, so they are gone.
-		run := runningTracked(o.Tracked)
-		s.Pending = &LeaseEvent{State: leaseEventEnd, Reason: reason, At: leaseEventAt(now), Mode: o.Mode, Age: age,
-			Processes: displays(run), Tracked: run}
-		if err := saveLeaseState(root, key, s); err != nil {
-			// The next lease start overwrites the open record: this notice is lost, not
-			// safety (the same trade as startLease's failed save).
-			log.Printf("vmpool: lease end for %q: %v", key, err)
-		}
-		p.counters.leaseEnded(reason)
-		// The state file keeps no idle clock, timeout or charge, so those fields are "-" here.
-		log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s idle=- idle_timeout=- charge_mib=-%s",
-			key, o.VMID, o.Mode, reason, age.Round(time.Millisecond), trackedAuditField(o.Tracked))
+		p.endOpenLease(key, loadLeaseState(root, key))
 	}
+}
+
+// endOpenLease is s, key's state, with the lease its open record names ended as a lease left
+// open by another process is (endLeasesOpenAtStart): Pending = {end, worker_restart or
+// host_moved}, Open = nil, saved, counted and audited. s unchanged when it has no open record.
+//
+// Besides the start, a run's first read of its state calls it (leaseStateLocked): a key whose
+// files arrived in this root while this process ran (host failover plan 5: a migration moves
+// a stopped worker's workspaces and their state files into a running target's root, final
+// review I1) can carry an open record of a lease that worker left open. No lease of this
+// process is in it: a run reads its state before it installs a lease, and a run with a lease
+// is never dropped. So the end is reported at the key's first Exec, as a restart of the
+// target would have reported it, with no restart.
+func (p *pool) endOpenLease(key string, s leaseState) leaseState {
+	o := s.Open
+	if o == nil {
+		return s
+	}
+	now := p.clk.Now()
+	age := now.Sub(o.Started)
+	reason := leaseEndAtStart(o.Host, p.cfg.Hostname)
+	s.Open = nil
+	// The processes running when the mirror was last saved (Review Focus 4): the
+	// guest died with its worker, so they are gone.
+	run := runningTracked(o.Tracked)
+	s.Pending = &LeaseEvent{State: leaseEventEnd, Reason: reason, At: leaseEventAt(now), Mode: o.Mode, Age: age,
+		Processes: displays(run), Tracked: run}
+	if err := saveLeaseState(p.cfg.WorkspaceRoot, key, s); err != nil {
+		// The next lease start overwrites the open record: this notice is lost, not
+		// safety (the same trade as startLease's failed save).
+		log.Printf("vmpool: lease end for %q: %v", key, err)
+	}
+	p.counters.leaseEnded(reason)
+	// The state file keeps no idle clock, timeout or charge, so those fields are "-" here.
+	log.Printf("vmpool: lease end workspace_key=%q vm=%s mode=%s reason=%s age=%s idle=- idle_timeout=- charge_mib=-%s",
+		key, o.VMID, o.Mode, reason, age.Round(time.Millisecond), trackedAuditField(o.Tracked))
+	return s
 }

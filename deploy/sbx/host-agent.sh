@@ -2171,8 +2171,10 @@ drain_sweep() {
 #     (migrate-workspaces.sh --list of its root) kept in $SBX_SRV/migrate/<old id>.keys, and the move
 #     into the target's root (SH_WORKSPACE_ROOT of each env file), journaled in $SBX_SRV/migrate/<old
 #     id>, within SBX_AGENT_MIGRATE_BUDGET_S and the unit's own bound (mig_budget); the rest the next
-#     run. Moved: if any moved state file has an open lease, the target's unit is restarted once (its
-#     start ends the lease, worker_restart), then `migrated {keys, openLeases}`.
+#     run. Moved: `migrated {keys, openLeases}`, openLeases the moved state files with a lease open.
+#     The target is never restarted for them (final review I1: it may serve other sandboxes, sent to
+#     it before the flip): its worker ends such a record at the key's first Exec, worker_restart, as
+#     its start would (remote-worker vmpool endOpenLease).
 #   - the answer to `migrated`: 200 (or 503: sent again) keeps the files; 409 migration_refused stale,
 #     host_silent, not_open or superseded moves them back. Once sent, `migrated` is sent again until
 #     answered, whether the entry is still listed or not: the agent never rolls back for an entry
@@ -2192,7 +2194,8 @@ drain_sweep() {
 #     attempt, undo (0/1), phase ('' none, asked, stopped, moving, moved, sent, migrated, back, fwd,
 #     fwd_done, undone_ok or failed:<reason>), the target's worker, the drain's NRestarts and
 #     InvocationID, migrate_drained taken (0/1), the draining line last said, the open leases moved,
-#     restarted (0/1), migrate_failed taken (0/1), the 400s to migrated so far, and the reason a
+#     restarted (0/1: unused since the final review's I1, kept for the files of an earlier agent),
+#     migrate_failed taken (0/1), the 400s to migrated so far, and the reason a
 #     rollback gives.
 #   - an entry of a newer attempt (`superseded`, or listed with another attempt) is taken over
 #     (mig_adopt): its own flow from the start, the keys file and the journal kept (a re-list merges
@@ -2800,14 +2803,8 @@ mig_forward() {
     *) mig_end "$w" "move_failed: $(mig_script_why)" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
     esac
   fi
-  # A moved lease left open is ended by the target's own start (worker_restart), once, before the report.
+  # A moved lease left open is the target worker's to end, at the key's first Exec: no restart.
   n="$(mig_open_leases)"
-  if ((n > 0 && M_RST == 0)); then
-    mig_gate_ok || return 0
-    systemctl restart "sbx-worker@$M_TO.service" || { error "restart sbx-worker@$M_TO.service failed: $n moved open lease(s) wait for it; tried again next run"; return 0; }
-    M_RST=1
-    mig_said migrate_restarted "$M_TO" "$n moved lease(s) open"
-  fi
   M_OPEN="$n" M_PHASE=sent
   msave "$w" || { error "the migration state of worker $w could not be written: migrated waits"; return 0; }
   mig_send "$w"

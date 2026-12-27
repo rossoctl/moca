@@ -1869,8 +1869,10 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
      the `--once` unit only (a copy can outlast the wanted unit's 5 minutes): the stop checked
      again (inactive, empty cgroups, the same InvocationID), the prechecks, the shared root's gate
      open, the keys listed into `$SBX_SRV/migrate/<old id>.keys`, the move, within
-     `SBX_AGENT_MIGRATE_BUDGET_S` (the rest at the next run), the replica's worker restarted once
-     if a moved lease is open (§7), and `migrated {keys, openLeases}`.
+     `SBX_AGENT_MIGRATE_BUDGET_S` (the rest at the next run), and `migrated {keys, openLeases}`.
+     The replica's worker is never restarted for a moved lease left open: it may serve other
+     sandboxes (below), and it ends such a lease's open record at the key's first Exec,
+     `worker_restart`, as its own start would (§7).
    - **The prechecks**, before any file moves, each a `migrate_failed` with the old worker started
      again: `no_root` (either env file or workspace root missing), `vmm_differs` (`SH_VMM`),
      `idle_shorter` (the replica's `SH_WORKSPACE_IDLE` shorter than the old one's: its start sweep
@@ -1937,9 +1939,11 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
      once, while creates still resolve to the old build; (5) the migrations, one old worker at a
      time, those the `default` tag does not name first, then the tagged one, old and new side by
      side throughout; (6) the flip, `templates tag default default --build <replica 0>`, after which
-     a bare `default` spreads; (7) the retirement. Migrations come before the flip so that a
-     replica carries no other sandbox while its keys arrive, and creates of `default` wait only
-     during the tagged worker's own migration. A new agent with an older control plane is never
+     a bare `default` spreads; (7) the retirement. Migrations come before the flip so that creates
+     of `default` wait only during the tagged worker's own migration. A replica can carry other
+     sandboxes before the flip all the same, through the redirect of a done migration's old build
+     to the replica set (and a `default@<replica>` pin), so no migration step restarts or stops a
+     serving replica: an undo drains it through the maintenance drain (§6.5) first. A new agent with an older control plane is never
      asked to migrate; a new control plane refuses an older agent `agent_too_old`; an older worker
      answers `/drain` 404 (`worker_too_old`, nothing moved).
    - **The retirement**, the point of no return. Retire the old builds in the control plane

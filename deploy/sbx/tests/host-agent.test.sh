@@ -3930,7 +3930,8 @@ pass 'a stale-defaults worker listed in drain is drained, never drain-if-idled, 
 #     `migrate` entry's old worker is drained over its control socket (unshared: no not_shared),
 #     stopped, disabled and its stop checked, in either unit; only the --once unit checks the stop
 #     again, runs the prechecks and moves the workspaces (migrate-workspaces.sh, the real one, behind
-#     a wrapper that logs it), restarts the target on a moved open lease, and reports `migrated`; a
+#     a wrapper that logs it), never restarts the target (a moved open lease is its worker's to end),
+#     and reports `migrated`; a
 #     refusal or an entry that leaves before `migrated` moves the keys back and only then starts the
 #     old unit; an undo drains the target and moves exactly the listed keys back; done, undone and
 #     undo_ended are acknowledged, the last once rolled forward.
@@ -4013,15 +4014,14 @@ mwo || fail 'the stopped run failed'
 [[ "$(mrep)" == '[]' ]] || fail "migrate_drained was sent twice: $(mrep)"
 pass 'the inventory says migrate; the old worker is drained unshared, then stopped, disabled and checked, migrate_drained once with the attempt; no file moves in a --wanted-only run'
 
-# 75. --once: the stop checked again, the move, the target restarted once for the moved open lease,
-#     then migrated {keys, openLeases}; the answer's done is acknowledged and the files stay; with no
-#     open lease, no restart.
+# 75. --once: the stop checked again, the move, then migrated {keys, openLeases}, the target never
+#     restarted, a moved open lease or none (final review I1: it may serve other sandboxes); the
+#     answer's done is acknowledged and the files stay.
 monce || fail 'the move run failed'
 in_new sbx-k1 && in_new sbx-k2 && [[ -f "$NEWR/.lease-state/sbx-k2.json" && -f "$OLDR/.lease-state/.boot" && ! -e "$NEWR/.lease-state/.boot" ]] ||
   fail "the workspaces did not move, or a marker did: $(ls -a "$OLDR" "$NEWR")"
 grep -q "^migrate-workspaces --budget 1800 --journal $MJ $OLDR $NEWR sbx-k1 sbx-k2\$" "$MOCK_LOG" || fail "the move's arguments: $(grep migrate-workspaces "$MOCK_LOG")"
-[[ "$(grep -c "systemctl restart $MTU" "$MOCK_LOG")" == 1 ]] || fail 'the target was not restarted once for the moved open lease'
-(($(line_of "systemctl restart $MTU") < $(line_of "/v1/hosts/host-1/workers/report"))) || fail 'the target was not restarted before migrated was reported'
+grep -qE "systemctl (restart|stop) $MTU" "$MOCK_LOG" && fail 'the target, which may serve other sandboxes, was restarted or stopped for a moved open lease'
 [[ "$(mrep)" == "[{\"event\":\"migrated\",\"worker\":\"$MW\",\"attempt\":1,\"keys\":[\"sbx-k1\",\"sbx-k2\"],\"openLeases\":1}]" ]] || fail "the migrated report: $(mrep)"
 [[ "$(mstate)" == migrated ]] || fail "the state after migrated: $(mstate)"
 grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'the old unit was started after a move'
@@ -4034,7 +4034,7 @@ mig_setup; rm -f "$OLDR/.lease-state/sbx-k2.json"; printf '%s' "$DRAINED" >"$TMP
 monce || fail 'the no-lease migration failed'
 grep -q "systemctl restart $MTU" "$MOCK_LOG" && fail 'restarted the target with no moved open lease'
 jq -e '.[-1].event == "migrated" and .[-1].openLeases == 0' <<<"$(mrep)" >/dev/null || fail "the no-lease migrated: $(mrep)"
-pass 'the --once run checks the stop again, moves every key and its state file (never a marker), restarts the target once for a moved open lease (none, no restart), reports migrated; done is acknowledged and the files stay'
+pass 'the --once run checks the stop again, moves every key and its state file (never a marker), reports migrated with the moved open leases and never restarts the target; done is acknowledged and the files stay'
 
 # 76. a /drain 404 (an older worker): migrate_failed worker_too_old, the unit untouched; a stop not
 #     clean at the --once check (a process left): nothing moves, migrate_failed, the old unit enabled
