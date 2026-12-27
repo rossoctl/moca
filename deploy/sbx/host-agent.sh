@@ -2349,9 +2349,23 @@ mig_restore_old() {
   mig_said restored "$w"
 }
 
+# mig_has_files WORKER: an earlier attempt may have moved keys: its keys file or its journal is here
+# (one taken over keeps both, mig_adopt). Then the attempt never ends by restoring the old worker:
+# the keys go back first (mig_back), whatever its own phase says (final review C1).
+mig_has_files() { [[ -e "$(mig_dir)/$1.keys" || -e "$(mig_dir)/$1" ]]; }
+# mig_to_back WORKER REASON: the rollback marked for migration() (--once), which moves the keys back
+# and only then restores the old worker and sends `migrate_failed` (mig_back).
+mig_to_back() {
+  M_UNDO=0 M_WHY="$2" M_PHASE=back
+  msave_or_say "$1"
+  mig_said migrate_rolling_back "$1" "$2: keys an earlier attempt moved go back first"
+}
+
 # mig_fail WORKER REASON RESTORE: the attempt ends before any file moved: `migrate_failed` (sent
-# again while the entry lists it), said once; with RESTORE 1 the old worker serves again first.
+# again while the entry lists it), said once; with RESTORE 1 the old worker serves again first. With
+# RESTORE 1 and an earlier attempt's files here, the keys go back first (mig_to_back).
 mig_fail() {
+  if ((${3:-0} == 1)) && mig_has_files "$1"; then mig_to_back "$1" "$2"; return 0; fi
   M_PHASE="failed:$2"
   msave_or_say "$1"
   ((${3:-0} == 0)) || mig_restore_old "$1"
@@ -2396,7 +2410,9 @@ mig_drain() {
   rc=0
   out="$(drain_ctl "$u" POST "$E_GRACE")" || rc=$?
   if ((rc == 22)); then
-    # An older worker has no /drain: it never drained, so it is left as it is.
+    # An older worker has no /drain: it never drained, so it is left as it is (unless an earlier
+    # attempt's keys are to go back first).
+    if [[ "$role" == old ]] && mig_has_files "$M_KEYW"; then mig_to_back "$M_KEYW" worker_too_old; return 0; fi
     M_PHASE=failed:worker_too_old; msave_or_say "$M_KEYW"; mig_tell_failed "$M_KEYW"; mig_said migrate_failed "$M_KEYW" worker_too_old
     return 0
   fi
@@ -2505,7 +2521,10 @@ mig_apply() {
     ((has)) || return 0
     if ((M_UNDO == 0)); then
       case "$M_PHASE" in
-      '' | asked | stopped) mig_restore_old "$w"; mclear "$w"; mig_said migrate_rolled_back "$w" entry_left ;;
+      '' | asked | stopped)
+        # Nothing this attempt moved; an earlier one's keys (taken over) go back first.
+        if mig_has_files "$w"; then mig_to_back "$w" entry_left
+        else mig_restore_old "$w"; mclear "$w"; mig_said migrate_rolled_back "$w" entry_left; fi ;;
       failed:*) mig_told_or_clear "$w" ;;
       esac
     else
@@ -2795,10 +2814,11 @@ mig_forward() {
 }
 
 # mig_end WORKER REASON [DETAIL]: a draining attempt ends before `migrated`: nothing moved yet
-# (stopped), the old worker serves again and `migrate_failed`; some keys may have moved, back first.
+# (stopped, and no earlier attempt's files), the old worker serves again and `migrate_failed`; some
+# keys may have moved, back first.
 mig_end() {
   [[ -z "${3:-}" ]] || error "migration of $1: $3"
-  if [[ "$M_PHASE" == stopped ]]; then mig_fail "$1" "$2" 1; return 0; fi
+  if [[ "$M_PHASE" == stopped ]] && ! mig_has_files "$1"; then mig_fail "$1" "$2" 1; return 0; fi
   M_WHY="$2" M_PHASE=back
   msave_or_say "$1"
   mig_back "$1"

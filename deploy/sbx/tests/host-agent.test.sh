@@ -4210,6 +4210,65 @@ monce || fail 'the stale superseded run failed'
 [[ "$(mstate)" == sent ]] && in_new sbx-k1 && ! grep -q -- '--back' "$MOCK_LOG" || fail "a stale superseded read: $(mstate)"
 pass 'superseded: a newer attempt to the same target is taken over with the files kept and runs to migrated with every key; none listed moves the keys back first; a stale read sends migrated again'
 
+# 89. an attempt taken over (superseded) that ends before its own move (final review C1): the keys
+#     the earlier attempt moved are moved back before the old unit starts, and migrate_failed comes
+#     after them, whether the newer attempt is cancelled (its entry leaves), fails a precheck
+#     (idle_shorter) or finds its stop not clean (a process left in the old cgroup).
+mig_adopted() { # the probes' state: attempt 1 moved both keys, its migrated superseded by attempt 2 (same target), taken over
+  mig_setup
+  printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+  echo 409 >"$TMP/state/mig-status-migrated"; printf '{"error":"migration_refused","reason":"superseded"}' >"$TMP/state/mig-answer-migrated"
+  mig_answer draining 2; mv "$TMP/state/wanted-answer" "$TMP/state/wanted-next"; mig_answer draining 1
+  monce || fail 'the superseded run before the take-over failed'
+  [[ "$(cut -f1-3 "$TMP/srv/migrate/$MW.state")" == "2	0	-" ]] && in_new sbx-k1 && in_new sbx-k2 || fail "not taken over: $(cat "$TMP/srv/migrate/$MW.state")"
+  rm -f "$TMP/state/mig-status-migrated" "$TMP/state/mig-answer-migrated"
+}
+back_then_start() { # back_then_start REASON: both keys back, --back before the old unit's start, then migrate_failed REASON, the files gone
+  in_old sbx-k1 && in_old sbx-k2 && [[ -f "$OLDR/.lease-state/sbx-k2.json" ]] || fail "$1: the keys are not back: $(ls "$OLDR" "$NEWR")"
+  local b st
+  b="$(line_of -- "--back --journal $MJ")" st="$(line_of "systemctl start $MU")"
+  ((b > 0 && st > b)) || fail "$1: the old unit was not started after the keys were back (back at $b, start at $st)"
+  jq -e --arg r "$1" 'map(select(.event == "migrate_failed")) | length == 1 and .[0].attempt == 2 and .[0].reason == $r' <<<"$(mrep)" >/dev/null || fail "$1: $(mrep)"
+  [[ ! -e "$TMP/srv/migrate/$MW.state" && ! -e "$MJ" && ! -e "$TMP/srv/migrate/$MW.keys" ]] || fail "$1: the migration files outlived the rollback"
+}
+# A cancel: the entry leaves before the taken-over attempt moved anything.
+mig_adopted
+mig_none
+mwo || fail 'the cancel run failed'
+grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a cancel of a taken-over attempt started the old unit with keys in the target root'
+grep -q '"event":"migrate_failed"' "$TMP/state/worker-reports" && fail 'a cancel of a taken-over attempt said migrate_failed before the keys were back'
+[[ "$(mstate)" == back ]] || fail "the cancel was not marked for the move back: $(mstate)"
+monce || fail 'the move back after the cancel failed'
+back_then_start entry_left
+# A precheck that fails at the taken-over attempt's move.
+mig_adopted
+mwo || fail 'the taken-over drain run failed'
+[[ "$(mstate)" == stopped ]] || fail "the taken-over attempt did not reach stopped: $(mstate)"
+sed -i.bak 's/^SH_WORKSPACE_IDLE=216h$/SH_WORKSPACE_IDLE=24h/' "$TMP/workers/$MTW.env"
+monce || fail 'the idle_shorter run failed'
+back_then_start idle_shorter
+# A stop that is not clean at the taken-over attempt's move.
+mig_adopted
+mwo || fail 'the taken-over drain run failed'
+echo 'populated 1' >"$SYS/sys/fs/cgroup/sbx.slice/sbx-$MW.slice/sbx-worker@$MW.service/cgroup.events"
+monce || fail 'the cgroup_left run failed'
+grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a process left: the old unit was started with keys in the target root'
+grep -q -- '--back' "$MOCK_LOG" && fail 'a process left in the old cgroup: keys moved back while it may run'
+[[ "$(mstate)" == back ]] || fail "a process left: not marked for the move back: $(mstate)"
+echo 'populated 0' >"$SYS/sys/fs/cgroup/sbx.slice/sbx-$MW.slice/sbx-worker@$MW.service/cgroup.events"
+monce || fail 'the move back once the cgroup is empty failed'
+back_then_start cgroup_left
+# Its own drain finds a process left (the old unit already stopped by the earlier attempt).
+mig_adopted
+echo 'populated 1' >"$SYS/sys/fs/cgroup/sbx.slice/sbx-$MW.slice/sbx-worker@$MW.service/cgroup.events"
+mwo || fail 'the taken-over drain with a process left failed'
+grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a drain with a process left started the old unit with keys in the target root'
+[[ "$(mstate)" == back && "$(mevents)" == '' ]] || fail "a drain with a process left: $(mstate) $(mrep)"
+echo 'populated 0' >"$SYS/sys/fs/cgroup/sbx.slice/sbx-$MW.slice/sbx-worker@$MW.service/cgroup.events"
+monce || fail 'the move back after the drain failed'
+back_then_start cgroup_left
+pass 'a taken-over attempt that ends before its own move (a cancel, a failed precheck, a stop not clean, its own drain failing) moves the earlier attempt'"'"'s keys back, then starts the old unit, then says migrate_failed'
+
 # 84. a lost 200 to migrated, then an undo (review M1): the undo's entry is taken over at once and
 #     saved, even while its drain waits behind a closed gate; no forward migrated is sent again and
 #     nothing moves back until the undo's own flow does.
