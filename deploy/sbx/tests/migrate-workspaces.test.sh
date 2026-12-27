@@ -307,11 +307,11 @@ run --journal "$TMP/jd/j15" "$OLD" "$NEW"
 run --back --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
 [[ "$rc" == 0 && -f "$NEW/.moved-sbx-aaaa" ]] && same sbx-aaaa "$OLD" || fail "the setup's --back: rc $rc"
 rc=0; MOCK_CP_KILL=1 PATH="$XPATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa >"$TMP/out" 2>&1 || rc=$?
-[[ "$rc" == 137 && "$(last "$TMP/jd/j15" sbx-aaaa)" == copying && -f "$NEW/.moved-sbx-aaaa" ]] || fail "a copy killed mid-way: rc $rc, mark $(ls -a "$NEW" | grep moved || echo none)"
+[[ "$rc" == 137 && "$(last "$TMP/jd/j15" sbx-aaaa)" == copying && -f "$NEW/.moved-sbx-aaaa" ]] || fail "a copy killed mid-way: rc $rc, mark $(cd "$NEW" && echo .moved-*)"
 rc=0; MOCK_MV_KILL=1 PATH="$XPATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa >"$TMP/out" 2>&1 || rc=$?
-[[ "$rc" == 137 && "$(last "$TMP/jd/j15" sbx-aaaa)" == copied && -f "$NEW/.moved-sbx-aaaa" ]] || fail "a copy killed at its rename into place: rc $rc, mark $(ls -a "$NEW" | grep moved || echo none)"
+[[ "$rc" == 137 && "$(last "$TMP/jd/j15" sbx-aaaa)" == copied && -f "$NEW/.moved-sbx-aaaa" ]] || fail "a copy killed at its rename into place: rc $rc, mark $(cd "$NEW" && echo .moved-*)"
 xrun --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
-[[ "$rc" == 0 && ! -e "$NEW/.moved-sbx-aaaa" ]] && same sbx-aaaa "$NEW" || fail "the resumed copy: rc $rc, mark $(ls -a "$NEW" | grep moved || echo none)"
+[[ "$rc" == 0 && ! -e "$NEW/.moved-sbx-aaaa" ]] && same sbx-aaaa "$NEW" || fail "the resumed copy: rc $rc, mark $(cd "$NEW" && echo .moved-*)"
 # A run killed after its move but before the unmark: the next run drops the mark, moving nothing.
 run --back --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
 run --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
