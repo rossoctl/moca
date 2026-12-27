@@ -668,6 +668,18 @@ export const ROUTES: readonly RouteSpec[] = [
     bodyRequired: false,
     operationId: 'retireTemplateBuild',
   },
+  // Host failover §5, #1454: an admin clears one host's sticky `incompatible` copy assignment of a
+  // build, so the next wanted pass assigns the copy again and its probe decides afresh. 'admin', as
+  // the move routes, so the installer bearer can act while the identity provider is down.
+  {
+    method: 'DELETE',
+    path: '/v1/templates/{id}/builds/{build}/copies/{host}/failure',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    bodyRequired: false,
+    operationId: 'clearCopyFailure',
+  },
   // Template lifecycle spec §5.2: an admin rejects a registered build after the fact.
   {
     method: 'POST',

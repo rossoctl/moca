@@ -142,6 +142,7 @@ components:
             - release_refused
             - move_refused
             - migration_refused
+            - copy_refused
             - worker_tokens_off
             - templates_not_enabled
             - no_build_host
@@ -205,7 +206,9 @@ components:
             `host_unavailable`. (1.67.0) release_refused: why a draining host's ownership release
             moved nothing (hostWorkerReport). (1.68.0) move_refused: why an admin's move of one
             build was not asked (putBuildMove); migration_refused: why a migration, its undo or an
-            agent's report on one was not taken (MigrationRefusal)
+            agent's report on one was not taken (MigrationRefusal); copy_refused: why an admin's
+            clear of a host's incompatible copy was not made (CopyRefusal); not_found on that
+            clear: `unknown_host`
         rule:
           type: string
           description: |
@@ -1698,6 +1701,7 @@ components:
           builds,
           moves,
           replicaSets,
+          migrations,
           malformed,
         ]
       properties:
@@ -1751,6 +1755,13 @@ components:
             /v1/admin/builds/{build}/move) restores the spread; nothing does it automatically.
           type: array
           items: { $ref: '#/components/schemas/ReplicaSet' }
+        migrations:
+          description: |
+            1.68.0, the declared workers' migrations (plan 5 D8, D10), by old worker id: each while
+            open (or an ended undo rolling forward), and for an hour after it ended (`done`,
+            `failed`, `undone`); GET /v1/admin/migrations lists them all
+          type: array
+          items: { $ref: '#/components/schemas/FailoverMigration' }
         malformed:
           type: object
           additionalProperties: false
@@ -1858,7 +1869,11 @@ components:
           { type: array, items: { type: string }, description: the stuck reasons of its builds }
         staticWorkers:
           type: integer
-          description: workers it runs with no ownership record (declared templates); a drain leaves them
+          description: |
+            the declared templates' workers it runs: (1.68.0) the workers its agent reports running
+            (the inventory's `memory.runningWorkers`) that are no host-managed build's worker, with
+            a template record or not; a drain leaves them running, and it is 0 once each is
+            migrated (1.67.0 counted the held builds marked running with no ownership record)
     FailoverBuild:
       type: object
       additionalProperties: false
@@ -2157,6 +2172,74 @@ components:
             worker's own template, those whose key the agent moved; for a fold into another
             template, every session pinned to the old build or of the old template with no build.
             The undo repins back exactly these
+        endedAt:
+          type: integer
+          description: |
+            when it became `done`, `failed` or `undone`, epoch seconds; absent while open (and from
+            a record written before it was kept)
+    FailoverMigration:
+      type: object
+      additionalProperties: false
+      description: |
+        1.68.0, a migration as the operator view lists it (GET /v1/admin/failover `migrations`).
+        `ageS` counts from `since` (the migration's start, or its undo's). `until`, while open: when
+        it is due (graceSeconds plus 180 from since), past which it is `overdue`, as its 503 says
+        `stuck: migration_overdue`; null once ended. `endedAt`: when it became `done`, `failed` or
+        `undone` (null while open, or for one ended before 1.68.0 kept it)
+      required:
+        [
+          worker,
+          host,
+          from,
+          to,
+          state,
+          attempt,
+          since,
+          ageS,
+          until,
+          overdue,
+          endedAt,
+          keyCount,
+          reason,
+          undoEnded,
+        ]
+      properties:
+        worker: { type: string, description: the old, declared worker }
+        host: { type: string }
+        from:
+          type: object
+          additionalProperties: false
+          required: [template, buildId]
+          properties:
+            template: { type: string }
+            buildId: { type: string }
+        to:
+          type: object
+          additionalProperties: false
+          required: [template, buildId, worker]
+          properties:
+            template: { type: string }
+            buildId: { type: string }
+            worker: { type: string }
+        state: { type: string, enum: [draining, moved, done, failed, undoing, undone] }
+        attempt: { type: integer, minimum: 1 }
+        since: { type: integer }
+        ageS: { type: integer, minimum: 0 }
+        until: { type: [integer, 'null'] }
+        overdue: { type: boolean }
+        endedAt: { type: [integer, 'null'] }
+        keyCount: { type: integer, minimum: 0, description: the keys reported moved }
+        reason: { type: [string, 'null'] }
+        undoEnded: { type: boolean, description: '`done` again because its undo ended early' }
+    CopyRefusal:
+      type: string
+      description: |
+        1.68.0 (#1454), why an admin's clear of a host's incompatible copy assignment was not made
+        (`409 copy_refused`'s `reason`): `not_incompatible` (the host has no copy assignment of the
+        build, one with no failure, or another failure: only `incompatible` is sticky),
+        `build_retired` (the build is retired or rejected), `held` (the host's last inventory lists
+        the build: a cleared mark would get it no fresh probe; remove the snapshot there first)
+      enum: [not_incompatible, build_retired, held]
     ReplicaSet:
       type: object
       additionalProperties: false
@@ -4438,6 +4521,85 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/templates/{id}/builds/{build}/copies/{host}/failure:
+    delete:
+      operationId: clearCopyFailure
+      summary: Clear one host's sticky incompatible copy assignment of a build (an admin)
+      description: |
+        1.68.0 (host failover §5, issue #1454). A copy whose probe restore failed on a host
+        (`copy_failed` with code `incompatible`: another egress CA, instance type or VMM) is never
+        listed to that host again, and the host is never the build's move target nor issued its
+        worker token. After a host fix (the egress CA shared, a kernel or firmware change) this
+        clears the mark: the host's copy assignment is dropped, so the next wanted pass assigns the
+        copy afresh (the disk rule judged again) while the host does not hold the build, and lists
+        it in `copy`; the agent copies and probes it again. The host becomes a move target (crash
+        takeover or drain) only once that probe passes and its inventory lists the build, never at
+        the clear itself. A `copy` provenance record (a new record kind) on the template's stream
+        names the admin, the build, the host and the failure cleared; audited `copy_cleared`. Any
+        admin, or the installer bearer. Needs SH_PROVENANCE_DIR.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - name: build
+          in: path
+          required: true
+          description: a host-managed build's id (`sha256:...`) or handle (`b-...`)
+          schema: { type: string }
+        - name: host
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+      responses:
+        '200':
+          description: the mark cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [templateId, buildId, host, cleared, record]
+                properties:
+                  templateId: { type: string }
+                  buildId: { type: string }
+                  host: { type: string }
+                  cleared:
+                    type: object
+                    additionalProperties: false
+                    required: [code, reason, at]
+                    properties:
+                      code: { const: incompatible }
+                      reason: { type: string, description: the probe's reason, as reported }
+                      at: { type: integer, description: when the copy last failed }
+                  record: { type: string, description: "the `copy` provenance record's digest" }
+        '400':
+          description: '`invalid_request`: `host` not a host id, or no template store'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: |
+            `template_not_found`; `unknown_build`: no host-managed build of the template has that
+            id or handle; `not_found` with `reason: unknown_host`: a host neither configured, nor
+            heard, nor ever assigned the copy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`copy_refused`, with its `reason`'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/CopyRefusal' }
   /v1/templates/{id}/builds/{build}/reject:
     post:
       operationId: rejectTemplateBuild

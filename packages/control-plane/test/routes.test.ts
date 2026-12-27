@@ -74,6 +74,7 @@ describe('the route table', () => {
         'PUT /v1/templates/{id}/owner',
         'POST /v1/templates/{id}/retire',
         'DELETE /v1/templates/{id}/builds/{build}',
+        'DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure',
         'POST /v1/templates/{id}/builds/{build}/reject',
         'POST /v1/templates/{id}/activate',
         'POST /v1/templates/{id}/deactivate',
@@ -214,6 +215,7 @@ describe('the route table', () => {
       // One build's move (plan 5 D7): cancelled while the identity provider is down, too.
       ['PUT /v1/admin/builds/{build}/move', 'admin'],
       ['DELETE /v1/admin/builds/{build}/move', 'admin'],
+      ['DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure', 'admin'],
       // A declared worker's migration (plan 5 D8): read and undone while the identity provider is
       // down, too.
       ['POST /v1/admin/migrations', 'admin'],

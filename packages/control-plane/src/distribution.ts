@@ -31,6 +31,13 @@ export const COPY_FAILURES: readonly CopyFailure[] = [
   'refused',
 ];
 
+/**
+ * Why an admin's clear of a host's `incompatible` copy assignment (#1454, clearCopyFailure) was not
+ * made: `409 copy_refused`'s `reason`.
+ */
+export const COPY_REFUSALS = ['not_incompatible', 'build_retired', 'held'] as const;
+export type CopyRefusal = (typeof COPY_REFUSALS)[number];
+
 /** The published copy of a build: its snapshot directory's name and on-disk size, and when. */
 export interface DistCopy {
   snapshot: string;

@@ -47,6 +47,7 @@ const SHARED = [
   'POST /v1/templates/{id}/demote',
   'POST /v1/templates/{id}/retire',
   'DELETE /v1/templates/{id}/builds/{build}',
+  'DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure',
   'POST /v1/templates/{id}/builds/{build}/reject',
   'POST /v1/templates/{id}/activate',
   'POST /v1/templates/{id}/deactivate',

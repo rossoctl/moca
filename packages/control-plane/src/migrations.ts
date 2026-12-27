@@ -94,7 +94,16 @@ export interface Migration {
    * pinned to the old build or of the old template with no build (its only worker was the old one).
    */
   sessions?: string[];
+  /**
+   * Epoch seconds it reached its state `done`, `failed` or `undone` (stamped by the store at the
+   * change; absent while open, and from a record written before it was kept): the operator view
+   * lists an ended migration for MIGRATION_VIEW_KEEP_S from it.
+   */
+  endedAt?: number;
 }
+
+/** The states in which a migration has ended (its endedAt stamped). */
+const endedState = (s: MigrationState): boolean => s === 'done' || s === 'failed' || s === 'undone';
 
 /** A migration's close bound past its grace, s: the drain's 90 and a move pass (plan 5). */
 export const MIGRATE_CLOSE_S = 180;
@@ -148,6 +157,7 @@ const KEYS = new Set([
   'movedBack',
   'undoEnded',
   'sessions',
+  'endedAt',
 ]);
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -187,7 +197,8 @@ export function isMigration(v: unknown): v is Migration {
     (v.movedBack === undefined || v.movedBack === true) &&
     (v.undoEnded === undefined || v.undoEnded === true) &&
     (v.sessions === undefined ||
-      (Array.isArray(v.sessions) && v.sessions.every((k) => typeof k === 'string' && k !== '')))
+      (Array.isArray(v.sessions) && v.sessions.every((k) => typeof k === 'string' && k !== ''))) &&
+    (v.endedAt === undefined || isInt(v.endedAt, 0, Number.MAX_SAFE_INTEGER))
   );
 }
 
@@ -211,6 +222,8 @@ const copyOf = (m: Migration): Migration => structuredClone(m);
 export class MigrationStore {
   private readonly path: string;
   private readonly provenance: ProvenanceStore;
+  /** Epoch ms, for endedAt. */
+  private readonly now: () => number;
   private pending: Promise<unknown> = Promise.resolve();
   private doc: MigrationsDoc;
 
@@ -220,9 +233,10 @@ export class MigrationStore {
    * sandbox reach a worker whose files are moving, and forgetting a `moved` one would leave its
    * records half rewritten.
    */
-  constructor(opts: { dir: string; provenance: ProvenanceStore }) {
+  constructor(opts: { dir: string; provenance: ProvenanceStore; now?: () => number }) {
     this.path = join(opts.dir, 'migrations.json');
     this.provenance = opts.provenance;
+    this.now = opts.now ?? Date.now;
     let raw: string | undefined;
     try {
       raw = readFileSync(this.path, 'utf8');
@@ -363,6 +377,8 @@ export class MigrationStore {
    * stream per change (`migration`: the worker, its state and what changed), before the file is
    * replaced, as the hosts store does: a crash between the two leaves a record for a change the
    * store does not hold, never the reverse. An unchanged migration writes nothing (record null).
+   * The store keeps `endedAt`: stamped now when the state becomes `done`, `failed` or `undone`
+   * from another, kept while it stays so, and dropped once it is open again (an undo, a restart).
    */
   change(
     worker: string,
@@ -371,7 +387,13 @@ export class MigrationStore {
   ): Promise<{ record: string | null; migration: Migration }> {
     return this.serial(async () => {
       const before = this.get(worker);
-      const after = next(before);
+      const { endedAt: was, ...asked } = next(before);
+      const endedAt = !endedState(asked.state)
+        ? undefined
+        : before?.state === asked.state
+          ? was
+          : Math.floor(this.now() / 1000);
+      const after: Migration = endedAt === undefined ? asked : { ...asked, endedAt };
       if (after.worker !== worker || !isMigration(after))
         throw new Error(`migration of ${worker} is malformed`);
       if (before && JSON.stringify(before) === JSON.stringify(after))

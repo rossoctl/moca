@@ -64,6 +64,9 @@ export const RECORD_KINDS = [
   // A declared worker's migration to a store build (host failover plan 5, D8), on the old
   // template's stream: its state and what changed (migrations.ts).
   'migration',
+  // An admin's clear of one host's sticky `incompatible` copy assignment (#1454), on the build's
+  // template stream: {build, buildId, host, cleared} (host-handlers.ts clearCopyFailure).
+  'copy',
 ] as const;
 export type RecordKind = (typeof RECORD_KINDS)[number];
 

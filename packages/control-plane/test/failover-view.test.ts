@@ -1,3 +1,6 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { MemoryBuildOwners, type BuildOwners } from '../src/build-owner.js';
 import { drainReleasesFor, FailoverMemory, hostLives, sweepFailover } from '../src/failover.js';
@@ -12,7 +15,9 @@ import {
   type SharedRoot,
 } from '../src/host-fence.js';
 import { HostRegistry, workerIdOf, type HostState } from '../src/host-handlers.js';
-import { TEMPLATE_DOC_SCHEMA, type TemplateDoc } from '../src/template-catalog.js';
+import { MigrationStore, type Migration } from '../src/migrations.js';
+import { ProvenanceStore } from '../src/provenance.js';
+import { importedBuildId, TEMPLATE_DOC_SCHEMA, type TemplateDoc } from '../src/template-catalog.js';
 import { admin, alice, codeOf, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/deps.js';
 
 // The operator view (host failover plan 4c D10): GET /v1/admin/failover, computed with the sweep's
@@ -86,14 +91,19 @@ const record = (at: number, o: { fence?: FenceReport; root?: SharedRoot } = {}):
   sharedRoot: o.root ?? OK,
 });
 
+/**
+ * `running`: the held builds whose worker runs (HostState.running); `workers`: the worker ids its
+ * agent reports running (the inventory's memory.runningWorkers), a declared worker's among them.
+ */
 const hostState = (
   at: number,
   holds: string[],
-  o: { root?: SharedRoot; drain?: boolean; running?: string[] } = {},
+  o: { root?: SharedRoot; drain?: boolean; running?: string[]; workers?: string[] } = {},
 ): HostState => ({
   at,
   holds: Object.fromEntries(holds.map((b) => [b, 't'])),
   running: o.running ?? [],
+  ...(o.workers ? { memory: { running: o.workers } } : {}),
   limits: {
     activeLimit: 4,
     idleLimitSeconds: 600,
@@ -106,6 +116,15 @@ const hostState = (
   },
   sharedRoot: o.root ?? OK,
 });
+
+/** Template t<n>'s worker (doc's). */
+const workerOf = (n: number) => workerIdOf(`t${n}`, `b-${String(n).repeat(26)}`);
+/**
+ * host-d's run: its two builds' workers and a declared template's (`sbx_default`), installed with
+ * no template record, as the agent reports them: in its memory report only, never held, and so
+ * never in `running` (the held builds marked running).
+ */
+const HOST_D_RUNS = { running: [D, E], workers: [workerOf(5), workerOf(6), 'sbx_default'] };
 
 /** A build owned by `host` whose last attach went through a relay of this release, since detached. */
 async function attachedOnce(owners: MemoryBuildOwners, buildId: string, host: string) {
@@ -146,8 +165,8 @@ async function world(o: { restarted?: boolean } = {}) {
   const hosts = new HostRegistry([], undefined, [['host-d', DRAIN]]);
   hosts.set('host-a', hostState(NOW_S - 61, [A, C, F, G]));
   hosts.set('host-b', hostState(NOW_S, ALL));
-  // host-d runs a declared template's worker beside its two builds: no ownership record.
-  hosts.set('host-d', hostState(NOW_S, [D, E], { running: [D, E, 'sbx_default'] }));
+  // host-d runs a declared template's worker beside its two builds' (HOST_D_RUNS).
+  hosts.set('host-d', hostState(NOW_S, [D, E], HOST_D_RUNS));
   hosts.set('host-s', hostState(NOW_S, [S], { root: STALE }));
   const failover = new FailoverMemory();
   failover.startedMs = o.restarted ? NOW_MS : NOW_MS - 3_600_000;
@@ -338,6 +357,51 @@ describe('the operator view (GET /v1/admin/failover, plan 4c D10)', () => {
       malformed: { owners: [], hosts: [] },
     });
     expect(typeof v.replica).toBe('string');
+  });
+
+  it('static workers: the declared workers its agent reports running, never a store build’s, whatever is held (plan 5 Task 10)', async () => {
+    const { d, hosts, docs } = await world();
+    // The default's imported build (a declared template with a template record), and a retired
+    // store build of t1 whose worker still runs: host-managed, so a drain or a stop handles it.
+    docs.push({
+      schema: TEMPLATE_DOC_SCHEMA,
+      id: 'default',
+      owner: null,
+      visibility: 'deployment',
+      description: '',
+      tags: { default: importedBuildId('sbx_imported') },
+      createdAt: NOW_S,
+      builds: [
+        {
+          buildId: importedBuildId('sbx_imported'),
+          status: 'registered',
+          profile: 'imported',
+          worker: 'sbx_imported',
+          spec: { tools: [] },
+          createdAt: NOW_S,
+        },
+      ],
+    });
+    const retired = { ...docs[0]!.builds[0]!, buildId: id('6'), status: 'retired' as const };
+    retired.handle = `b-${'6'.repeat(12)}${'0'.repeat(14)}`;
+    retired.worker = workerIdOf('t1', retired.handle);
+    docs[0]!.builds.push(retired);
+    // X: a held store build marked running with no ownership record (registered with tokens off).
+    const X = id('b');
+    const t11 = doc(11, X, 'host-b');
+    docs.push(t11);
+    hosts.set(
+      'host-b',
+      hostState(NOW_S, [...ALL, X], {
+        running: [X],
+        // sbx_bare: a declared worker installed with no template record (none in the catalog).
+        workers: ['sbx_bare', 'sbx_imported', workerOf(1), retired.worker, t11.builds[0]!.worker],
+      }),
+    );
+    const v = await failoverView(d);
+    expect(hostOf(v, 'host-b').staticWorkers).toBe(2);
+    // A host whose agent reports no worker running counts none, its held builds' marks aside.
+    expect(hostOf(v, 'host-a').staticWorkers).toBe(0);
   });
 
   it('a host without the stopped-worker watch: its fence block is incomplete, naming stopWatchS, and so is T_fence', async () => {
@@ -666,7 +730,7 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
       for (const h of ['host-b', 'host-c', 'host-d']) await w.fence.put(h, record(nowS));
       w.hosts.set('host-b', hostState(nowS, [...ALL, X1, X2]));
       w.hosts.set('host-c', hostState(nowS, [X1, X2], { running: ['x', 'y', 'z'] }));
-      w.hosts.set('host-d', hostState(nowS, [D, E], { running: [D, E, 'sbx_default'] }));
+      w.hosts.set('host-d', hostState(nowS, [D, E], HOST_D_RUNS));
       const due = byId(await failoverView(w.d));
       expect(due.get(X1)).toMatchObject({ next: 'move', to: 'host-c' });
       expect(due.get(X2)).toMatchObject({ next: 'move', to: 'host-c' });
@@ -721,10 +785,7 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
       w.hosts.set('host-a', hostState(NOW_S - 61, [A, C, F, G, ...R.slice(0, 2)]));
       w.hosts.set('host-b', hostState(NOW_S, [...ALL, ...R]));
       w.hosts.set('host-c', hostState(NOW_S, R, { running: ['x', 'y', 'z'] }));
-      w.hosts.set(
-        'host-d',
-        hostState(NOW_S, [D, E, ...R.slice(2)], { running: [D, E, 'sbx_default'] }),
-      );
+      w.hosts.set('host-d', hostState(NOW_S, [D, E, ...R.slice(2)], HOST_D_RUNS));
       w.hosts.set('host-e', hostState(NOW_S, R, { running: ['x'] }));
       await w.fence.put('host-c', record(NOW_S));
       await w.fence.put('host-e', record(NOW_S));
@@ -760,10 +821,7 @@ describe('the view and the sweep agree (plan 4c D10: what the sweep would decide
     for (const h of ['host-b', 'host-c', 'host-d', 'host-e']) await w.fence.put(h, record(nowS));
     w.hosts.set('host-b', hostState(nowS, [...ALL, ...R]));
     w.hosts.set('host-c', hostState(nowS, R, { running: ['x', 'y', 'z'] }));
-    w.hosts.set(
-      'host-d',
-      hostState(nowS, [D, E, ...R.slice(2)], { running: [D, E, 'sbx_default'] }),
-    );
+    w.hosts.set('host-d', hostState(nowS, [D, E, ...R.slice(2)], HOST_D_RUNS));
     w.hosts.set('host-e', hostState(nowS, R, { running: ['x'] }));
     const due = byId(await failoverView(w.d));
     expect(due.get(R[0]!)).toMatchObject({ next: 'move', to: 'host-b' });
@@ -914,5 +972,89 @@ describe('replica sets and one-build moves in the view (plan 5 D7)', () => {
     expect((await failoverView(d)).moves).toEqual([
       expect.objectContaining({ buildId: R0, state: 'drain' }),
     ]);
+  });
+});
+
+describe('migrations in the view (plan 5 D8, Task 10)', () => {
+  /** World's, with a migrations store on its clock: host-d migrates its declared worker. */
+  async function migrating() {
+    const w = await world();
+    const dir = mkdtempSync(join(tmpdir(), 'cp-view-mig-'));
+    const provenance = new ProvenanceStore({ dir, now: () => w.clock.ms });
+    const store = new MigrationStore({ dir, provenance, now: () => w.clock.ms });
+    w.d.migrations = store;
+    const m: Migration = {
+      worker: 'sbx_default',
+      host: 'host-d',
+      from: { template: 'default', buildId: importedBuildId('sbx_default') },
+      to: { template: 't5', buildId: D, worker: workerOf(5), ownerEpoch: 0 },
+      graceSeconds: 60,
+      since: NOW_S - 30,
+      by: 'github:1',
+      state: 'draining',
+      attempt: 1,
+    };
+    await store.change('sbx_default', () => m, 'github:1');
+    return { ...w, store, m };
+  }
+  const step = (w: Awaited<ReturnType<typeof migrating>>, change: Partial<Migration>) =>
+    w.store.change('sbx_default', (cur) => ({ ...cur!, ...change }), 'host:host-d');
+
+  it('an open migration is listed with its state, age and due time; past it, overdue', async () => {
+    const w = await migrating();
+    const v = await failoverView(w.d);
+    expect(v.migrations).toEqual([
+      {
+        worker: 'sbx_default',
+        host: 'host-d',
+        from: { template: 'default', buildId: importedBuildId('sbx_default') },
+        to: { template: 't5', buildId: D, worker: workerOf(5) },
+        state: 'draining',
+        attempt: 1,
+        since: NOW_S - 30,
+        ageS: 30,
+        until: NOW_S - 30 + 60 + 180,
+        overdue: false,
+        endedAt: null,
+        keyCount: 0,
+        reason: null,
+        undoEnded: false,
+      },
+    ]);
+    await step(w, { state: 'moved', keys: ['sb-1', 'sb-2'] });
+    w.clock.ms = (NOW_S - 30 + 60 + 180 + 1) * 1000;
+    expect((await failoverView(w.d)).migrations).toEqual([
+      expect.objectContaining({ state: 'moved', keyCount: 2, overdue: true }),
+    ]);
+  });
+
+  it('a done one is listed for an hour from its end, then gone from the view, kept in the store', async () => {
+    const w = await migrating();
+    await step(w, { state: 'moved', keys: ['sb-1'] });
+    w.clock.ms = NOW_MS + 100_000;
+    await step(w, { state: 'done' });
+    const ended = NOW_S + 100;
+    w.clock.ms = (ended + 3599) * 1000;
+    expect((await failoverView(w.d)).migrations).toEqual([
+      expect.objectContaining({ state: 'done', endedAt: ended, until: null, overdue: false }),
+    ]);
+    w.clock.ms = (ended + 3600) * 1000;
+    expect((await failoverView(w.d)).migrations).toEqual([]);
+    expect(w.store.get('sbx_default')).toMatchObject({ state: 'done', endedAt: ended });
+    // Its undo opens it again, listed while open whatever its age.
+    await step(w, { state: 'undoing', since: ended + 3600 });
+    expect(w.store.get('sbx_default')).not.toHaveProperty('endedAt');
+    w.clock.ms = (ended + 3600 + 86_400) * 1000;
+    expect((await failoverView(w.d)).migrations).toEqual([
+      expect.objectContaining({ state: 'undoing', endedAt: null, overdue: true }),
+    ]);
+  });
+
+  it('`?host=` keeps the host’s migrations', async () => {
+    const w = await migrating();
+    expect((await failoverView(w.d, 'host-d')).migrations.map((m) => m.worker)).toEqual([
+      'sbx_default',
+    ]);
+    expect((await failoverView(w.d, 'host-b')).migrations).toEqual([]);
   });
 });

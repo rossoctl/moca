@@ -48,7 +48,20 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   a request is renewed with a fresh `since`, so the drain is tried again. Kept in `hosts.json` across
   restarts, for the owner and epoch asked of, and dropped once the record moves (audited
   `build_move_cleared`). `DELETE` cancels it (the worker's drain undone).
-- `moves` and `replicaSets` (with `coLocated`) in `GET /v1/admin/failover`.
+- `moves`, `replicaSets` (with `coLocated`) and `migrations` (`FailoverMigration`: each open
+  one with its age, due time and `overdue`, and an ended one for an hour from its `endedAt`) in
+  `GET /v1/admin/failover`. A host's `staticWorkers` now counts the workers its agent reports
+  running (`memory.runningWorkers`) that are no host-managed build's: every declared template's
+  worker, with a template record or not (1.67.0 counted held builds with no ownership record, so
+  missed a declared worker installed without one). A stored migration gains `endedAt`.
+- `DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure` (#1454; any admin or the
+  installer bearer) clears one host's sticky `incompatible` copy assignment of a build: the
+  assignment is dropped, the next wanted pass assigns and lists the copy again, and the host is a
+  move target only once its new probe passes and its inventory lists the build. A `copy`
+  provenance record (a new record kind) on the template's stream; audited `copy_cleared`.
+  Refused `409 copy_refused` with `reason` `not_incompatible`, `build_retired` or `held`
+  (`CopyRefusal`), and `404` for an unknown template, build (`unknown_build`) or host
+  (`not_found`, `reason: unknown_host`).
 - A declared template's worker migrated to a store build (plan 5 D8, D10), by the routes
   `POST /v1/admin/migrations` (`{worker, to?, host?, graceSeconds?}`), `GET /v1/admin/migrations`
   and `POST /v1/admin/migrations/{worker}/undo`, any admin or the installer bearer; kept in

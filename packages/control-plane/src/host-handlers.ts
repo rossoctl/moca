@@ -1,6 +1,13 @@
 import { CpError } from './errors.js';
 import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
-import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
+import {
+  asRecord,
+  auditBestEffort,
+  isAdmin,
+  membershipNow,
+  requireEnrolledPrincipal,
+  seconds,
+} from './handler-util.js';
 import type { BuildOwner, BuildOwners } from './build-owner.js';
 import {
   inventorySharedRoot,
@@ -53,7 +60,9 @@ import {
   publishFor,
   SNAPSHOT_NAME_RE,
   unpublishFor,
+  type CopyAssignment,
   type CopyEntry,
+  type CopyRefusal,
   type CopyFailure,
 } from './distribution.js';
 import {
@@ -1890,6 +1899,112 @@ export const HOST_HANDLERS: Record<string, Handler> = {
   }),
 
   /**
+   * An admin clears one host's sticky `incompatible` copy assignment of a build (#1454): the probe
+   * restore failed there once (another egress CA, instance type or VMM), which nothing retries, and
+   * a host fix (a shared CA, a kernel) makes it worth probing again. The assignment is dropped
+   * whole, not only its failure: the next wanted pass assigns the copy afresh (copiesFor, the disk
+   * rule judged again) only while the host does not hold the build, and lists it; the agent copies
+   * and probes it, and only a copy it then holds makes the host a move target (targetsOf) or gets
+   * its worker a token. So a cleared mark never makes a target of a host on its own, and a host
+   * listing the build meanwhile is assigned nothing. Refusals: an unknown template (404
+   * template_not_found) or build (404 unknown_build; a host-managed one, by handle or build id),
+   * an unknown host (404 not_found, `reason: unknown_host`: not configured, not heard, never
+   * assigned), and 409 copy_refused with `reason` `build_retired` (retired or rejected),
+   * `not_incompatible` (no assignment, or one with no or another failure) or `held` (the host's
+   * last inventory lists the build: it would get no fresh probe; remove its snapshot there).
+   * Under the activation lock, as the wanted pass's assignment and the host's copy_failed are, and
+   * checked again there; a `copy` record on the template's stream (the failure cleared) inside
+   * the update, so no clear lands without one; audited `copy_cleared`.
+   */
+  clearCopyFailure: withWake(async (ctx, deps) => {
+    const p = requireEnrolledPrincipal(ctx, deps.config);
+    if (!isAdmin(p))
+      throw new CpError('forbidden', 'clearing a copy failure requires the admin role');
+    const host = ctx.params.host ?? '';
+    if (!HOST_ID_RE.test(host))
+      throw new CpError('invalid_request', `host must match ${HOST_ID_RE}`);
+    const { cat, prov } = catalogOf(deps);
+    const id = ctx.params.id ?? '';
+    const ref = ctx.params.build ?? '';
+    const refuse = (reason: CopyRefusal, why: string): never => {
+      throw new CpError('copy_refused', why, undefined, { reason });
+    };
+    const check = (doc: TemplateDoc | null) => {
+      if (!doc) throw new CpError('template_not_found', 'no such template');
+      const b = buildByRef(doc.builds, ref);
+      if (!b || !hostManaged(b))
+        throw new CpError('unknown_build', `no host-managed build ${ref} of template ${id}`);
+      const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
+      const known =
+        a !== undefined ||
+        deps.hosts?.get(host) !== undefined ||
+        (deps.config.templateHosts ?? []).some((h) => h.id === host);
+      if (!known)
+        throw new CpError('not_found', `no template host ${host}`, undefined, {
+          reason: 'unknown_host',
+        });
+      if (b.status === 'retired' || b.status === 'rejected')
+        refuse('build_retired', `build ${b.buildId} is ${b.status}: its copies are not assigned`);
+      if (a?.failed?.code !== 'incompatible')
+        refuse(
+          'not_incompatible',
+          a === undefined
+            ? `host ${host} has no copy assignment of build ${b.buildId}`
+            : `host ${host}'s copy of build ${b.buildId} is not marked incompatible`,
+        );
+      if (deps.hosts?.get(host)?.holds[b.buildId] !== undefined)
+        refuse(
+          'held',
+          `host ${host} lists build ${b.buildId} in its inventory: a cleared mark would get it no ` +
+            'fresh probe; remove its snapshot there first',
+        );
+      return { b, failed: a!.failed! };
+    };
+    check(await cat.get(id));
+    let out: { b: TemplateBuild; failed: NonNullable<CopyAssignment['failed']> } | undefined;
+    let record = '';
+    await activationLock(cat).run('activation', () =>
+      cat.update(id, async (cur) => {
+        const c = check(cur);
+        const { [host]: _gone, ...copies } = c.b.copies!;
+        const rec = await prov.append({
+          stream: `template/${id}`,
+          kind: 'copy',
+          subject: p.sub,
+          body: { build: c.b.handle ?? c.b.buildId, buildId: c.b.buildId, host, cleared: c.failed },
+        });
+        out = c;
+        record = rec.digest;
+        return {
+          ...cur!,
+          builds: cur!.builds.map((x) => (x === c.b ? { ...x, copies } : x)),
+        };
+      }),
+    );
+    const { b, failed } = out!;
+    console.error(
+      `copy: build ${b.buildId}'s incompatible mark on host ${host} cleared by ${p.sub}; the next probe decides`,
+    );
+    await auditBestEffort(deps, 'clearCopyFailure', b.buildId, {
+      subject: p.sub,
+      decision: 'copy_cleared',
+      templateId: id,
+      buildId: b.buildId,
+      host,
+    });
+    return {
+      status: 200,
+      body: {
+        templateId: id,
+        buildId: b.buildId,
+        host,
+        cleared: { code: failed.code, reason: failed.reason, at: failed.at },
+        record,
+      },
+    };
+  }),
+
+  /**
    * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
    * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
    * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
@@ -2645,6 +2760,9 @@ export function wantedVersion(body: Record<string, unknown>): string {
 }
 
 /** Fires the held wanted reads' wake after a host report, whatever its answer (#1281). */
+/** A template host's id, as a route's `{host}` admits it. */
+const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+
 function withWake(h: Handler): Handler {
   return async (ctx, deps) => {
     try {

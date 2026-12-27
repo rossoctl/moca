@@ -46,6 +46,7 @@ export const CP_ERROR_CODES = [
   'release_refused',
   'move_refused',
   'migration_refused',
+  'copy_refused',
   'worker_tokens_off',
   'templates_not_enabled',
   'no_build_host',
@@ -166,6 +167,9 @@ const STATUS: Record<CpErrorCode, number> = {
   // agent's report on one, not taken; the body's `reason` says why (MIGRATION_REFUSALS). To an
   // agent's `migrated`, it means: move the files back and start the old worker again.
   migration_refused: 409,
+  // 409: an admin's clear of a host's sticky `incompatible` copy assignment (#1454) not made; the
+  // body's `reason` says why (COPY_REFUSALS: not_incompatible, build_retired, held).
+  copy_refused: 409,
   // 403: a worker token asked for while SH_WORKER_TOKENS is off (self-serve templates §3.2).
   worker_tokens_off: 403,
   // 403: the template's owner has a memory allowance of 0 (memoryMib, self-serve templates §5.1):
