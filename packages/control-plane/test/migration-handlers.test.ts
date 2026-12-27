@@ -15,6 +15,7 @@ import { HostLimitsStore } from '../src/host-limits.js';
 import { HANDLERS } from '../src/handlers.js';
 import { HostRegistry, wantedVersion, workerIdOf } from '../src/host-handlers.js';
 import { resumeMigrations } from '../src/migration-handlers.js';
+import { templateUseLock } from '../src/sandbox-handlers.js';
 import {
   MIGRATE_CLOSE_S,
   MigrationStore,
@@ -1523,5 +1524,165 @@ describe('re-review 2 (M-C, M-D, should-fix)', () => {
         NOW_S,
       ),
     ).toBeNull();
+  });
+});
+
+describe('retiring a migrated declared worker (plan 5 Task 12, D9 step 7, D10)', () => {
+  const retire = (d: TestDeps, id: string) =>
+    HANDLERS.retireTemplate!(ctx({ principal: admin, params: { id }, body: {} }), d);
+  const retireBuild = (d: TestDeps, id: string, build: string) =>
+    HANDLERS.retireTemplateBuild!(ctx({ principal: admin, params: { id, build }, body: {} }), d);
+  /** The code and the reason of a retire's refusal. */
+  const held = (p: Promise<unknown>) =>
+    p.then(
+      () => null,
+      (e: Body) => ({ code: e.code, reason: e.extra?.reason, message: String(e.message) }),
+    );
+
+  it('a per-host template is retired once its migration is done and acknowledged, not before; its name then answers 410 naming `default`, and the undo is refused', async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD2 });
+    expect(await held(retire(d, 'default-w2'))).toMatchObject({
+      code: 'build_in_use',
+      reason: 'migration_open',
+      message: expect.stringMatching(/sbx_default_w2 is being migrated \(draining\)/),
+    });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [] }, 'host-b');
+    expect(d.migrations!.get(OLD2)!.state).toBe('done');
+    // Done, but the agent has not acknowledged it: it may still be rolling the files forward.
+    expect(await held(retire(d, 'default-w2'))).toMatchObject({
+      code: 'build_in_use',
+      reason: 'migration_open',
+      message: expect.stringMatching(/not yet acknowledged/),
+    });
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    expect((await retire(d, 'default-w2')).status).toBe(200);
+    // Ruling 2's fold: the per-host id is gone, and its answer says where its sandboxes went.
+    await expect(create(d, 'default-w2')).rejects.toMatchObject({
+      code: 'template_retired',
+      message: expect.stringMatching(
+        /template 'default-w2' is retired: its worker was migrated to template 'default'; create with 'default'/,
+      ),
+    });
+    // The point of no return: no undo once the old build is retired.
+    expect(await refusal(undo(d, OLD2))).toBe('retired');
+    // A bare `default` is not touched by it.
+    expect((await create(d)).status).toBe(201);
+  });
+
+  it("a failed or undone migration's worker is refused: its sandboxes are back on it", async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrate_failed', worker: OLD2, reason: 'vmm_differs' }, 'host-b');
+    expect(await held(retire(d, 'default-w2'))).toMatchObject({
+      code: 'build_in_use',
+      reason: 'migration_not_done',
+      message: expect.stringMatching(/migration is failed: migrate it again/),
+    });
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [] }, 'host-b');
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    await undo(d, OLD2);
+    await report(d, { event: 'migrated', worker: OLD2, undo: true }, 'host-b');
+    expect(d.migrations!.get(OLD2)!.state).toBe('undone');
+    // Undone, its host still starting the old worker again: open until it acknowledges.
+    expect(await held(retire(d, 'default-w2'))).toMatchObject({ reason: 'migration_open' });
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    expect(await held(retire(d, 'default-w2'))).toMatchObject({
+      code: 'build_in_use',
+      reason: 'migration_not_done',
+      message: expect.stringMatching(/migration is undone: migrate it again/),
+    });
+  });
+
+  it('the imported `default` build: refused while its migration is open; once done, retired, and `default@<it>` names where it went', async () => {
+    const { d, w0, w1 } = await world();
+    const old = importedBuildId(OLD);
+    await start(d, { worker: OLD });
+    expect(await held(retireBuild(d, 'default', old))).toMatchObject({
+      code: 'build_in_use',
+      reason: 'migration_open',
+    });
+    await report(d, { event: 'migrated', worker: OLD, keys: [] });
+    await report(d, { event: 'migrate_ack', worker: OLD });
+    expect((await retireBuild(d, 'default', old)).status).toBe(200);
+    // The default tag moved off it (#909) to a replica, so a bare `default` spreads.
+    const r = await create(d);
+    expect([w0, w1]).toContain((await rec(d, (r.body as Body).id))!.worker);
+    await expect(create(d, `default@${old}`)).rejects.toMatchObject({
+      code: 'template_retired',
+      message: expect.stringMatching(/its worker was migrated to template 'default'/),
+    });
+  });
+
+  it('a declared worker whose build is retired is not migrated: the start is refused `retired`', async () => {
+    const { d } = await world();
+    // Never migrated and serving nothing: retired as before plan 5.
+    expect((await retire(d, 'default-w2')).status).toBe(200);
+    expect(await refusal(start(d, { worker: OLD2 }))).toBe('retired');
+  });
+
+  it("an undo waits on the retire's template lock and checks the old build again under it", async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [] }, 'host-b');
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    // A retire holding the lock between its check and its write: the undo's first look finds the
+    // build registered, then the write lands while the undo waits for the lock.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const inside = new Promise<void>((r) => (locked = r));
+    const retiring = templateUseLock(d.templates!).run('default-w2', async () => {
+      locked();
+      await held;
+    });
+    await inside;
+    const get = d.templates!.get.bind(d.templates!);
+    let looked!: () => void;
+    const firstLook = new Promise<void>((r) => (looked = r));
+    vi.spyOn(d.templates!, 'get').mockImplementation(async (id) => {
+      const doc = await get(id);
+      if (id === 'default-w2') looked();
+      return doc;
+    });
+    const undoing = undo(d, OLD2).then(
+      () => 'undone',
+      (e: Body) => String(e.extra?.reason),
+    );
+    await firstLook;
+    await d.templates!.update!('default-w2', async (c) => ({
+      ...c!,
+      builds: c!.builds.map((b) => ({ ...b, status: 'retired' as const })),
+    }));
+    release();
+    await retiring;
+    expect(await undoing).toBe('retired');
+    expect(d.migrations!.get(OLD2)!.state).toBe('done');
+  });
+
+  it("an open migration's target is not retired under it", async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD });
+    expect(await held(retireBuild(d, 'default', H0))).toMatchObject({
+      code: 'build_in_use',
+      reason: 'migration_open',
+      message: expect.stringMatching(/is the target of sbx_default's migration \(draining\)/),
+    });
+    // Another replica, no migration's target, is retired as before.
+    expect((await retireBuild(d, 'default', H1)).status).toBe(200);
+  });
+
+  it('a live sandbox still on the old worker refuses the retire, its migration done or not', async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD2 });
+    await report(d, { event: 'migrated', worker: OLD2, keys: [] }, 'host-b');
+    await report(d, { event: 'migrate_ack', worker: OLD2 }, 'host-b');
+    // One the rewrite never saw (written behind its back): it names the old build still.
+    await stored(d, { worker: OLD2, template: 'default-w2', buildId: importedBuildId(OLD2) });
+    expect(await held(retire(d, 'default-w2'))).toMatchObject({
+      code: 'build_in_use',
+      message: expect.stringMatching(/still serves a live sandbox/),
+    });
   });
 });

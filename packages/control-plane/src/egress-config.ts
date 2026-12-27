@@ -64,7 +64,9 @@ export function egressConfigFromEnv(
   if (!Array.isArray(parsed) || parsed.length === 0) {
     throw new Error('SH_EGRESS_HOSTS must list at least one host');
   }
-  const known = new Set(templates.map((t) => t.worker));
+  const known = new Set(templates.filter((t) => !t.retired).map((t) => t.worker));
+  // A retired template's worker (plan 5 Task 12): its static token is revoked, so no host serves it.
+  const retired = new Set(templates.filter((t) => t.retired).map((t) => t.worker));
   const templateHosts = new Set(opts.templateHosts ?? []);
   const ids = new Set<string>();
   const claimed = new Set<string>();
@@ -85,6 +87,9 @@ export function egressConfigFromEnv(
       throw new Error(`${where}: workers must be a non-empty list of strings`);
     }
     for (const w of o.workers as string[]) {
+      if (retired.has(w)) {
+        throw new Error(`${where}: worker '${w}' is a retired template's: drop it`);
+      }
       if (!known.has(w)) {
         throw new Error(`${where}: worker '${w}' is not a SH_SANDBOX_TEMPLATES worker`);
       }

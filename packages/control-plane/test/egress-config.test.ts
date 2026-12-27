@@ -147,6 +147,26 @@ describe('egressConfigFromEnv (SBX0.2b)', () => {
     ).toThrow(/not a SH_SANDBOX_TEMPLATES worker/);
   });
 
+  it("refuses a retired template's worker: its token is revoked, so no host serves it (plan 5 Task 12)", () => {
+    const withRetired = [
+      ...templates,
+      {
+        id: 'default-w2',
+        worker: 'sbx_default_w2',
+        description: '',
+        tools: [],
+        retired: true as const,
+      },
+    ];
+    expect(() =>
+      egressConfigFromEnv(
+        { ...on, SH_EGRESS_HOSTS: '[{"id":"kvm","workers":["sbx_default","sbx_default_w2"]}]' },
+        withRetired,
+      ),
+    ).toThrow("SH_EGRESS_HOSTS[0]: worker 'sbx_default_w2' is a retired template's: drop it");
+    expect(egressConfigFromEnv(on, withRetired)?.hosts[0]!.workers).toEqual(['sbx_default']);
+  });
+
   it('maps a host id to its token variable', () =>
     expect(egressTokenEnvName('kvm-1')).toBe('SH_EGRESS_TOKEN_KVM_1'));
 });

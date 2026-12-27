@@ -183,6 +183,32 @@ describe('FileTemplateCatalog: the env list imported once (§3.1)', () => {
     expect((await prov.chain('template/default')).length).toBe(1);
   });
 
+  it('counts a retired entry as declared: no warning for a template retired after its migration; a fresh import keeps it retired (plan 5 Task 12)', async () => {
+    const dir = freshDir();
+    const prov = new ProvenanceStore({ dir });
+    await new FileTemplateCatalog({ dir, declared: DECLARED, provenance: prov }).list();
+    const warnings: string[] = [];
+    const retired = [DECLARED[0]!, { ...DECLARED[1]!, retired: true as const }];
+    await new FileTemplateCatalog({
+      dir,
+      declared: retired,
+      provenance: prov,
+      warn: (m) => warnings.push(m),
+    }).list();
+    expect(warnings).toEqual([]);
+    // An empty catalog given the list: the retired entry is imported retired, never served.
+    const fresh = freshDir();
+    const docs = await new FileTemplateCatalog({
+      dir: fresh,
+      declared: retired,
+      provenance: new ProvenanceStore({ dir: fresh }),
+    }).list();
+    expect(docs.map((d) => [d.id, d.builds.map((b) => b.status)])).toEqual([
+      ['default', ['registered']],
+      ['django-django-11133', ['retired']],
+    ]);
+  });
+
   it('resumes an import a crash cut short: the missing templates, no second create record', async () => {
     const dir = freshDir();
     const prov = new ProvenanceStore({ dir });

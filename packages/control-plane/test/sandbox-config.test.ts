@@ -374,6 +374,40 @@ describe('the sandbox profile config (SBX0 §4.1, §5)', () => {
     ).toThrow(/tools must not list a tool twice/);
   });
 
+  it('keeps a declared entry marked `retired: true` with the template store, and refuses it without (plan 5 Task 12)', () => {
+    const list = JSON.stringify([
+      { id: 'default', worker: 'sbx_default', description: '', tools: [] },
+      { id: 'default-w2', worker: 'sbx_default_w2', description: '', tools: [], retired: true },
+    ]);
+    // Kept, marked: the catalog's "differs" check counts it, and its worker stays a declared one.
+    expect(parseTemplates(list, { store: true }).map((t) => [t.id, t.retired ?? false])).toEqual([
+      ['default', false],
+      ['default-w2', true],
+    ]);
+    // `false` is the same as absent; anything but a boolean is refused.
+    expect(
+      parseTemplates(
+        JSON.stringify([{ id: 'a', worker: 'w', description: '', tools: [], retired: false }]),
+      )[0],
+    ).not.toHaveProperty('retired');
+    expect(() =>
+      parseTemplates(
+        JSON.stringify([{ id: 'a', worker: 'w', description: '', tools: [], retired: 'yes' }]),
+        { store: true },
+      ),
+    ).toThrow(/retired must be true or false/);
+    // Without the store the env list is the catalog: a retired entry would be served.
+    expect(() => parseTemplates(list)).toThrow(/retired.*needs the template store/);
+    expect(() => configFromEnv(env({ SH_SANDBOX_TEMPLATES: list }))).toThrow(
+      /needs the template store \(SH_PROVENANCE_DIR\)/,
+    );
+    const dir = mkdtempSync(join(tmpdir(), 'cp-retired-'));
+    const c = configFromEnv(env({ SH_SANDBOX_TEMPLATES: list, SH_PROVENANCE_DIR: dir }));
+    expect(c.sandbox!.templates.find((t) => t.id === 'default-w2')?.retired).toBe(true);
+    // Both reach the config: the catalog, not the env list, says what is served.
+    expect(c.sandbox!.templates).toHaveLength(2);
+  });
+
   it('refuses an allow-list entry that is not a github:<numeric id> subject, without echoing it', () => {
     // The control plane mints `github:<id>`; a login-form or typo'd entry would never match.
     for (const v of ['octocat', 'github:octocat', 'gitlab:12', 'github:12x']) {

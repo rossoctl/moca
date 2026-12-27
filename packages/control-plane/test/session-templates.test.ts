@@ -181,4 +181,18 @@ describe('the exchange and the views', () => {
     const d = makeDeps();
     expect((await HANDLERS.getDiscovery!(ctx({}), d)).body).not.toHaveProperty('sandboxTemplates');
   });
+  it('discovery leaves out a retired entry (plan 5 Task 12): it is kept for the catalog, not offered', async () => {
+    const t = makeDeps({
+      config: {
+        sessionTemplates: [
+          ...TEMPLATES,
+          { id: 'default-w2', worker: 'sbx_default_w2', description: '', tools: [], retired: true },
+        ],
+      },
+    });
+    const res = await HANDLERS.getDiscovery!(ctx({}), t);
+    expect(
+      (res.body as { sandboxTemplates: { id: string }[] }).sandboxTemplates.map((x) => x.id),
+    ).toEqual(['django-django-11133', 'py312']);
+  });
 });

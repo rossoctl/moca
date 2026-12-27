@@ -251,7 +251,8 @@ export function docFromDeclared(
     builds: [
       {
         buildId,
-        status: 'registered',
+        // Retired after its worker's migration (plan 5 Task 12): imported as it ended, never served.
+        status: t.retired ? 'retired' : 'registered',
         profile: 'imported',
         worker: t.worker,
         spec: { tools: [...t.tools] },

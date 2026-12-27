@@ -2060,8 +2060,8 @@ components:
         host), `target_not_held`, `relay_unchecked` (no relay of this release epoch-checked an
         attach of the target since its record was made or moved), `draining` (its host drains,
         or the target is being moved), `host_busy` (another migration of its host is open),
-        `open` (this one is), `done` (it is migrated: undo it first). The undo: `not_done`, and
-        `stale`. An agent's `migrated`: `stale` (the target's record moved since the migration
+        `open` (this one is), `done` (it is migrated: undo it first). The undo: `not_done`,
+        `stale`, and `retired` (its old build is retired: the point of no return). An agent's `migrated`: `stale` (the target's record moved since the migration
         began: move the files back), `host_silent`, `not_open` (not in the state the report is
         for), `superseded` (a report of an attempt the migration no longer is: do nothing for
         it), `migrate_failed`'s and the cancel's `moved` (the records are already being
@@ -2086,6 +2086,7 @@ components:
           open,
           done,
           not_done,
+          retired,
           stale,
           not_open,
           moved,
@@ -4518,7 +4519,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a live sandbox runs on the build, or an active session is pinned to it'
+          description: |
+            `build_in_use`: a live sandbox runs on the build, or an active session is pinned to it;
+            or (1.68.0) a declared worker's migration still works on it, with `reason`:
+            `migration_open` (its worker's migration is open or not yet acknowledged by its host, or
+            it is an open migration's target) or `migration_not_done` (its worker's migration
+            failed or was undone: migrate it again first)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4669,7 +4675,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a live sandbox runs on the build, or an active session is pinned to it'
+          description: |
+            `build_in_use`: a live sandbox runs on the build, or an active session is pinned to it;
+            or (1.68.0) a declared worker's migration still works on it, with `reason`:
+            `migration_open` (its worker's migration is open or not yet acknowledged by its host, or
+            it is an open migration's target) or `migration_not_done` (its worker's migration
+            failed or was undone: migrate it again first)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4776,7 +4787,10 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a live sandbox runs on one of its builds, or an active session is pinned to one'
+          description: |
+            `build_in_use`: a live sandbox runs on one of its builds, or an active session is
+            pinned to one; or (1.68.0) a declared worker's migration still works on one, with
+            `reason` `migration_open` or `migration_not_done`, as for one build
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5582,8 +5596,9 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            `migration_refused`, with `reason`: `not_done`, `stale` (the target's record names
-            another host), or a host check (`host_silent`, `agent_too_old`, `not_shared`,
+            `migration_refused`, with `reason`: `not_done`, `retired` (the old build is retired:
+            past the point of no return), `stale` (the target's record names another host), or a
+            host check (`host_silent`, `agent_too_old`, `not_shared`,
             `draining`, `host_busy`), or `worker_tokens_off`
           content:
             application/json:

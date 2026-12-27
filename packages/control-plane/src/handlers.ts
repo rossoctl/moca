@@ -1104,11 +1104,14 @@ export const HANDLERS: Record<string, Handler> = {
         // The seed is the harness's business: clients see what they choose between.
         ...(deps.config.sessionTemplates
           ? {
-              sandboxTemplates: deps.config.sessionTemplates.map((t) => ({
-                id: t.id,
-                description: t.description,
-                tools: t.tools,
-              })),
+              // A retired entry (plan 5 Task 12) is kept for the catalog, not offered.
+              sandboxTemplates: deps.config.sessionTemplates
+                .filter((t) => !t.retired)
+                .map((t) => ({
+                  id: t.id,
+                  description: t.description,
+                  tools: t.tools,
+                })),
             }
           : {}),
         version: deps.config.version ?? null,

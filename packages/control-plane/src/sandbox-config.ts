@@ -23,6 +23,14 @@ export interface SandboxTemplate {
    * by the harness profile, whose harness runs it once per workspace; SBX0 clients run it themselves.
    */
   seed?: string;
+  /**
+   * A declared template whose worker was migrated to a store build and retired (host failover
+   * plan 5, Task 12; D9 step 7): kept in the list, so the template catalog's "differs" check
+   * counts it and its worker stays a declared one (never given a worker token), but its worker has
+   * no static relay token and no egress host. Only with the template store (SH_PROVENANCE_DIR):
+   * without it the env list is the catalog, and a retired entry would be served.
+   */
+  retired?: true;
 }
 
 export interface SandboxConfig {
@@ -155,7 +163,10 @@ function modesAllowedFromEnv(env: NodeJS.ProcessEnv): ReadonlySet<SandboxModeNam
   return new Set(names);
 }
 
-export function parseTemplates(raw: string | undefined): SandboxTemplate[] {
+export function parseTemplates(
+  raw: string | undefined,
+  opts: { store?: boolean } = {},
+): SandboxTemplate[] {
   if (!raw) {
     throw new Error(
       'SH_SANDBOX_TEMPLATES is required: a JSON list of {id, worker, description, tools}',
@@ -192,6 +203,14 @@ export function parseTemplates(raw: string | undefined): SandboxTemplate[] {
     if (o.seed !== undefined && typeof o.seed !== 'string') {
       throw new Error(`${where}: seed must be a string`);
     }
+    if (o.retired !== undefined && typeof o.retired !== 'boolean') {
+      throw new Error(`${where}: retired must be true or false`);
+    }
+    if (o.retired === true && opts.store !== true) {
+      throw new Error(
+        `${where}: retired needs the template store (SH_PROVENANCE_DIR): without it this list is the catalog`,
+      );
+    }
     if (seen.has(o.id)) throw new Error(`${where}: template id '${o.id}' is listed twice`);
     seen.add(o.id);
     return {
@@ -200,6 +219,7 @@ export function parseTemplates(raw: string | undefined): SandboxTemplate[] {
       description: o.description,
       tools: o.tools as string[],
       ...(typeof o.seed === 'string' && o.seed.trim() !== '' ? { seed: o.seed } : {}),
+      ...(o.retired === true ? { retired: true as const } : {}),
     };
   });
 }
@@ -211,7 +231,7 @@ export function parseTemplates(raw: string | undefined): SandboxTemplate[] {
  */
 export function sessionTemplatesFromEnv(env: NodeJS.ProcessEnv): SandboxTemplate[] | null {
   const raw = env.SH_SANDBOX_TEMPLATES?.trim();
-  return raw ? parseTemplates(raw) : null;
+  return raw ? parseTemplates(raw, { store: !!env.SH_PROVENANCE_DIR }) : null;
 }
 
 export function sandboxConfigFromEnv(
@@ -286,7 +306,7 @@ export function sandboxConfigFromEnv(
       'SH_GATE_RECORD_SCHEMA must be a schema string such as moca-gate-record/1 (no spaces)',
     );
   }
-  const templates = parseTemplates(env.SH_SANDBOX_TEMPLATES);
+  const templates = parseTemplates(env.SH_SANDBOX_TEMPLATES, { store: !!env.SH_PROVENANCE_DIR });
   const egress = egressConfigFromEnv(env, templates, opts);
   return {
     templates,

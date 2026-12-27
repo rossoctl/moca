@@ -84,7 +84,7 @@ import {
   isoOfMs,
   type FailoverState,
 } from './failover.js';
-import { migratingError } from './migrations.js';
+import { isOpen, migratingError } from './migrations.js';
 import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
@@ -1166,6 +1166,16 @@ export async function resolveForUse(
       (!b && d.builds.length > 0 && d.builds.every((x) => x.status === 'retired')))
   ) {
     const tag = 'build' in r ? undefined : (r.tag ?? 'default');
+    // A declared build retired after its worker's migration (plan 5 Task 12, ruling 2's fold):
+    // the answer says where its sandboxes went, so a user of `default-w2` learns to use `default`.
+    const moved = b ? deps.migrations?.doneFrom(b.buildId) : undefined;
+    if (moved) {
+      const whole = d.builds.every((x) => x.status === 'retired');
+      throw new CpError(
+        'template_retired',
+        `template '${d.id}'${whole ? '' : ` build ${b!.buildId}`} is retired: its worker was migrated to template '${moved.to.template}'; create with '${moved.to.template}'`,
+      );
+    }
     throw new CpError(
       'template_retired',
       b && tag !== undefined
@@ -2290,7 +2300,7 @@ const deploymentRun = (id: string) =>
  * Process-local, as the activation lock is.
  */
 const TEMPLATE_USE_LOCKS = new WeakMap<TemplateCatalog, SubjectQueue>();
-function templateUseLock(cat: TemplateCatalog): SubjectQueue {
+export function templateUseLock(cat: TemplateCatalog): SubjectQueue {
   let q = TEMPLATE_USE_LOCKS.get(cat);
   if (!q) TEMPLATE_USE_LOCKS.set(cat, (q = new SubjectQueue()));
   return q;
@@ -2694,6 +2704,39 @@ async function buildsInUse(
   return out;
 }
 
+/**
+ * Refuses (`409 build_in_use`) to end a build a declared worker's migration still works on (host
+ * failover plan 5, Task 12; D9 step 7 is the point of no return, D10): its old build until the
+ * migration is `done` and the agent acknowledged it (an undo is possible until then, and the agent
+ * may still be rolling its files forward), reason `migration_open`; or that has a failed or undone
+ * migration, whose sandboxes are back on the old worker, reason `migration_not_done`; and a target
+ * while a migration into it (or its undo) is open or awaits its acknowledgement, `migration_open`.
+ */
+function migrationHold(deps: CpDeps, b: TemplateBuild): void {
+  for (const m of deps.migrations?.all() ?? []) {
+    const unacked = (m.state === 'done' || m.state === 'undone') && m.acked !== m.attempt;
+    if (m.from.buildId === b.buildId) {
+      if (m.state === 'done' && !unacked) continue;
+      const open = isOpen(m) || unacked;
+      throw new CpError(
+        'build_in_use',
+        open
+          ? `build ${b.buildId}'s worker ${m.worker} is being migrated (${m.state}${unacked ? ', not yet acknowledged by its host' : ''}): finish it, then retire`
+          : `build ${b.buildId}'s worker ${m.worker}'s migration is ${m.state}: migrate it again (POST /v1/admin/migrations), then retire`,
+        undefined,
+        { reason: open ? 'migration_open' : 'migration_not_done' },
+      );
+    }
+    if (m.to.buildId === b.buildId && (isOpen(m) || unacked))
+      throw new CpError(
+        'build_in_use',
+        `build ${b.buildId} is the target of ${m.worker}'s migration (${m.state}): finish it, then retire`,
+        undefined,
+        { reason: 'migration_open' },
+      );
+  }
+}
+
 /** One build a retire answered for (openapi RetiredBuild). */
 interface RetiredBuild {
   build: string;
@@ -2800,6 +2843,10 @@ async function retireBuilds(
             'invalid_request',
             'only a registered build is rejected after the fact',
           );
+        // A build a migration still works on (plan 5 Task 12): read from memory here, under the
+        // template's use lock, which a migration's start and undo take for their own check of the
+        // old build (migration-handlers.ts oldBuildLive), so neither lands between this and the write.
+        for (const x of targets) if (!ended(x)) migrationHold(deps, x);
         const busy = targets.find((x) => !ended(x) && inUse.has(x.buildId));
         if (busy)
           throw new CpError(

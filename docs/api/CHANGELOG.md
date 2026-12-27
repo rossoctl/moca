@@ -95,6 +95,17 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   attempt (for up to two hours).
   The sessions a migration repins are fixed once as its `sessions`: of the same template, those
   whose key moved; for a fold, every session of the old template. The undo reverses that set.
+- Retiring a migrated declared worker (plan 5 Task 12). A retire of a build (or of a template)
+  is refused `409 build_in_use` with `reason: migration_open` while its worker's migration is
+  open or its `done` not yet acknowledged by the host, or while the build is an open migration's
+  target, and with `reason: migration_not_done` when its worker's migration failed or was undone.
+  Once the old build is retired an undo is refused `409 migration_refused` `reason: retired`, the
+  point of no return. A create that names a build retired after its worker's migration (a folded
+  `default-w2`, or `default@<old build>`) is `410 template_retired` naming the template the
+  worker moved to. `SH_SANDBOX_TEMPLATES` entries may carry `retired: true` with the template
+  store (`SH_PROVENANCE_DIR`); without it, and as a worker of `SH_EGRESS_HOSTS`, such an entry
+  refuses the start; it is imported retired into an empty catalog, and left out of discovery's
+  `sandboxTemplates`.
 
 ## 1.67.0
 

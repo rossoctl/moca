@@ -17,6 +17,7 @@ import {
   type MigrationStore,
 } from './migrations.js';
 import { buildByRef, type TemplateBuild, type TemplateDoc } from './template-catalog.js';
+import { templateUseLock } from './sandbox-handlers.js';
 import type { TokenClaims } from './token.js';
 
 /**
@@ -59,6 +60,8 @@ export const MIGRATION_REFUSALS = [
   'done',
   // The undo.
   'not_done',
+  // Its old build retired (plan 5 Task 12): past the point of no return.
+  'retired',
   // The agent's reports.
   'stale',
   'not_open',
@@ -205,6 +208,41 @@ function defaultTarget(
   return undefined;
 }
 
+/**
+ * Refuses `retired` unless the old, declared build is still registered: once it is retired (D9 step
+ * 7, plan 5 Task 12) it serves nothing again, so neither a migration from it nor an undo back to it
+ * is started. The point of no return; the way back after it is a forward fix (D10).
+ */
+async function oldBuildLive(
+  deps: CpDeps,
+  from: { template: string; buildId: string },
+  worker: string,
+): Promise<void> {
+  const doc = await deps.templates!.get(from.template);
+  const b = doc?.builds.find((x) => x.buildId === from.buildId);
+  if (b?.status !== 'registered')
+    refuse(
+      'retired',
+      `${worker}'s build ${from.buildId} is ${b ? b.status : 'gone'}: past the point of no return (the build retired), the way back is a forward fix`,
+    );
+}
+
+/**
+ * `op` (a start's or an undo's change) under the old template's use lock, its build checked live
+ * again there (oldBuildLive): a retire holds that lock from its migration check to its write.
+ */
+function underOldBuild<T>(
+  deps: CpDeps,
+  from: { template: string; buildId: string },
+  worker: string,
+  op: () => Promise<T>,
+): Promise<T> {
+  return templateUseLock(deps.templates!).run(from.template, async () => {
+    await oldBuildLive(deps, from, worker);
+    return op();
+  });
+}
+
 /** The registered build `ref` names in any template, with its template. */
 function registeredBuild(
   docs: readonly TemplateDoc[],
@@ -291,6 +329,7 @@ async function startMigration(
   const from = declaredBuild(docs, worker);
   if (!from)
     refuse('not_declared', `${worker} is no declared template's worker: only those are migrated`);
+  await oldBuildLive(deps, { template: from!.doc.id, buildId: from!.b.buildId }, worker);
   const before = s.get(worker);
   if (before && isOpen(before))
     refuse('open', `${worker}'s migration is already open (${before.state})`);
@@ -342,17 +381,19 @@ async function startMigration(
     // A failed or undone migration replaced: the next attempt (review S4).
     attempt: (before?.attempt ?? 0) + 1,
   };
-  const { record, migration } = await s.change(
-    worker,
-    (cur) => {
-      // Again under the store's lock: a start that landed meanwhile is not replaced.
-      if (cur && (isOpen(cur) || cur.state === 'done'))
-        refuse(cur.state === 'done' ? 'done' : 'open', `${worker}'s migration is ${cur.state}`);
-      if (s.all().some((x) => x.host === host && x.worker !== worker && isOpen(x)))
-        refuse('host_busy', `host ${host} already migrates another worker`);
-      return { ...m, attempt: (cur?.attempt ?? 0) + 1 };
-    },
-    p.sub,
+  const { record, migration } = await underOldBuild(deps, m.from, worker, () =>
+    s.change(
+      worker,
+      (cur) => {
+        // Again under the store's lock: a start that landed meanwhile is not replaced.
+        if (cur && (isOpen(cur) || cur.state === 'done'))
+          refuse(cur.state === 'done' ? 'done' : 'open', `${worker}'s migration is ${cur.state}`);
+        if (s.all().some((x) => x.host === host && x.worker !== worker && isOpen(x)))
+          refuse('host_busy', `host ${host} already migrates another worker`);
+        return { ...m, attempt: (cur?.attempt ?? 0) + 1 };
+      },
+      p.sub,
+    ),
   );
   // The host's held wanted read answers now, with the `migrate` entry.
   deps.wantedWake?.fire();
@@ -385,6 +426,7 @@ async function undoMigration(
   if (!m) throw new CpError('not_found', `no migration of ${worker}`);
   if (m.state !== 'done')
     refuse('not_done', `${worker}'s migration is ${m.state}: only a done one is undone`);
+  await oldBuildLive(deps, m.from, worker);
   if (deps.config.workerTokens !== true || !deps.buildOwners)
     refuse('worker_tokens_off', 'a migration needs worker tokens (SH_WORKER_TOKENS=1)');
   hostChecks(deps, s, m.host, worker);
@@ -395,21 +437,25 @@ async function undoMigration(
       `build ${m.to.buildId}'s ownership record names ${o ? o.host : 'no host'}, not ${m.host}: its keys are no longer there to move back`,
     );
   const nowS = seconds(deps);
-  const { record, migration } = await s.change(
-    worker,
-    (cur) => {
-      if (cur?.state !== 'done') refuse('not_done', `${worker}'s migration is ${cur?.state}`);
-      const { reason: _r, drainedAt: _d, movedBack: _b, undoEnded: _e, ...rest } = cur;
-      return {
-        ...rest,
-        state: 'undoing',
-        since: nowS,
-        by: p.sub,
-        to: { ...cur.to, ownerEpoch: o!.epoch },
-        attempt: cur.attempt + 1,
-      };
-    },
-    p.sub,
+  // Under the old template's use lock, checked again: a retire of the old build holds it from its
+  // check to its write (plan 5 Task 12), so an undo never starts on a build retired meanwhile.
+  const { record, migration } = await underOldBuild(deps, m.from, worker, () =>
+    s.change(
+      worker,
+      (cur) => {
+        if (cur?.state !== 'done') refuse('not_done', `${worker}'s migration is ${cur?.state}`);
+        const { reason: _r, drainedAt: _d, movedBack: _b, undoEnded: _e, ...rest } = cur;
+        return {
+          ...rest,
+          state: 'undoing',
+          since: nowS,
+          by: p.sub,
+          to: { ...cur.to, ownerEpoch: o!.epoch },
+          attempt: cur.attempt + 1,
+        };
+      },
+      p.sub,
+    ),
   );
   deps.wantedWake?.fire();
   await auditBestEffort(deps, 'undoMigration', worker, {
