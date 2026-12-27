@@ -502,6 +502,13 @@ async function undoMigration(
   if (deps.config.workerTokens !== true || !deps.buildOwners)
     refuse('worker_tokens_off', 'a migration needs worker tokens (SH_WORKER_TOKENS=1)');
   hostChecks(deps, s, m.host, worker);
+  // A move of the target asked meanwhile (a done migration's target takes moves): its drain and
+  // the undo's would both drain one worker (final review Minor 2). Cancel the move first.
+  if (deps.hosts!.move(m.to.buildId))
+    refuse(
+      'draining',
+      `build ${m.to.buildId} is being moved to another host: cancel the move first`,
+    );
   await targetMarks(deps, m);
   const o = await ownerOf(deps, m.to.buildId);
   if (!o || o.host !== m.host)

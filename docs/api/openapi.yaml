@@ -5618,9 +5618,11 @@ paths:
         '409':
           description: |
             `migration_refused`, with `reason`: `not_done`, `retired` (the old build is retired:
-            past the point of no return), `stale` (the target's record names another host), or a
-            host check (`host_silent`, `agent_too_old`, `not_shared`,
-            `draining`, `host_busy`), or `worker_tokens_off`
+            past the point of no return), `stale` (the target's record names another host),
+            `target_too_old` (the target's worker is not attached, or does not advertise
+            `sbx:moved-marks-v1`), `draining` (a move of the target is asked: cancel it first), or
+            a host check (`host_silent`, `agent_too_old`, `not_shared`, `draining`, `host_busy`),
+            or `worker_tokens_off`
           content:
             application/json:
               schema:

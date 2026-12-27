@@ -1750,8 +1750,8 @@ sandboxes answer `503` for its drain's grace and the move.
    empty workspace after an undo, so the control plane refuses an undo onto a replica whose worker
    does not say it (`target_too_old`). A reinstall with `SBX_SHARED` set is refused (below), and
    the old worker must keep its own, unshared root for the move.
-3. **This release's host bundle on every host** (its agent says `limits.migrate`, and installs
-   `sbx-migrate-workspaces.sh`), **then this release's control plane** (the relay does not
+3. **This release's host bundle on every host** (it installs `sbx-migrate-workspaces.sh`, and its
+   agent says `limits.migrate` only while that script is there), **then this release's control plane** (the relay does not
    change). A control plane upgraded first refuses each migration `agent_too_old`; an agent upgraded
    first is never asked to migrate.
 4. **The replica set built, copied and staged**, N = the number of old workers, each replica on
@@ -1820,7 +1820,8 @@ through the maintenance drain before any key leaves it.
 2. **The agent drains the old worker** over its control socket (commands in flight get the grace;
    each lease ends `host_drained` after its syncs), stops and disables it, and checks the stop as a
    drain's: inactive, a clean exit, empty cgroups.
-3. **In its `--once` run** (a copy can outlast the wanted unit's 5 minutes), it checks the stop
+3. **In its `--once` run** (a copy can outlast the wanted unit's 5 minutes; before that run's
+   builds, so no build holds the migration's 503), it checks the stop
    again, the prechecks and the shared root's gate, lists the old root's keys, and moves each
    workspace and its `.lease-state/<key>.json` into the replica's shared root: a rename on one
    mount, else a copy verified by every entry's size, mode, mtime and sha256 before the source is
@@ -1861,7 +1862,11 @@ mount takes the old workers' files away too, and they need a restart after the r
 
 **A combined-profile session on a migrating worker waits too:** its interactive turns get the 503
 with its Retry-After, and a queued turn's claim is handed back without spending an attempt, for up
-to 2 hours. A queued turn resumes up to about 90 s after the migration ends.
+to 2 hours. A queued turn resumes up to about 90 s after the migration ends. The hold is wider than
+the migrating worker's own sessions: the control plane does not know which worker a session lives
+on, so while a worker of template `default` migrates, every `default` session not pinned to a
+manifest-hash build waits (one pinned to the migrating worker's `imported:` build, or with no
+build), those on the replicas included. It is a short wait, and it fails safe.
 
 ### Failed migrations
 
@@ -1931,7 +1936,10 @@ The control plane answers the 503 for the replica's sandboxes; the agent drains 
 worker, moves exactly the keys the migration moved back to the old root, and on the control
 plane's answer starts the old unit again; the records it rewrote are rewritten back, and the
 sessions it repinned are pinned back, their affinity with them. Sandboxes
-created on the replica since stay there. A key leaves the replica's root only while the
+created on the replica since stay there. The undo is refused `target_too_old` unless the
+replica's worker is attached and runs this release's binary (see
+[Before you start](#before-you-start), item 2), and `draining` while a move of the replica is asked
+(cancel the move first). A key leaves the replica's root only while the
 replica's ownership record names the undo's host at the epoch the undo began with: if a crash
 takeover moved the replica to another host meanwhile, that host's worker serves the root, so the
 agent moves nothing more, and the undo ends `stale` with the keys where the records point. An undo
@@ -1946,8 +1954,13 @@ its files are reported moved.
   each replica (`mocactl sbx templates retire default --build <replica>`). A set made after the
   tagged build stays staged, so running, until it is retired. A replica still serving a sandbox
   made on it since is refused (`build_in_use`) until that sandbox ends.
-- **A control-plane rollback** to the plan 4c image is safe with no migration open. With one open,
-  finish or undo it first: an older control plane neither answers its 503 nor rewrites records.
+- **A control-plane rollback** to the plan 4c image is safe only once every migration is done and
+  acknowledged, the flip made, and the per-host templates retired; otherwise undo the migrations
+  first. A plan 4c control plane neither answers the `migrating` 503 nor rewrites records, nor
+  sends a done migration's old build to the replica set: a bare `default` before the flip, or
+  `default-w2`, would resolve to the stopped, disabled old worker, and creates would make
+  sandboxes nothing serves. An agent whose `migrated` it then refuses (`400`) rolls back files the
+  records may already follow.
 - **After an undo, the replica's root keeps a `.moved-<key>` mark** for each key it gave back (the
   time, in seconds). Its worker refuses an Exec or a lease-mode change for that key, retryably
   (`worker_stopping: workspace moved: ...`), for 3720 s (a token's longest life,

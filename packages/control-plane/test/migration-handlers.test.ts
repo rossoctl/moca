@@ -1281,6 +1281,22 @@ describe('more of the undo and the target (review S6)', () => {
     expect(src).toContain(`const CapabilityMovedMarksV1 = "${MOVED_MARKS_CAPABILITY}"`);
   });
 
+  it('draining: an undo while a move of its target is asked (final review Minor 2)', async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: ['sbx-k1'] });
+    d.hosts!.setMove(H0, {
+      graceSeconds: 60,
+      host: 'host-a',
+      epoch: 0,
+      by: admin.sub,
+      since: NOW_S,
+    });
+    expect(await refusal(undo(d))).toBe('draining');
+    d.hosts!.setMove(H0, undefined);
+    expect(((await undo(d)).body as Body).migration.state).toBe('undoing');
+  });
+
   it("an undo's entry carries the target's ownership record now: another host's after a takeover (the agent then moves no key out, and the report is stale); absent when unreadable (final review I3)", async () => {
     const { d, owners } = await world();
     await start(d, { worker: OLD });

@@ -115,6 +115,8 @@ case "$method $path" in
     [[ ! -f "$MOCK_STATE/mig-status-$ev" ]] || st="$(<"$MOCK_STATE/mig-status-$ev")"
     # wanted-next becomes the wanted answer at a `migrated` report (the control plane moved on meanwhile).
     [[ "$ev" != migrated || ! -f "$MOCK_STATE/wanted-next" ]] || mv -f "$MOCK_STATE/wanted-next" "$MOCK_STATE/wanted-answer"
+    # wanted-failed becomes it at a `migrate_failed` (the control plane ended the attempt: no entry).
+    [[ "$ev" != migrate_failed || ! -f "$MOCK_STATE/wanted-failed" ]] || mv -f "$MOCK_STATE/wanted-failed" "$MOCK_STATE/wanted-answer"
     [[ "$st" != 000 ]] || { echo 'curl: (28) Operation timed out' >&2; printf 000; exit 28; }
     if [[ -f "$MOCK_STATE/mig-answer-$ev" ]]; then cat "$MOCK_STATE/mig-answer-$ev" >"$outf"
     elif [[ -f "$MOCK_STATE/release-answer" ]]; then cat "$MOCK_STATE/release-answer" >"$outf"
@@ -4002,6 +4004,13 @@ mig_setup
 printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$MW"
 mwo || fail 'the migrate draining run failed'
 jq -e '.limits.migrate == true' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'the inventory does not say migrate true'
+# Without the move script, false (final review Minor 7): no control plane drains a worker it cannot move.
+: >"$TMP/state/worker-reports"; : >"$MOCK_LOG"
+env "${MENV[@]}" SBX_MIGRATE_SCRIPT="$TMP/no-such-script" bash "$A" --wanted-only >"$TMP/out" 2>&1 || fail 'the run with no move script failed'
+jq -e '.limits.migrate == false' "$TMP/state/POST_v1_hosts_host-1_inventory" >/dev/null || fail 'the inventory says migrate with no move script'
+mig_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$MW"
+mwo || fail 'the migrate draining run failed'
 grep -qxF -- "$MPOST" "$MOCK_LOG" || fail "the old worker was not asked to drain: $(grep unix-socket "$MOCK_LOG" || true)"
 grep -q "systemctl stop $MU" "$MOCK_LOG" && fail 'stopped an old worker still draining'
 [[ "$(mrep)" == '[]' && "$(mstate)" == asked ]] || fail "a draining old worker: $(mrep) $(mstate)"
@@ -4038,7 +4047,14 @@ mig_setup; rm -f "$OLDR/.lease-state/sbx-k2.json"; printf '%s' "$DRAINED" >"$TMP
 monce || fail 'the no-lease migration failed'
 grep -q "systemctl restart $MTU" "$MOCK_LOG" && fail 'restarted the target with no moved open lease'
 jq -e '.[-1].event == "migrated" and .[-1].openLeases == 0' <<<"$(mrep)" >/dev/null || fail "the no-lease migrated: $(mrep)"
-pass 'the --once run checks the stop again, moves every key and its state file (never a marker), reports migrated with the moved open leases and never restarts the target; done is acknowledged and the files stay'
+# The move runs before the run's builds (final review Minor 6): a build waits, not the migration.
+mig_setup; printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
+mwo || fail 'the drain before the build-order run failed'
+monce || fail 'the build-order run failed'
+(($(line_of "migrate-workspaces --budget") > 0 && $(line_of "migrate-workspaces --budget") < $(line_of "/v1/hosts/host-1/builds/claim"))) ||
+  fail 'the move did not run before the build claim'
+[[ "$(grep -c '^migrate-workspaces --budget' "$MOCK_LOG")" == 1 && "$(mevents)" == migrated ]] || fail "the move ran twice in one run: $(mrep)"
+pass 'the --once run checks the stop again, moves every key and its state file (never a marker), reports migrated with the moved open leases and never restarts the target; done is acknowledged and the files stay; the move runs before the builds'
 
 # 76. a /drain 404 (an older worker): migrate_failed worker_too_old, the unit untouched; a stop not
 #     clean at the --once check (a process left): nothing moves, migrate_failed, the old unit enabled
@@ -4228,6 +4244,9 @@ mig_adopted() { # the probes' state: attempt 1 moved both keys, its migrated sup
   [[ "$(cut -f1-3 "$TMP/srv/migrate/$MW.state")" == "2	0	-" ]] && in_new sbx-k1 && in_new sbx-k2 || fail "not taken over: $(cat "$TMP/srv/migrate/$MW.state")"
   rm -f "$TMP/state/mig-status-migrated" "$TMP/state/mig-answer-migrated"
 }
+fail_ends_entry() { # the control plane drops the entry at the migrate_failed, as it does
+  jq -n --arg t "$MTW" --arg h "$MTH" '{run: [{template: "default", buildId: $h, worker: $t}], stop: [], starting: []}' >"$TMP/state/wanted-failed"
+}
 back_then_start() { # back_then_start REASON: both keys back, --back before the old unit's start, then migrate_failed REASON, the files gone
   in_old sbx-k1 && in_old sbx-k2 && [[ -f "$OLDR/.lease-state/sbx-k2.json" ]] || fail "$1: the keys are not back: $(ls "$OLDR" "$NEWR")"
   local b st
@@ -4243,6 +4262,7 @@ mwo || fail 'the cancel run failed'
 grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a cancel of a taken-over attempt started the old unit with keys in the target root'
 grep -q '"event":"migrate_failed"' "$TMP/state/worker-reports" && fail 'a cancel of a taken-over attempt said migrate_failed before the keys were back'
 [[ "$(mstate)" == back ]] || fail "the cancel was not marked for the move back: $(mstate)"
+fail_ends_entry
 monce || fail 'the move back after the cancel failed'
 back_then_start entry_left
 # A precheck that fails at the taken-over attempt's move.
@@ -4250,6 +4270,7 @@ mig_adopted
 mwo || fail 'the taken-over drain run failed'
 [[ "$(mstate)" == stopped ]] || fail "the taken-over attempt did not reach stopped: $(mstate)"
 sed -i.bak 's/^SH_WORKSPACE_IDLE=216h$/SH_WORKSPACE_IDLE=24h/' "$TMP/workers/$MTW.env"
+fail_ends_entry
 monce || fail 'the idle_shorter run failed'
 back_then_start idle_shorter
 # A stop that is not clean at the taken-over attempt's move.
@@ -4261,6 +4282,7 @@ grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a process left: the old unit 
 grep -q -- '--back' "$MOCK_LOG" && fail 'a process left in the old cgroup: keys moved back while it may run'
 [[ "$(mstate)" == back ]] || fail "a process left: not marked for the move back: $(mstate)"
 echo 'populated 0' >"$SYS/sys/fs/cgroup/sbx.slice/sbx-$MW.slice/sbx-worker@$MW.service/cgroup.events"
+fail_ends_entry
 monce || fail 'the move back once the cgroup is empty failed'
 back_then_start cgroup_left
 # Its own drain finds a process left (the old unit already stopped by the earlier attempt).
@@ -4270,6 +4292,7 @@ mwo || fail 'the taken-over drain with a process left failed'
 grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'a drain with a process left started the old unit with keys in the target root'
 [[ "$(mstate)" == back && "$(mevents)" == '' ]] || fail "a drain with a process left: $(mstate) $(mrep)"
 echo 'populated 0' >"$SYS/sys/fs/cgroup/sbx.slice/sbx-$MW.slice/sbx-worker@$MW.service/cgroup.events"
+fail_ends_entry
 monce || fail 'the move back after the drain failed'
 back_then_start cgroup_left
 pass 'a taken-over attempt that ends before its own move (a cancel, a failed precheck, a stop not clean, its own drain failing) moves the earlier attempt'"'"'s keys back, then starts the old unit, then says migrate_failed'
@@ -4300,7 +4323,9 @@ grep -q -- '--back' "$MOCK_LOG" && fail 'keys left a root another host serves'
 in_new sbx-k1 && in_new sbx-k2 || fail 'owned elsewhere: a key moved'
 mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
 monce || fail 'the roll-forward after a refused undo failed'
-[[ "$(mstate)" == fwd_done ]] && in_new sbx-k1 && in_new sbx-k2 && ! grep -q '^migrate-workspaces' "$MOCK_LOG" || fail "the roll-forward with nothing back: $(mstate)"
+# Its file step runs before the run's activation (its state file was there), which acknowledges it.
+[[ "$(mevents)" == migrate_ack && ! -e "$TMP/srv/migrate/$MW.state" ]] && in_new sbx-k1 && in_new sbx-k2 && ! grep -q '^migrate-workspaces' "$MOCK_LOG" ||
+  fail "the roll-forward with nothing back: $(mstate) $(mrep)"
 # This host again, at another epoch (moved away and back since the undo began): stale too.
 undo_setup
 MIG_OWNER='{"host":"host-1","epoch":6}' mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
@@ -4323,7 +4348,7 @@ monce || fail 'the roll-forward after the takeover failed'
 grep -q "^migrate-workspaces --budget 1800 --journal $MJ $OLDR $NEWR sbx-k1\$" "$MOCK_LOG" || fail "the roll-forward did not put back only the marked key: $(grep migrate-workspaces "$MOCK_LOG")"
 in_new sbx-k1 && in_new sbx-k2 && [[ ! -e "$NEWR/.moved-sbx-k1" ]] || fail 'the marked key is not back in place, or its mark stayed'
 grep -qE "systemctl (stop|restart) $MTU" "$MOCK_LOG" && fail 'the roll-forward stopped the target'
-[[ "$(mstate)" == fwd_done ]] || fail "the roll-forward did not finish: $(mstate)"
+[[ "$(mevents)" == migrate_ack && ! -e "$TMP/srv/migrate/$MW.state" ]] || fail "the roll-forward did not finish and get acknowledged: $(mstate) $(mrep)"
 # Not known: waits.
 undo_setup
 MIG_OWNER=none mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'

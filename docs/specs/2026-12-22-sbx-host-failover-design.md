@@ -1974,9 +1974,11 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
    - **A static worker on a shared host.** `install-host.sh` refuses a static-token worker (an
      operator bundle's `SANDBOX_TOKEN`) with `SBX_SHARED` set: it would never get an epoch-checked
      welcome, so never serve. Install it without `SBX_SHARED`, or as a store build.
-   - **Rollback.** A control plane rolled back to plan 4c's image is safe with no migration open:
-     the records name store builds or declared workers, which it serves. With one open, finish or
-     undo it first: an older control plane neither answers its 503 nor rewrites. To roll back the
+   - **Rollback.** A control plane rolled back to plan 4c's image is safe only once every
+     migration is done and acknowledged, the flip made and the per-host templates retired (else
+     undo first): an older control plane neither answers the 503 nor rewrites records, nor sends a
+     create on a done migration's old build to the replica set, so a bare `default` before the
+     flip, or `default-w2`, would resolve to the stopped old worker. To roll back the
      replica set itself: undo each migration (with `default` tagged back to the old build before
      the tagged worker's undo), then retire the newer set, which a tag on the older build leaves
      staged, so running, until it is retired. Rejected (plan 5 D10): a snapshot of the records and

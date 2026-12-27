@@ -195,8 +195,11 @@ Upgrade notes:
   of the agent bundle) on every default host before the replica set is built, and restart
   (never reinstall) the old static workers on it first: a replica on an older worker binary
   does not refuse a moved key, and an undo onto it is refused `target_too_old`.
-- **Roll the control plane back only with no migration open**: an older one neither answers the
-  `migrating` 503 nor rewrites records. Finish or undo an open one first.
+- **Roll the control plane back to 1.67.0 only once every migration is done and acknowledged, the
+  flip made and the per-host templates retired** (or undo them first): an older one neither
+  answers the `migrating` 503 nor rewrites records, nor sends a create on a done migration's old
+  build (a bare `default` before the flip, `default-w2`) to the replica set, so such a create
+  would land on the stopped old worker.
 
 ## 1.67.0
 

@@ -167,13 +167,14 @@
 # started again. A worker in both `preempt` and `drain` is drained, not preempted. The whole of it is
 # in the comment before drain_ctl().
 #
-# The migration (host failover plan 5, D8, D10, D12): the inventory's limits say `migrate: true`, so a
-# control plane may list in the wanted answer's `migrate` a declared static worker of this host to move
+# The migration (host failover plan 5, D8, D10, D12): the inventory's limits say `migrate: true` (only
+# while the move script is there and executable: without it the old worker would be drained and left
+# stopped; final review Minor 7), so a control plane may list in the wanted answer's `migrate` a declared static worker of this host to move
 # into a store build's worker (its replica). The agent drains the old worker over its control socket
 # (unshared), stops, disables and checks it, and only then, in the --once unit, moves its workspaces
 # into the replica's shared root with migrate-workspaces.sh (SBX_MIGRATE_SCRIPT; a rename, or a verified
-# copy across filesystems, journaled and reversible), restarts the replica on a moved open lease, and
-# reports `migrated`; any failure before that moves the keys back and starts the old worker again. An
+# copy across filesystems, journaled and reversible), and reports `migrated` (never restarting the
+# replica, which may serve other sandboxes); any failure before that moves the keys back and starts the old worker again. An
 # undo moves exactly the migrated keys back. The whole of it is in the comment before mig_entries().
 #
 # A lock ($SBX_SRV/.activation.lock, flock) keeps a build poll and a --wanted-only run from applying
@@ -1149,10 +1150,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s,"drain":true,"migrate":true%s%s}%s%s%s%s}' \
+    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s,"drain":true,"migrate":%s%s%s}%s%s%s%s}' \
       "$(copying_list)" "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
-      "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
+      "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" \
+      "$([[ -x "$MIGRATE_SCRIPT" ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
       "${SBX_SHARED:+,\"shared\":true}" "${FENCE:+,\"fence\":$FENCE}" "${SHARED_ROOT:+,\"sharedRoot\":$SHARED_ROOT}" \
       "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
@@ -2412,6 +2414,7 @@ mig_tell_failed() {
   mig_report "$1" migrate_failed "$(jq -cn --arg r "${M_PHASE#failed:}" --argjson u "$M_UNDO" '{reason: $r} + (if $u == 1 then {undo: true} else {} end)')"
   if [[ "$MCODE" == 200 || "$MCODE" == 409 ]]; then
     M_TOLD=1; msave_or_say "$1"
+    printf '%s\n' "$1" >>"$WORK/migrate.told"
   else
     error "migrate_failed for worker $1 was not taken (HTTP $MCODE): sent again next run"
   fi
@@ -2540,6 +2543,9 @@ mig_activation() {
   done < <(mig_workers)
 }
 
+# mig_told_here WORKER: its migrate_failed was taken in this run already (the --once run's early
+# file step), so the activation after it sends it no second time.
+mig_told_here() { grep -qxF -- "$1" "$WORK/migrate.told" 2>/dev/null; }
 # mig_told_or_clear WORKER: a failed attempt's files go once its migrate_failed was taken; sent again
 # until it is (review S3).
 mig_told_or_clear() {
@@ -2586,7 +2592,7 @@ mig_apply() {
     case "$M_PHASE" in
     '' | asked) mig_drain "$w" old ;;
     stopped) mig_drained ;;
-    failed:*) mig_tell_failed "$w" ;;
+    failed:*) mig_told_here "$w" || mig_tell_failed "$w" ;;
     esac ;;
   undoing)
     ((E_UNDO == 1)) || return 0
@@ -2600,7 +2606,7 @@ mig_apply() {
     case "$M_PHASE" in
     '' | asked) mig_not_owned "$w" || mig_drain "$E_TO" target ;;
     stopped) mig_drained ;;
-    failed:*) mig_tell_failed "$w" ;;
+    failed:*) mig_told_here "$w" || mig_tell_failed "$w" ;;
     esac ;;
   done)
     if [[ "$E_OUTCOME" == undo_ended ]]; then
@@ -2728,7 +2734,8 @@ mig_sweep_marks() {
   ((n == 0)) || say "{\"agent\":\"moved_marks_dropped\",\"count\":$n}"
 }
 
-# migration: the --once step (see above), after activation and before distribution, under the lock.
+# migration: the --once step (see above), under the lock: before the builds when a migration is under
+# way here, else after activation; before distribution either way.
 migration() {
   local wanted='' w
   [[ ! -s "$WORK/wanted.json" ]] || wanted="$(<"$WORK/wanted.json")"
@@ -4281,7 +4288,13 @@ main() {
     summary ",\"egress\":\"$EGRESS\",\"egressRead\":$EG_READ,\"egressAccepted\":$EG_ACCEPTED,\"egressRefused\":$EG_REFUSED,\"egressSkipped\":$EG_SKIPPED,\"egressRejected\":$EG_REJECTED,\"egressNotOurs\":$EG_NOT_OURS"
     return 0
   fi
-  local free
+  local free mig_early=0
+  # A migration under way here (a state file: its old worker drained and stopped, waiting on its
+  # move, or a move or a report to finish) takes its file step before the builds, so no build (up to
+  # the unit's 2 h bound) holds its sandboxes' 503 (final review Minor 6); then not again after the
+  # activation. With none, the step runs after the activation as before, where a drain that ended
+  # in this run's activation moves at once.
+  if compgen -G "$(mig_dir)/*.state" >/dev/null; then mig_early=1; migration; fi
   free="$(free_gb)"
   # A build pulls its image: claiming one with no registry login fails it at the pull and loses it.
   # With SBX_REGISTRY set, require a login for it in REGISTRY_AUTH_FILE first.
@@ -4301,7 +4314,7 @@ main() {
   # The wanted state is applied whether or not a build was claimed (a registry login or the disk
   # floor holds builds, never activations).
   activation
-  migration
+  ((mig_early)) || migration
   distribution
   summary
 }
