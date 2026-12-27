@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { HOST_ID_RE } from './host-config.js';
 import { readFileSync } from 'node:fs';
 import { open as openFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -116,7 +117,6 @@ export const DRAIN_REASON_MAX = 200;
 export const MOVE_GRACE_DEFAULT_S = 60;
 export const MOVE_GRACE_MAX_S = 3600;
 
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const KEYS = new Set(['activeLimit', 'idleLimitSeconds', 'autoInstall']);
 const DRAIN_KEYS = new Set(['graceSeconds', 'reason']);
 const MOVE_KEYS = new Set(['graceSeconds', 'to']);

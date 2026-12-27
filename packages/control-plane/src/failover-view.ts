@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { HOST_ID_RE } from './host-config.js';
 import { relayCurrent, type AllOwners } from './build-owner.js';
 import { CpError } from './errors.js';
 import {
@@ -29,7 +30,7 @@ import type { HostDrainRecord } from './host-limits.js';
 import { hostManaged } from './activation.js';
 import {
   isOpen,
-  MIGRATE_CLOSE_S,
+  migrationUntil,
   rollingForward,
   type Migration,
   type MigrationState,
@@ -49,8 +50,6 @@ import type { TemplateDoc } from './template-catalog.js';
  * Times are epoch seconds: past ones (liveAt, orphanAt, reportedAt) rounded down, `until` rounded
  * up, as the 503's `until` is.
  */
-
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 /**
  * `undecided`: its owner has no readable fence record (none yet after a restart, or a malformed
@@ -419,11 +418,12 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
 function migrationsOf(all: readonly Migration[], nowS: number): FailoverMigrationView[] {
   const out: FailoverMigrationView[] = [];
   for (const m of all) {
+    // An ended undo rolling forward is listed as an open one is, its stored endedAt with it.
     const open = isOpen(m) || rollingForward(m);
+    const endedAt = isOpen(m) ? null : (m.endedAt ?? null);
     // An ended one written before endedAt was kept ages from its since.
-    const endedAt = open ? null : (m.endedAt ?? null);
     if (!open && nowS - (endedAt ?? m.since) >= MIGRATION_VIEW_KEEP_S) continue;
-    const until = open ? m.since + m.graceSeconds + MIGRATE_CLOSE_S : null;
+    const until = open ? migrationUntil(m) : null;
     out.push({
       worker: m.worker,
       host: m.host,

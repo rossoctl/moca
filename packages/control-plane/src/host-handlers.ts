@@ -1,5 +1,5 @@
 import { CpError } from './errors.js';
-import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
+import { DEFAULT_WORKER_TOKEN_TTL_S, HOST_ID_RE } from './host-config.js';
 import {
   asRecord,
   auditBestEffort,
@@ -2760,9 +2760,6 @@ export function wantedVersion(body: Record<string, unknown>): string {
 }
 
 /** Fires the held wanted reads' wake after a host report, whatever its answer (#1281). */
-/** A template host's id, as a route's `{host}` admits it. */
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
-
 function withWake(h: Handler): Handler {
   return async (ctx, deps) => {
     try {

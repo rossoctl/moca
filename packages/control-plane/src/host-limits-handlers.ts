@@ -1,4 +1,5 @@
 import { CpError } from './errors.js';
+import { HOST_ID_RE } from './host-config.js';
 import { isOpen } from './migrations.js';
 import { auditBestEffort, isAdmin, requireEnrolledPrincipal, seconds } from './handler-util.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
@@ -44,8 +45,6 @@ import type { TokenClaims } from './token.js';
  * admin drains, and undraining needs an admin named in the settings. A move gives nothing back
  * when cancelled (its worker serves on where it was), so any admin asks one and cancels it.
  */
-
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 function admin(ctx: RequestCtx, deps: CpDeps, what: string): TokenClaims {
   const p = requireEnrolledPrincipal(ctx, deps.config);

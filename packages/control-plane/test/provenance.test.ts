@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canonicalJson,
   ProvenanceStore,
+  RECORD_KINDS,
   recordDigest,
   sha256Hex,
   verifyExport,
@@ -298,6 +299,17 @@ const crashAfterRecordWrite = async (dir: string, s: ProvenanceStore): Promise<s
   const h = (await s.head(STREAM))!;
   return writeOrphan(dir, { prev: h.head, seq: h.count + 1 });
 };
+
+// Every kind the store writes, the verifier admits: a kind added on one side only makes the shipped
+// verifier refuse a store after its first such record (plan 5 Task 10 review: `copy`).
+describe('verify-provenance.py knows every record kind', () => {
+  it('its KINDS are RECORD_KINDS, no more, no fewer', () => {
+    const src = readFileSync(VERIFIER, 'utf8');
+    const set = /^KINDS = \{([^}]*)\}/m.exec(src)?.[1] ?? '';
+    const kinds = [...set.matchAll(/"([a-z]+)"/g)].map((m) => m[1]);
+    expect(kinds.sort()).toEqual([...RECORD_KINDS].sort());
+  });
+});
 
 describe.skipIf(!havePython)('verify-provenance.py --store', () => {
   it('verifies a clean store', async () => {

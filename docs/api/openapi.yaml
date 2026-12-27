@@ -2182,10 +2182,11 @@ components:
       additionalProperties: false
       description: |
         1.68.0, a migration as the operator view lists it (GET /v1/admin/failover `migrations`).
-        `ageS` counts from `since` (the migration's start, or its undo's). `until`, while open: when
-        it is due (graceSeconds plus 180 from since), past which it is `overdue`, as its 503 says
-        `stuck: migration_overdue`; null once ended. `endedAt`: when it became `done`, `failed` or
-        `undone` (null while open, or for one ended before 1.68.0 kept it)
+        `ageS` counts from `since` (the migration's start, or its undo's). `until`, while open (or
+        an ended undo rolling forward): when it is due (graceSeconds plus 180 from since), past
+        which it is `overdue`, as its 503 says `stuck: migration_overdue`; null once ended.
+        `endedAt`: when it became `done`, `failed` or `undone` (null while open, or for one ended
+        before 1.68.0 kept it)
       required:
         [
           worker,

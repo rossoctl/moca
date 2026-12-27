@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { MemoryBuildOwners } from '../src/build-owner.js';
 import { CpError } from '../src/errors.js';
@@ -22,6 +23,8 @@ import { admin, alice, ctx, makeDeps, NOW_MS, type TestDeps } from './helpers/de
 // Task 10, ruling 4): DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure.
 
 const NOW_S = NOW_MS / 1000;
+const VERIFIER = resolve(__dirname, '../../../deploy/sbx/template-onboarding/verify-provenance.py');
+const havePython = spawnSync('python3', ['--version']).status === 0;
 const B = `sha256:${'a'.repeat(64)}`;
 const HANDLE = `b-${'1'.repeat(26)}`;
 const WORKER = workerIdOf('t1', HANDLE);
@@ -94,7 +97,7 @@ async function setup() {
   await owners.ensure(B, 'host-1');
   await owners.live(B, 'host-1', 0, NOW_MS - 3_600_000);
   await owners.clearLive(B, 'host-1', 0);
-  return { d, clock, provenance, owners };
+  return { d, clock, provenance, owners, dir, templates };
 }
 
 /** A shared host's inventory: the builds it holds. */
@@ -328,6 +331,49 @@ describe('an admin clears a sticky incompatible copy (#1454)', () => {
       ...cur!,
       builds: cur!.builds.map((b) => ({ ...b, status: 'retired' as const })),
     }));
+    expect(await refusal(() => clear(d))).toEqual({
+      code: 'copy_refused',
+      reason: 'build_retired',
+    });
+    expect((await build(d)).copies!['host-2']!.failed).toMatchObject({ code: 'incompatible' });
+    expect(await copyRecords(provenance)).toEqual([]);
+  });
+
+  it.skipIf(!havePython)(
+    'the store verifies offline with verify-provenance.py after a clear (the `copy` kind)',
+    async () => {
+      const { d, dir, provenance } = await incompatible();
+      await clear(d);
+      expect(await copyRecords(provenance)).toHaveLength(1);
+      const r = spawnSync('python3', [VERIFIER, '--store', dir], { encoding: 'utf8' });
+      expect(`${r.stdout}${r.stderr}`).toContain('ok template/t1');
+      expect(r.status).toBe(0);
+    },
+  );
+
+  it('refuses 409 a rejected build too (build_retired)', async () => {
+    const { d } = await incompatible();
+    await d.templates!.update!('t1', async (cur) => ({
+      ...cur!,
+      builds: cur!.builds.map((b) => ({ ...b, status: 'rejected' as const })),
+    }));
+    expect(await refusal(() => clear(d))).toEqual({
+      code: 'copy_refused',
+      reason: 'build_retired',
+    });
+  });
+
+  it('judges again under the lock: a build retired after the first read is refused, nothing written', async () => {
+    const { d, provenance, templates } = await incompatible();
+    const update = templates.update.bind(templates);
+    // The retire lands between the route's first read and its write.
+    vi.spyOn(templates, 'update').mockImplementationOnce(async (id, mutate) => {
+      await update(id, async (cur) => ({
+        ...cur!,
+        builds: cur!.builds.map((b) => ({ ...b, status: 'retired' as const })),
+      }));
+      return update(id, mutate);
+    });
     expect(await refusal(() => clear(d))).toEqual({
       code: 'copy_refused',
       reason: 'build_retired',

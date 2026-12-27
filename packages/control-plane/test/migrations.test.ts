@@ -148,6 +148,30 @@ describe('MigrationStore (plan 5, D8)', () => {
     expect(statSync(join(dir, 'migrations.json')).mode & 0o777).toBe(0o600);
   });
 
+  it('stamps endedAt when it ends (done, failed, undone), keeps it while the state stays, drops it once open', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cp-migrations-'));
+    const provenance = new ProvenanceStore({ dir, now: () => NOW_MS });
+    const clock = { ms: 2_000_000 };
+    const store = new MigrationStore({ dir, provenance, now: () => clock.ms });
+    await store.change('sbx_default', () => M, 'github:admin');
+    expect(store.get('sbx_default')).not.toHaveProperty('endedAt');
+    await store.change('sbx_default', (b) => ({ ...b!, state: 'failed', reason: 'x' }), 'host:a');
+    expect(store.get('sbx_default')!.endedAt).toBe(2000);
+    // The same state changed otherwise later (a reason, an ack): its end stays when it was.
+    clock.ms = 3_000_000;
+    await store.change('sbx_default', (b) => ({ ...b!, reason: 'y' }), 'host:a');
+    expect(store.get('sbx_default')!.endedAt).toBe(2000);
+    // Started again: open, none; done: stamped anew.
+    await store.change('sbx_default', (b) => ({ ...M, attempt: b!.attempt + 1 }), 'github:admin');
+    expect(store.get('sbx_default')).not.toHaveProperty('endedAt');
+    await store.change('sbx_default', (b) => ({ ...b!, state: 'moved', keys: ['k'] }), 'host:a');
+    clock.ms = 4_000_000;
+    await store.change('sbx_default', (b) => ({ ...b!, state: 'done' }), 'host:a');
+    clock.ms = 5_000_000;
+    await store.change('sbx_default', (b) => ({ ...b!, acked: b!.attempt }), 'host:a');
+    expect(store.get('sbx_default')!.endedAt).toBe(4000);
+  });
+
   it.skipIf(!havePython)(
     'verifies offline with verify-provenance.py (the `migration` kind)',
     async () => {

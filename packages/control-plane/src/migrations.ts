@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { HOST_ID_RE } from './host-config.js';
 import { readFileSync } from 'node:fs';
 import { open as openFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -137,7 +138,6 @@ export const migratingFrom = (m: Migration): boolean =>
   m.state === 'draining' || m.state === 'moved';
 
 const WORKER_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 /** A workspace key, as the worker's checkKey admits it: a sandbox id or another safe name. */
 export const KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const KEYS = new Set([
@@ -450,8 +450,11 @@ const isoOf = (s: number) => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$
  * Due by `until`, its since + grace + MIGRATE_CLOSE_S, Retry-After MIGRATE_RETRY_S; past it, also
  * `stuck: migration_overdue`, Retry-After MIGRATE_OVERDUE_RETRY_S, as a drain's 503 does.
  */
+/** When migration `m` (or its undo) is due, epoch seconds: its since + grace + MIGRATE_CLOSE_S. */
+export const migrationUntil = (m: Migration): number => m.since + m.graceSeconds + MIGRATE_CLOSE_S;
+
 export function migratingError(m: Migration, head: string, nowS: number): CpError {
-  const until = m.since + m.graceSeconds + MIGRATE_CLOSE_S;
+  const until = migrationUntil(m);
   const body = { readiness: 'unavailable', reason: 'host_unavailable', migrating: true, until };
   if (nowS > until)
     return new CpError(

@@ -1050,6 +1050,39 @@ describe('migrations in the view (plan 5 D8, Task 10)', () => {
     ]);
   });
 
+  it('a failed one ends too: listed for an hour from its end, then gone', async () => {
+    const w = await migrating();
+    w.clock.ms = NOW_MS + 50_000;
+    await step(w, { state: 'failed', reason: 'worker_too_old' });
+    w.clock.ms = (NOW_S + 50 + 3599) * 1000;
+    expect((await failoverView(w.d)).migrations).toEqual([
+      expect.objectContaining({ state: 'failed', endedAt: NOW_S + 50, reason: 'worker_too_old' }),
+    ]);
+    w.clock.ms = (NOW_S + 50 + 3600) * 1000;
+    expect((await failoverView(w.d)).migrations).toEqual([]);
+  });
+
+  it('an ended undo rolling forward is listed whatever its age, with its stored end, until the agent acknowledges it', async () => {
+    const w = await migrating();
+    await step(w, { state: 'moved', keys: ['sb-1'] });
+    await step(w, { state: 'done' });
+    await step(w, { state: 'undoing', since: NOW_S, attempt: 2 });
+    w.clock.ms = NOW_MS + 20_000;
+    await step(w, { state: 'done', undoEnded: true, reason: 'cancelled' });
+    w.clock.ms = NOW_MS + 86_400_000;
+    expect((await failoverView(w.d)).migrations).toEqual([
+      expect.objectContaining({
+        state: 'done',
+        undoEnded: true,
+        endedAt: NOW_S + 20,
+        until: NOW_S + 60 + 180,
+        overdue: true,
+      }),
+    ]);
+    await step(w, { acked: 2 });
+    expect((await failoverView(w.d)).migrations).toEqual([]);
+  });
+
   it('`?host=` keeps the host’s migrations', async () => {
     const w = await migrating();
     expect((await failoverView(w.d, 'host-d')).migrations.map((m) => m.worker)).toEqual([

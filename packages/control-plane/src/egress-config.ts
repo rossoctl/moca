@@ -1,4 +1,5 @@
 import { keksFromBase64 } from './envelope.js';
+import { HOST_ID_RE } from './host-config.js';
 import type { SandboxTemplate } from './sandbox-config.js';
 import { credentialValue } from './systemd-credentials.js';
 
@@ -20,7 +21,6 @@ export interface EgressConfig {
   ttlSeconds: number;
 }
 
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 const DEFAULT_TTL_S = 60;
 const MIN_TTL_S = 5;

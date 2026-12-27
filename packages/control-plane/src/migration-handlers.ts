@@ -1,4 +1,5 @@
 import { hostManaged, keptActive } from './activation.js';
+import { HOST_ID_RE } from './host-config.js';
 import { relayCurrent, type BuildOwner } from './build-owner.js';
 import { inputsKey } from './replica-set.js';
 import { CpError } from './errors.js';
@@ -70,7 +71,6 @@ export const MIGRATION_REFUSALS = [
 export type MigrationRefusal = (typeof MIGRATION_REFUSALS)[number];
 
 const WORKER_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const START_KEYS = new Set(['worker', 'to', 'host', 'graceSeconds']);
 
 function refuse(reason: MigrationRefusal, why: string): never {
