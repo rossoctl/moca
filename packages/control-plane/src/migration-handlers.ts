@@ -229,18 +229,39 @@ async function oldBuildLive(
 
 /**
  * `op` (a start's or an undo's change) under the old template's use lock, its build checked live
- * again there (oldBuildLive): a retire holds that lock from its migration check to its write.
+ * again there (oldBuildLive): a retire holds that lock from its migration check to its write. With
+ * `to` (a start), under the target template's lock too (the fold's is another template; review
+ * S4), the target checked still registered there (targetLive). The locks are taken in id order,
+ * so two such changes never wait on each other crosswise; a retire takes one only.
  */
 function underOldBuild<T>(
   deps: CpDeps,
   from: { template: string; buildId: string },
   worker: string,
   op: () => Promise<T>,
+  to?: { template: string; buildId: string },
 ): Promise<T> {
-  return templateUseLock(deps.templates!).run(from.template, async () => {
+  const lock = templateUseLock(deps.templates!);
+  const ids = [...new Set([from.template, ...(to ? [to.template] : [])])].sort();
+  const inner = async (): Promise<T> => {
     await oldBuildLive(deps, from, worker);
+    if (to) await targetLive(deps, to, () => refuse('no_target', targetGone(to)));
     return op();
-  });
+  };
+  return ids.reduceRight<() => Promise<T>>((next, id) => () => lock.run(id, next), inner)();
+}
+
+const targetGone = (to: { template: string; buildId: string }): string =>
+  `the target build ${to.buildId} of template '${to.template}' is retired or gone`;
+
+/** Calls `gone` unless the migration's target build is still registered in the catalog. */
+async function targetLive(
+  deps: CpDeps,
+  to: { template: string; buildId: string },
+  gone: () => Promise<never> | never,
+): Promise<void> {
+  const doc = await deps.templates!.get(to.template);
+  if (doc?.builds.find((x) => x.buildId === to.buildId)?.status !== 'registered') await gone();
 }
 
 /** The registered build `ref` names in any template, with its template. */
@@ -381,19 +402,24 @@ async function startMigration(
     // A failed or undone migration replaced: the next attempt (review S4).
     attempt: (before?.attempt ?? 0) + 1,
   };
-  const { record, migration } = await underOldBuild(deps, m.from, worker, () =>
-    s.change(
-      worker,
-      (cur) => {
-        // Again under the store's lock: a start that landed meanwhile is not replaced.
-        if (cur && (isOpen(cur) || cur.state === 'done'))
-          refuse(cur.state === 'done' ? 'done' : 'open', `${worker}'s migration is ${cur.state}`);
-        if (s.all().some((x) => x.host === host && x.worker !== worker && isOpen(x)))
-          refuse('host_busy', `host ${host} already migrates another worker`);
-        return { ...m, attempt: (cur?.attempt ?? 0) + 1 };
-      },
-      p.sub,
-    ),
+  const { record, migration } = await underOldBuild(
+    deps,
+    m.from,
+    worker,
+    () =>
+      s.change(
+        worker,
+        (cur) => {
+          // Again under the store's lock: a start that landed meanwhile is not replaced.
+          if (cur && (isOpen(cur) || cur.state === 'done'))
+            refuse(cur.state === 'done' ? 'done' : 'open', `${worker}'s migration is ${cur.state}`);
+          if (s.all().some((x) => x.host === host && x.worker !== worker && isOpen(x)))
+            refuse('host_busy', `host ${host} already migrates another worker`);
+          return { ...m, attempt: (cur?.attempt ?? 0) + 1 };
+        },
+        p.sub,
+      ),
+    m.to,
   );
   // The host's held wanted read answers now, with the `migrate` entry.
   deps.wantedWake?.fire();
@@ -842,18 +868,26 @@ export async function migrationReport(
   // The transition under the store's lock is the decision (re-review M-A): a cancel, or another
   // attempt, that landed while the ownership read was awaited leaves no `moved` to take, and the
   // agent is told to move the files back.
-  await s.change(
-    worker,
-    (cur) => {
-      // A same-attempt `migrated` that landed first (re-review 2, M-C): the files are reported
-      // moved either way, so this one succeeds too, and finishes the rewrite below.
-      if (cur?.state === 'moved' && cur.attempt === m.attempt) return cur;
-      if (cur?.state !== 'draining' || cur.attempt !== m.attempt)
-        refuse('not_open', `${worker}'s migration is ${cur?.state}: move the files back`);
-      return { ...cur, state: 'moved', keys };
-    },
-    `host:${host}`,
-  );
+  // Under the target template's lock, the target checked still registered (review S4): a records
+  // rewrite never points at a retired build; the agent is told to move the files back.
+  await templateUseLock(deps.templates!).run(m.to.template, async () => {
+    if (deps.migrations?.get(worker)?.state === 'draining')
+      await targetLive(deps, m.to, () =>
+        failReport(deps, s, m, host, 'stale', `${targetGone(m.to)}: move the files back`),
+      );
+    await s.change(
+      worker,
+      (cur) => {
+        // A same-attempt `migrated` that landed first (re-review 2, M-C): the files are reported
+        // moved either way, so this one succeeds too, and finishes the rewrite below.
+        if (cur?.state === 'moved' && cur.attempt === m.attempt) return cur;
+        if (cur?.state !== 'draining' || cur.attempt !== m.attempt)
+          refuse('not_open', `${worker}'s migration is ${cur?.state}: move the files back`);
+        return { ...cur, state: 'moved', keys };
+      },
+      `host:${host}`,
+    );
+  });
   console.error(
     `migration: ${worker} on ${host} moved ${keys.length} key(s) into ${m.to.worker} (${openLeases} open lease(s))`,
   );

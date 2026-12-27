@@ -1685,6 +1685,60 @@ describe('retiring a migrated declared worker (plan 5 Task 12, D9 step 7, D10)',
     expect((await retireBuild(d, 'default', old)).status).toBe(200);
   });
 
+  /** Retires one build in the catalog directly: a retire whose write lands, its checks past. */
+  const retiredUnder = (d: TestDeps, id: string, buildId: string) =>
+    d.templates!.update!(id, async (c) => ({
+      ...c!,
+      builds: c!.builds.map((b) =>
+        b.buildId === buildId ? { ...b, status: 'retired' as const } : b,
+      ),
+    }));
+
+  it("the fold's start waits on the target template's lock and checks the target again under it (review S4)", async () => {
+    const { d } = await world();
+    // A retire of the target holding `default`'s lock, past its check (no migration yet).
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const inside = new Promise<void>((r) => (locked = r));
+    const retiring = templateUseLock(d.templates!).run('default', async () => {
+      locked();
+      await held;
+    });
+    await inside;
+    // The start resolves its target from one catalog read, before the lock: the write lands after.
+    const list = d.templates!.list.bind(d.templates!);
+    let read!: () => void;
+    const resolved = new Promise<void>((r) => (read = r));
+    vi.spyOn(d.templates!, 'list').mockImplementation(async () => {
+      const docs = await list();
+      read();
+      return docs;
+    });
+    const starting = start(d, { worker: OLD2 }).then(
+      () => 'started',
+      (e: Body) => `${String(e.extra?.reason)}: ${String(e.message)}`,
+    );
+    await resolved;
+    // host-b's kept replica: the fold's target.
+    await retiredUnder(d, 'default', H1);
+    release();
+    await retiring;
+    expect(await starting).toMatch(/^no_target: .*is retired/);
+    expect(d.migrations!.get(OLD2)).toBeUndefined();
+  });
+
+  it("the fold's `migrated` checks the target is still registered, under its template's lock: else stale, and the files go back (review S4)", async () => {
+    const { d } = await world();
+    await start(d, { worker: OLD2 });
+    const target = d.migrations!.get(OLD2)!.to.buildId;
+    await retiredUnder(d, 'default', target);
+    expect(await refusal(report(d, { event: 'migrated', worker: OLD2, keys: [] }, 'host-b'))).toBe(
+      'stale',
+    );
+    expect(d.migrations!.get(OLD2)!.state).toBe('failed');
+  });
+
   it("an open migration's target is not retired under it", async () => {
     const { d } = await world();
     await start(d, { worker: OLD });

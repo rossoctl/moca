@@ -105,7 +105,9 @@ The default template as replica builds (host failover plan 5, design §5). Addit
   worker moved to. `SH_SANDBOX_TEMPLATES` entries may carry `retired: true` with the template
   store (`SH_PROVENANCE_DIR`); without it, and as a worker of `SH_EGRESS_HOSTS`, such an entry
   refuses the start; it is imported retired into an empty catalog, and left out of discovery's
-  `sandboxTemplates`.
+  `sandboxTemplates` unless its id still has a registered build. A migration's start is refused
+  `no_target`, and its `migrated` answered `stale` (the files go back), when the target build was
+  retired meanwhile, checked under the target template's lock.
 
 ## 1.67.0
 
