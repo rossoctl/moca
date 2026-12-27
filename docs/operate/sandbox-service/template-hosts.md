@@ -1827,6 +1827,10 @@ through the maintenance drain before any key leaves it.
    mount, else a copy verified by every entry's size, mode, mtime and sha256 before the source is
    removed. Each step is journaled in `/srv/sbx/migrate/<old id>`, so a killed run resumes. A run
    moves for at most `SBX_AGENT_MIGRATE_BUDGET_S` (default 1800 s) and leaves the rest to the next.
+   The budget only stops a run between keys: a key it began is finished, up to the agent unit's
+   own bound (about 1 h 55 min of a 2 h run). A key killed there mid-copy is copied again from the
+   start on the next run, so a single workspace that takes longer than that to copy across mounts
+   never finishes moving: move it by hand, or keep the workspace and target on one mount (a rename).
 4. **It reports `migrated`** with the keys and how many moved leases were left open. The replica
    is not restarted: its worker ends each such lease `worker_restart` at the key's first command.
 5. **The control plane checks** the target still owned by that host at the epoch the migration
