@@ -36,7 +36,9 @@
 #   - --back first leaves a mark in the root each key leaves, TO/.moved-<key> holding the time in
 #     seconds (mark_moved): the worker of that root refuses an Exec for the key, retryably, while the
 #     mark is younger than a token's longest life, since a token minted before an undo still routes
-#     there; its start sweep drops an old mark, and a forward move into that root removes it.
+#     there; its start sweep drops an old mark, and a forward move into that root removes it once the
+#     key is whole in place (final review I3): while the files arrive, the root's worker, which may
+#     be serving its own keys meanwhile, still refuses that key.
 #   - the budget (--budget S, default 1800): once S seconds have passed, no further key is started
 #     (exit 75 with keys left); one key is always done (0 does one key a run).
 #
@@ -259,14 +261,19 @@ fresh() {
 # mark_moved: --back's mark in the root the key leaves (S), .moved-<key> holding the time in seconds:
 # its worker refuses an Exec for the key while the mark is young (a token minted before the undo still
 # routes there), and the worker's start sweep drops an old one. A forward move into a root removes
-# its key's mark (unmark). Written first, before the key changes, and synced.
+# its key's mark (unmark) once the key is in place. Written first, before the key changes, and synced.
 mark_moved() {
   local m="$S/.moved-$K"
   [[ -f "$m" ]] && return 0
   (umask 077 && date +%s >"$m.tmp" && mv -f -- "$m.tmp" "$m") || step_failed "the moved mark $m"
   sync_paths "$m" "$S"
 }
-unmark() { [[ ! -e "$T/.moved-$K" ]] || { rm -f -- "$T/.moved-$K" || step_failed "the removal of $T/.moved-$K"; sync_paths "$T"; }; }
+unmark() {
+  [[ -e "$T/.moved-$K" ]] || return 0
+  gate_ok || resume "the shared root's gate is closed ($GATE_DIR/ok): $K's moved mark stays until it opens"
+  rm -f -- "$T/.moved-$K" || step_failed "the removal of $T/.moved-$K"
+  sync_paths "$T"
+}
 
 # move_key KEY: the key put in T (see the header for what each journal step says). WORK is set when
 # it changed anything, for the budget.
@@ -275,11 +282,14 @@ move_key() {
   local last it
   last="$(jphase "$K")"
   case "$last" in
-  "${PRE}renamed" | "${PRE}moved" | "${PRE}present") return 0 ;;
+  "${PRE}renamed" | "${PRE}moved" | "${PRE}present")
+    # In place: a forward run killed before its unmark drops the mark now.
+    [[ -n "$BACK" ]] || unmark
+    return 0 ;;
   esac
   gate_ok || resume "the shared root's gate is closed ($GATE_DIR/ok): $K and the keys after it wait"
   WORK=1
-  if [[ -n "$BACK" ]]; then mark_moved; else unmark; fi
+  [[ -z "$BACK" ]] || mark_moved
   case "$last" in
   "${PRE}copying") fresh ;;
   "${PRE}copied" | "${PRE}removing") finish_copy ;;
@@ -306,6 +316,8 @@ move_key() {
     clean_copies "$S"
     fresh ;;
   esac
+  # Forward, the key is whole in T now: its mark there, if any, goes (never before: see the header).
+  [[ -n "$BACK" ]] || unmark
 }
 
 main() {

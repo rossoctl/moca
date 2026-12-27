@@ -299,4 +299,25 @@ run --journal "$TMP/jd/j14" "$OLD" "$NEW" sbx-aaaa
 [[ "$rc" == 0 && ! -e "$NEW/.moved-sbx-aaaa" && -f "$NEW/.moved-sbx-bbbb" ]] && same sbx-aaaa "$NEW" || fail 'a forward move did not remove its key'"'"'s marker only'
 pass '--back marks each key it moves out of a root (.moved-<key>, the time); a forward move back into that root removes the mark'
 
+# 15. a forward move into a marked root removes the mark only once the key is whole in place (final
+#     review I3): a copy killed mid-way, or at its rename into place, leaves the mark (the root's
+#     worker still refuses the key); the run that resumes it drops the mark after the key is in.
+seed
+run --journal "$TMP/jd/j15" "$OLD" "$NEW"
+run --back --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 0 && -f "$NEW/.moved-sbx-aaaa" ]] && same sbx-aaaa "$OLD" || fail "the setup's --back: rc $rc"
+rc=0; MOCK_CP_KILL=1 PATH="$XPATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 137 && "$(last "$TMP/jd/j15" sbx-aaaa)" == copying && -f "$NEW/.moved-sbx-aaaa" ]] || fail "a copy killed mid-way: rc $rc, mark $(ls -a "$NEW" | grep moved || echo none)"
+rc=0; MOCK_MV_KILL=1 PATH="$XPATH" SBX_SHARED_STATE="$G" "$BASH" "$S" --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" == 137 && "$(last "$TMP/jd/j15" sbx-aaaa)" == copied && -f "$NEW/.moved-sbx-aaaa" ]] || fail "a copy killed at its rename into place: rc $rc, mark $(ls -a "$NEW" | grep moved || echo none)"
+xrun --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 0 && ! -e "$NEW/.moved-sbx-aaaa" ]] && same sbx-aaaa "$NEW" || fail "the resumed copy: rc $rc, mark $(ls -a "$NEW" | grep moved || echo none)"
+# A run killed after its move but before the unmark: the next run drops the mark, moving nothing.
+run --back --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
+run --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
+date +%s >"$NEW/.moved-sbx-aaaa"
+run --journal "$TMP/jd/j15" "$OLD" "$NEW" sbx-aaaa
+[[ "$rc" == 0 && ! -e "$NEW/.moved-sbx-aaaa" ]] && same sbx-aaaa "$NEW" || fail "a mark left after the move: rc $rc"
+pass 'a forward move into a marked root keeps the mark until the key is whole in place, and drops it then (or at the next run)'
+
 echo 'all migrate-workspaces.sh tests passed'

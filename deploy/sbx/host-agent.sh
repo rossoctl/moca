@@ -2186,7 +2186,10 @@ drain_sweep() {
 #     the gate, its stop checked), `migrate_drained {undo}`; in --once both units' stops checked,
 #     exactly those keys moved back, `migrated {undo}`; on its 200 the old unit enabled and started.
 #     The target stays out of the start loop until then (and while an undo ended early is rolled
-#     forward), so no worker writes a key on the way.
+#     forward), so no worker writes a key on the way. Each step that could drain the target or move
+#     a key out of its root first reads the entry's toOwner (mig_owned): another host's, or another
+#     epoch, and nothing moves: `migrate_failed {undo} stale` (the roll-forward follows); not known,
+#     it waits (final review I3).
 #   - state done or undone: `migrate_ack` (an undone one's old unit started first); state done with
 #     outcome undo_ended: the keys put back into the target's root (the old unit kept stopped), then
 #     `migrate_ack`. The ack clears this host's files for it.
@@ -2204,7 +2207,7 @@ drain_sweep() {
 #   A worker a migration names (the old one, and an undo's target) is in neither the start loop,
 #   preemption, the lost-drain sweep nor a reinstall ($WORK/migrate.workers).
 M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''
-E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' MCODE='' MREASON=''
+E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' E_EPOCH='' E_OHOST='' E_OEPOCH='' MCODE='' MREASON=''
 KEY_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' # the worker's checkKey rule (migrate-workspaces.sh's)
 ONCE_TIMEOUT_S=7200 MIGRATE_MARGIN_S=300 # sbx-host-agent.service's TimeoutStartSec=2h, kept in step by hand
 MIG_BAD_MAX=5 # the 400s to `migrated` before the attempt ends
@@ -2213,21 +2216,27 @@ env_val() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -n 1 | cut -d= -f2-
 mig_dir() { printf '%s/migrate' "$SBX_SRV"; }
 
 # mig_entries WANTED_JSON: the answer's `migrate` into $WORK/migrate.tsv (worker, toWorker, attempt,
-# state, undo, graceSeconds, outcome, keys comma-joined; `-` for none), a malformed one an error line.
+# state, undo, graceSeconds, outcome, keys comma-joined, ownerEpoch, and an undo's toOwner host and
+# epoch; `-` for none, toOwner `-` when the record is null and `?` when the answer has none), a
+# malformed one an error line.
 mig_entries() {
-  local w t a s u g o k bad
+  local w t a s u g o k e oh oe bad
   : >"$WORK/migrate.tsv"
   jq -r 'if (.migrate | type) == "array" then .migrate[]
       | if (.worker | type) == "string" and (.toWorker | type) == "string" and (.attempt | type) == "number"
-          and (.state | type) == "string" and (.graceSeconds | type) == "number"
+          and (.state | type) == "string" and (.graceSeconds | type) == "number" and (.ownerEpoch | type) == "number"
         then [.worker, .toWorker, (.attempt | tostring), .state, (if .undo == true then "1" else "0" end),
           (.graceSeconds | tostring), (.outcome // "-" | tostring),
-          ((.keys // []) | map(strings) | if length == 0 then "-" else join(",") end)]
-        else ["-", "-", "-", "-", "-", "-", "-", "-"] end | @tsv
+          ((.keys // []) | map(strings) | if length == 0 then "-" else join(",") end), (.ownerEpoch | tostring),
+          (if has("toOwner") | not then "?" elif .toOwner == null then "-" else (.toOwner.host | tostring) end),
+          (if has("toOwner") | not then "?" elif .toOwner == null then "-" else (.toOwner.epoch | tostring) end)]
+        else ["-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"] end | @tsv
     else empty end' <<<"$1" 2>/dev/null >"$WORK/migrate.all" || : >"$WORK/migrate.all"
-  while IFS=$'\t' read -r w t a s u g o k; do
+  while IFS=$'\t' read -r w t a s u g o k e oh oe; do
     bad=''
     [[ "$w" =~ $WORKER_RE && "$t" =~ $WORKER_RE && "$w" != "$t" && "$a" =~ ^[1-9][0-9]{0,14}$ && "$g" =~ ^(0|[1-9][0-9]{0,3})$ ]] || bad=1
+    [[ "$e" =~ ^(0|[1-9][0-9]{0,14})$ ]] || bad=1
+    [[ "$oh" == '?' && "$oe" == '?' || "$oh" == - && "$oe" == - || "$oh" =~ ^[a-z0-9][a-z0-9.-]{0,62}$ && "$oe" =~ ^(0|[1-9][0-9]{0,14})$ ]] || bad=1
     case "$s" in draining | moved | undoing | done | undone) ;; *) bad=1 ;; esac
     [[ -n "$bad" ]] || ((g <= 3600)) || bad=1
     if [[ -z "$bad" && "$k" != - ]]; then
@@ -2235,22 +2244,46 @@ mig_entries() {
       for x in ${k//,/ }; do [[ "$x" =~ $KEY_RE ]] || bad=1; done
     fi
     if [[ -n "$bad" ]]; then
-      error 'a migrate entry is malformed: worker, toWorker, a whole attempt, a known state, graceSeconds 0-3600 and workspace keys'
+      error 'a migrate entry is malformed: worker, toWorker, a whole attempt, a known state, graceSeconds 0-3600, workspace keys, a whole ownerEpoch and toOwner {host, epoch} or null'
       continue
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$w" "$t" "$a" "$s" "$u" "$g" "$o" "$k" >>"$WORK/migrate.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$w" "$t" "$a" "$s" "$u" "$g" "$o" "$k" "$e" "$oh" "$oe" >>"$WORK/migrate.tsv"
   done <"$WORK/migrate.all"
 }
 # e_get WORKER: its entry into E_*; false when the answer lists none.
 e_get() {
-  local w t a s u g o k
-  E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS=''
-  while IFS=$'\t' read -r w t a s u g o k; do
+  local w t a s u g o k e oh oe
+  E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' E_EPOCH='' E_OHOST='' E_OEPOCH=''
+  while IFS=$'\t' read -r w t a s u g o k e oh oe; do
     [[ "$w" == "$1" ]] || continue
     E_TO="$t" E_ATT="$a" E_STATE="$s" E_UNDO="$u" E_GRACE="$g" E_OUTCOME="${o#-}" E_KEYS="${k#-}"
+    E_EPOCH="$e" E_OHOST="$oh" E_OEPOCH="$oe"
     return 0
   done <"$WORK/migrate.tsv"
   return 1
+}
+# mig_owned: whether the undo's target (E_*) is this host's at the epoch the undo began with: its
+# ownership record, as the answer read it (toOwner), names this host at ownerEpoch (0); another
+# host or epoch, or no record (1: a crash takeover moved it, and that host's worker serves the
+# root); not known (2: the answer has no toOwner, the records unreadable). Keys leave the target's
+# root only on 0 (final review I3).
+mig_owned() {
+  [[ "$E_OHOST" != '?' ]] || return 2
+  [[ "$E_OHOST" == "$SBX_HOST_ID" && "$E_OEPOCH" == "$E_EPOCH" ]] || return 1
+}
+# mig_not_owned WORKER: the undo ends here, `migrate_failed {undo} stale`, its keys left forward,
+# where the records point (the control plane then lists it undo_ended, rolled forward); or, not
+# known, it waits. True when it did either.
+mig_not_owned() {
+  local rc=0
+  mig_owned || rc=$?
+  case "$rc" in
+  0) return 1 ;;
+  2) mig_said migrate_waiting "$1" "the target's ownership record is not known: no key leaves its root"; return 0 ;;
+  esac
+  error "undo of $1: the target's ownership record names ${E_OHOST/#-/no host} at epoch ${E_OEPOCH/#-/none}, not this host at $E_EPOCH: no key leaves its root, the undo ends"
+  mig_fail "$1" stale 0
+  return 0
 }
 # mig_workers: every old worker the answer or this host's state files name, one a line.
 mig_workers() {
@@ -2565,7 +2598,7 @@ mig_apply() {
     fi
     ((has)) || m_new
     case "$M_PHASE" in
-    '' | asked) mig_drain "$E_TO" target ;;
+    '' | asked) mig_not_owned "$w" || mig_drain "$E_TO" target ;;
     stopped) mig_drained ;;
     failed:*) mig_tell_failed "$w" ;;
     esac ;;
@@ -2904,6 +2937,8 @@ mig_back() {
 # mig_undo_move WORKER: the keys of an undo moved back, from stopped, moving or moved; then `migrated {undo}`.
 mig_undo_move() {
   local w="$1" rc
+  # Only out of a root this host still serves (I3): read again from this run's answer.
+  mig_not_owned "$w" && return 0
   if ! mig_stopped "$M_TO" "$M_INV"; then mig_fail "$w" "$WHY" 0; return 0; fi
   if ! mig_stopped "$w"; then mig_fail "$w" "old $WHY" 0; return 0; fi
   mig_roots "$w" "$M_TO" || { mig_fail "$w" no_root 0; return 0; }
@@ -2933,11 +2968,18 @@ mig_undo_move() {
   mig_send "$w"
 }
 
+# mig_moved_back WORKER KEY: the journal says KEY went back (a back- step), this undo's or a rollback's.
+mig_moved_back() { awk -v k="$2" '$1 == k && $2 ~ /^back-/ { f = 1 } END { exit !f }' "$(mig_dir)/$1" 2>/dev/null; }
 # mig_rollfwd WORKER: an undo that ended before every key was back, rolled forward: the old unit kept
-# stopped and disabled, the keys (the entry's, else the keys file) put back into the target's root,
-# with the target stopped while any is still in the old root. Then fwd_done (activation() acks it).
+# stopped and disabled, the keys (the entry's, else the keys file) put back into the target's root.
+# Only a key that went back is placed: its .moved-<key> mark still in the target's root, so the
+# worker serving that root (here, or after a takeover another host's) refuses it until it is in
+# place, and the move script drops the mark only then (final review I3); or its move back in the
+# journal (its mark expired since: no token for it lives, and its sandboxes answer 503 until the
+# ack). So the target is never stopped for it (I1). A key in the old root with neither is left
+# there, named for the operator. Then fwd_done (activation() acks it).
 mig_rollfwd() {
-  local w="$1" rc k need=''
+  local w="$1" rc k need='' roll=() left=()
   { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; }
   if [[ -n "$E_KEYS" ]]; then (umask 077 && tr ',' '\n' <<<"$E_KEYS" | grep -E "$KEY_RE" >"$(mig_dir)/$w.keys" || true); fi
   [[ -f "$(mig_dir)/$w.keys" ]] || : >"$(mig_dir)/$w.keys"
@@ -2946,12 +2988,15 @@ mig_rollfwd() {
   mig_keys_args
   if ((${#MKEYS[@]} > 0)); then
     mig_roots "$w" "$M_TO" || { error "migration of $w: no workspace roots to roll its undo forward between: tried again next run"; return 0; }
-    for k in "${MKEYS[@]}"; do [[ ! -e "$MF/$k" && ! -e "$MF/.lease-state/$k.json" ]] || need=1; done
+    for k in "${MKEYS[@]}"; do
+      [[ -e "$MF/$k" || -e "$MF/.lease-state/$k.json" ]] || continue
+      if [[ -e "$MT/.moved-$k" ]] || mig_moved_back "$w" "$k"; then roll+=("$k"); need=1; else left+=("$k"); fi
+    done
+    ((${#left[@]} == 0)) || error "migration of $w: ${#left[@]} key(s) in $MF went back by no step of this host's (no .moved- mark in $MT, none in the journal): left there, for the operator to check: ${left[*]}"
     if [[ -n "$need" ]]; then
-      mig_stop "$M_TO" || return 0
       mig_gate_ok || return 0
       rc=0
-      mig_script --journal "$(mig_dir)/$w" "$MF" "$MT" "${MKEYS[@]}" || rc=$?
+      mig_script --journal "$(mig_dir)/$w" "$MF" "$MT" "${roll[@]}" || rc=$?
       case "$rc" in
       0) ;;
       75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
@@ -2961,7 +3006,7 @@ mig_rollfwd() {
   fi
   M_PHASE=fwd_done
   msave_or_say "$w"
-  mig_said migrate_rolled_forward "$w" "${#MKEYS[@]} key(s) back in $M_TO's root"
+  mig_said migrate_rolled_forward "$w" "${#roll[@]} key(s) put back in $M_TO's root"
 }
 
 # record_of_worker WORKER: this host's own template record naming the worker; nothing when none does.

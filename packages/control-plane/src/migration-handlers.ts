@@ -503,28 +503,54 @@ async function undoMigration(
  * the agent sent `migrated` the entry never leaves without its outcome: it leaves before only when
  * the migration failed or was cancelled before `moved`, which is the agent's cue to roll back.
  * Empty when none.
+ *
+ * An undo's entry (`undoing`) also carries `toOwner`, the target build's ownership record as read
+ * now (`{host, epoch}`, null when there is none; absent when it cannot be read): the agent moves
+ * keys out of the target's root only while it names this host at the entry's `ownerEpoch`, the
+ * epoch the undo began with (final review I3). Once a crash takeover moved the target to another
+ * host, that host's worker serves the root, and the keys stay forward, where the records point.
  */
-export function migrateEntries(deps: CpDeps, host: string): Record<string, unknown>[] {
-  return (deps.migrations?.all() ?? [])
-    .filter((m) => m.host === host && (isOpen(m) || awaitingAck(m)))
-    .map((m) => {
-      const undo = m.state === 'undoing' || m.state === 'undone' || m.undoEnded === true;
-      // An undo that ended early (re-review M-B): roll it forward, with these keys, then ack.
-      const keyed = m.state === 'undoing' || (m.state === 'done' && m.undoEnded === true);
-      return {
-        worker: m.worker,
-        toWorker: m.to.worker,
-        toBuild: m.to.buildId,
-        ownerEpoch: m.to.ownerEpoch,
-        graceSeconds: m.graceSeconds,
-        since: m.since,
-        attempt: m.attempt,
-        state: m.state,
-        undo,
-        ...(m.state === 'done' && m.undoEnded === true ? { outcome: 'undo_ended' } : {}),
-        ...(keyed ? { keys: m.keys ?? [] } : {}),
-      };
-    });
+export async function migrateEntries(
+  deps: CpDeps,
+  host: string,
+): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = [];
+  for (const m of deps.migrations?.all() ?? []) {
+    if (m.host !== host || !(isOpen(m) || awaitingAck(m))) continue;
+    out.push({ ...migrateEntry(m), ...(m.state === 'undoing' ? await toOwnerOf(deps, m) : {}) });
+  }
+  return out;
+}
+
+/** `{toOwner}` for an undo's entry: the record now, null for none; nothing when it is unreadable. */
+async function toOwnerOf(deps: CpDeps, m: Migration): Promise<Record<string, unknown>> {
+  if (!deps.buildOwners) return {};
+  try {
+    const o = await deps.buildOwners.get(m.to.buildId);
+    return { toOwner: o ? { host: o.host, epoch: o.epoch } : null };
+  } catch {
+    // Unknown: the agent moves nothing out of the target's root until it is known.
+    return {};
+  }
+}
+
+function migrateEntry(m: Migration): Record<string, unknown> {
+  const undo = m.state === 'undoing' || m.state === 'undone' || m.undoEnded === true;
+  // An undo that ended early (re-review M-B): roll it forward, with these keys, then ack.
+  const keyed = m.state === 'undoing' || (m.state === 'done' && m.undoEnded === true);
+  return {
+    worker: m.worker,
+    toWorker: m.to.worker,
+    toBuild: m.to.buildId,
+    ownerEpoch: m.to.ownerEpoch,
+    graceSeconds: m.graceSeconds,
+    since: m.since,
+    attempt: m.attempt,
+    state: m.state,
+    undo,
+    ...(m.state === 'done' && m.undoEnded === true ? { outcome: 'undo_ended' } : {}),
+    ...(keyed ? { keys: m.keys ?? [] } : {}),
+  };
 }
 
 /** A `done` or `undone` migration whose attempt the agent has not acknowledged yet. */

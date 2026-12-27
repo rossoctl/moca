@@ -3113,7 +3113,7 @@ async function wantedAnswer(
     : { publish: [], copy: [], unpublish: [] };
   // A declared worker this host migrates (plan 5 D8, D10), from the migrations store's memory: its
   // worker is in no other list (a declared worker never is: not hostManaged).
-  const migrate = migrateEntries(deps, host);
+  const migrate = await migrateEntries(deps, host);
   return {
     status: 200,
     body: {

@@ -1892,8 +1892,13 @@ mocactl sbx admin migrate sbx_default --undo --yes --wait
 The control plane answers the 503 for the replica's sandboxes; the agent drains the replica's
 worker, moves exactly the keys the migration moved back to the old root, and on the control
 plane's answer starts the old unit again; the records it rewrote are rewritten back. Sandboxes
-created on the replica since stay there. An undo that ended early (cancelled, failed) shows
-`done (undo ended)`: the agent puts the keys back into the replica's root and acknowledges it, and
+created on the replica since stay there. A key leaves the replica's root only while the
+replica's ownership record names the undo's host at the epoch the undo began with: if a crash
+takeover moved the replica to another host meanwhile, that host's worker serves the root, so the
+agent moves nothing more, and the undo ends `stale` with the keys where the records point. An undo
+that ended early (cancelled, failed, stale) shows `done (undo ended)`: the agent puts back into
+the replica's root each key that went back (its `.moved-<key>` mark is still there, so the
+replica's worker refuses it until it is in place), never stopping the replica, and acknowledges it;
 those sandboxes answer the 503 until it has. `--cancel --yes` stops a migration or an undo before
 its files are reported moved.
 
@@ -1909,8 +1914,9 @@ its files are reported moved.
   (`worker_stopping: workspace moved: ...`), for 3720 s (a token's longest life,
   `SH_SANDBOX_TOKEN_TTL_SECONDS` at most 3600, and a leeway): a token minted on the replica before
   the undo still routes there, and must not make an empty workspace. The client mints again and
-  reaches the old worker. A forward move removes the mark; the worker's start and the agent's
-  `--once` runs drop expired ones (`{"agent":"moved_marks_dropped",...}`). Leave them.
+  reaches the old worker. A forward move removes the mark once the key is in place; the worker's
+  start and the agent's `--once` runs drop expired ones (`{"agent":"moved_marks_dropped",...}`).
+  Leave them.
 
 **The point of no return is the retire.** Once the old build is retired, a start or an undo of its
 migration is refused `retired`, and a create that names it is `410 template_retired` ("template

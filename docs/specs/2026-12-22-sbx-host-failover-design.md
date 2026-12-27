@@ -1928,8 +1928,14 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
      `.moved-<key>` (the time) in the root each key left, and that root's worker refuses an Exec or
      a lease-mode change for the key, retryably (`worker_stopping: workspace moved:`), while the mark
      is younger than a token's longest life and a leeway (3720 s), since a token minted before the
-     undo still routes there. A forward move removes the mark; the worker's start and the agent's
-     `--once` runs drop expired ones.
+     undo still routes there. A forward move removes the mark once the key is whole in place; the
+     worker's start and the agent's `--once` runs drop expired ones. The undo moves keys out of the
+     target's root only while the target's ownership record, as the wanted entry carries it
+     (`toOwner`), names the host at the epoch the undo began with: after a crash takeover the other
+     host's worker serves that root, so the keys stay where the records point and the undo ends
+     `stale`. Its roll-forward puts back only keys that went back (their mark still there, or a
+     move back in the journal), so a worker serving the root refuses each until it is in place,
+     and never stops the target.
    - **The order** (plan 5 D9): (1) per host: plans 1 to 4c deployed, `SBX_SHARED` on its own
      directory of the shared storage (item 5), one egress CA across the hosts,
      `SBX_AGENT_INSTALL=1`, `SH_WORKER_TOKENS=1`, and the old workers restarted (never reinstalled)

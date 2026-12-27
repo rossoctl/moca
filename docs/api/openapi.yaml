@@ -7093,8 +7093,22 @@ paths:
                           description: |
                             on a `done` entry with `undo: true`: the undo ended before its keys were
                             all moved back (cancelled, failed or refused). Roll it forward: put
-                            `keys` back into the target's root and keep the old unit stopped, then
-                            send `migrate_ack`
+                            back into the target's root those of `keys` that went back (their
+                            `.moved-<key>` mark still in that root), keep the old unit stopped,
+                            then send `migrate_ack`
+                        toOwner:
+                          type: [object, 'null']
+                          required: [host, epoch]
+                          properties:
+                            host: { type: string }
+                            epoch: { type: integer, minimum: 0 }
+                          description: |
+                            on an `undoing` entry only: the target build's ownership record as this
+                            answer read it, null when there is none, absent when it could not be
+                            read. The agent moves keys out of the target's root only while it names
+                            this host at `ownerEpoch` (final review I3): another host's (a crash
+                            takeover) or another epoch, it moves nothing and reports
+                            `migrate_failed {undo: true, reason: stale}`; absent, it waits
                     description: |
                       1.68.0 (host failover plan 5 D8, D10): the declared worker this host
                       migrates, at most one open: while `draining` (drain, stop and disable it,

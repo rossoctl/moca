@@ -759,6 +759,8 @@ describe('undo (plan 5, D10)', () => {
         state: 'undoing',
         undo: true,
         keys,
+        // The target's ownership record as read now (final review I3).
+        toOwner: { host: 'host-a', epoch: 0 },
       },
     ]);
     expect(await refused(mint(d, s.live))).toMatchObject({ migrating: true });
@@ -1125,6 +1127,45 @@ describe('more of the undo and the target (review S6)', () => {
       recorded: 'migrated',
     });
     expect(d.migrations!.get(OLD)?.state).toBe('undone');
+  });
+
+  it("an undo's entry carries the target's ownership record now: another host's after a takeover (the agent then moves no key out, and the report is stale); absent when unreadable (final review I3)", async () => {
+    const { d, owners } = await world();
+    await start(d, { worker: OLD });
+    await report(d, { event: 'migrated', worker: OLD, keys: ['sbx-k1'] });
+    await undo(d);
+    expect((await wanted(d, 'host-a')).migrate[0].toOwner).toEqual({ host: 'host-a', epoch: 0 });
+    // The replica moved to host-b mid-undo (a crash takeover at T_fence moves it the same way).
+    expect(await owners.release(H0, 'host-a', 0, 'host-b', NOW_MS, 0)).toBe('moved');
+    expect((await wanted(d, 'host-a')).migrate).toEqual([
+      expect.objectContaining({
+        state: 'undoing',
+        ownerEpoch: 0,
+        toOwner: { host: 'host-b', epoch: 1 },
+      }),
+    ]);
+    // The agent leaves the keys forward and says so; the undo ends, to be rolled forward.
+    expect(await refusal(report(d, { event: 'migrated', worker: OLD, undo: true }))).toBe('stale');
+    expect(d.migrations!.get(OLD)).toMatchObject({
+      state: 'done',
+      undoEnded: true,
+      reason: 'stale',
+    });
+    // Unreadable records: no toOwner, so the agent waits.
+    await d.migrations!.change(
+      OLD,
+      (m) => ({ ...m!, state: 'undoing', attempt: m!.attempt + 1 }),
+      't',
+    );
+    const get = owners.get.bind(owners);
+    owners.get = async () => {
+      throw new Error('redis down');
+    };
+    expect((await wanted(d, 'host-a')).migrate[0]).not.toHaveProperty('toOwner');
+    owners.get = get;
+    // Forward entries carry none.
+    await d.migrations!.change(OLD, (m) => ({ ...m!, state: 'draining' }), 't');
+    expect((await wanted(d, 'host-a')).migrate[0]).not.toHaveProperty('toOwner');
   });
 
   it('the default target prefers the set the default tag names over a newer staged one on the host (M26)', async () => {

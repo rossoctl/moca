@@ -3948,11 +3948,15 @@ if [[ -n "\${MOCK_MIG_BUDGET0:-}" ]]; then for ((i = 0; i < \${#args[@]}; i++));
 exec bash "$SRC/deploy/sbx/migrate-workspaces.sh" "\${args[@]}"
 MOCK
 chmod +x "$TMP/bin/mig-wrap"
-mig_answer() { # mig_answer STATE [ATTEMPT] [UNDO] [KEYS_JSON] [OUTCOME]: the answer's one migrate entry, the target in run
+MIG_OWNED='{"host":"host-1","epoch":4}'
+mig_answer() { # mig_answer STATE [ATTEMPT] [UNDO] [KEYS_JSON] [OUTCOME]: the answer's one migrate entry, the target in run;
+  # an undoing one with toOwner $MIG_OWNER (default: this host at the entry's epoch 4; `none` for no toOwner at all)
   jq -n --arg w "$MW" --arg t "$MTW" --arg h "$MTH" --arg s "$1" --argjson a "${2:-1}" --argjson u "${3:-false}" --argjson k "${4:-null}" --arg o "${5:-}" \
+    --arg ow "${MIG_OWNER:-$MIG_OWNED}" \
     '{run: [{template: "default", buildId: $h, worker: $t}], stop: [], starting: [],
       migrate: [{worker: $w, toWorker: $t, toBuild: $h, ownerEpoch: 4, graceSeconds: 30, since: 1000, attempt: $a, state: $s, undo: $u}
-        + (if $k == null then {} else {keys: $k} end) + (if $o == "" then {} else {outcome: $o} end)]}' >"$TMP/state/wanted-answer"
+        + (if $k == null then {} else {keys: $k} end) + (if $o == "" then {} else {outcome: $o} end)
+        + (if $s != "undoing" or $ow == "none" then {} else {toOwner: ($ow | fromjson)} end)]}' >"$TMP/state/wanted-answer"
 }
 mig_none() { jq -n --arg t "$MTW" --arg h "$MTH" '{run: [{template: "default", buildId: $h, worker: $t}], stop: [], starting: []}' >"$TMP/state/wanted-answer"; }
 mig_setup() { # an old static worker (unshared, running) with two workspaces, one with an open lease; a running shared target
@@ -4154,10 +4158,11 @@ pass 'an undo drains the target (held out of the start loop), moves exactly the 
 #     kept stopped and disabled, then migrate_ack; a refused undo report rolls forward too.
 mig_setup
 mv "$OLDR/sbx-k2" "$NEWR/sbx-k2"; mv "$OLDR/.lease-state/sbx-k2.json" "$NEWR/.lease-state/sbx-k2.json" # k1 came back, k2 did not
+date +%s >"$NEWR/.moved-sbx-k1" # as --back left it
 rm -f "$TMP/state/active-$MU" "$TMP/state/active-$MTU"
 mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
 monce || fail 'the roll-forward run failed'
-in_new sbx-k1 && in_new sbx-k2 || fail 'undo_ended was not rolled forward'
+in_new sbx-k1 && in_new sbx-k2 && [[ ! -e "$NEWR/.moved-sbx-k1" ]] || fail 'undo_ended was not rolled forward, its mark dropped'
 grep -q "systemctl start $MU" "$MOCK_LOG" && fail 'the roll-forward started the old unit'
 grep -q "systemctl start $MTU" "$MOCK_LOG" && fail 'the target started before the ack'
 [[ "$(mstate)" == fwd_done && "$(mevents)" == '' ]] || fail "acknowledged before the roll-forward was done: $(mstate) $(mrep)"
@@ -4269,6 +4274,74 @@ monce || fail 'the move back after the drain failed'
 back_then_start cgroup_left
 pass 'a taken-over attempt that ends before its own move (a cancel, a failed precheck, a stop not clean, its own drain failing) moves the earlier attempt'"'"'s keys back, then starts the old unit, then says migrate_failed'
 
+# 90. an undo moves keys out of the target's root only while the answer's toOwner names this host
+#     at the entry's ownerEpoch (final review I3). Another host's from the start: the target is not
+#     drained, nothing moves, migrate_failed {undo} stale; the undo_ended roll-forward then finds
+#     nothing to put back. Taken over mid-undo: the keys already back stay marked, no other key
+#     leaves, migrate_failed stale; the roll-forward puts back only the marked key, drops its mark,
+#     and never stops the target. Not known (no toOwner): the undo waits. A key in the old root
+#     with no mark and no move back in the journal is left there, named.
+undo_setup() { # both keys in the replica's root, as a done migration left them; the undo listed
+  mig_setup
+  for k in sbx-k1 sbx-k2; do mv "$OLDR/$k" "$NEWR/$k"; done
+  mv "$OLDR/.lease-state/sbx-k2.json" "$NEWR/.lease-state/sbx-k2.json"
+  rm -f "$TMP/state/active-$MU"
+  printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MTW"
+  mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+}
+undo_setup
+MIG_OWNER='{"host":"host-2","epoch":5}' mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+mwo || fail 'the run with the target owned elsewhere failed'
+grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock -X POST" "$MOCK_LOG" && fail 'a target another host owns was drained here'
+jq -e 'map(select(.event == "migrate_failed")) | length == 1 and .[0].undo == true and .[0].reason == "stale"' <<<"$(mrep)" >/dev/null || fail "owned elsewhere: $(mrep)"
+grep -q 'names host-2 at epoch 5, not this host at 4' "$TMP/out" || fail 'the refusal does not name the owner'
+monce || fail 'the --once run with the target owned elsewhere failed'
+grep -q -- '--back' "$MOCK_LOG" && fail 'keys left a root another host serves'
+in_new sbx-k1 && in_new sbx-k2 || fail 'owned elsewhere: a key moved'
+mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
+monce || fail 'the roll-forward after a refused undo failed'
+[[ "$(mstate)" == fwd_done ]] && in_new sbx-k1 && in_new sbx-k2 && ! grep -q '^migrate-workspaces' "$MOCK_LOG" || fail "the roll-forward with nothing back: $(mstate)"
+# This host again, at another epoch (moved away and back since the undo began): stale too.
+undo_setup
+MIG_OWNER='{"host":"host-1","epoch":6}' mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+mwo || fail 'the run with the target at another epoch failed'
+jq -e 'map(select(.event == "migrate_failed")) | .[0].reason == "stale"' <<<"$(mrep)" >/dev/null || fail "another epoch: $(mrep)"
+grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock -X POST" "$MOCK_LOG" && fail 'a target at another epoch was drained'
+# Taken over mid-undo: one key back (a budget of one key a run), then the owner changes.
+undo_setup
+mwo || fail 'the undo drain run failed'
+MOCK_MIG_BUDGET0=1 monce || fail 'the one-key undo run failed'
+[[ "$(mstate)" == moving ]] && in_old sbx-k1 && [[ -f "$NEWR/.moved-sbx-k1" ]] && in_new sbx-k2 || fail "not part way back: $(mstate) $(ls -a "$OLDR" "$NEWR")"
+MIG_OWNER='{"host":"host-2","epoch":5}' mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+monce || fail 'the run after the takeover failed'
+grep -q -- '--back' "$MOCK_LOG" && fail 'a key left the root after another host took it over'
+in_old sbx-k1 && in_new sbx-k2 && [[ -f "$NEWR/.moved-sbx-k1" ]] || fail 'the takeover moved a key, or dropped a mark'
+jq -e 'map(select(.event == "migrate_failed")) | .[0].reason == "stale"' <<<"$(mrep)" >/dev/null || fail "the takeover's report: $(mrep)"
+touch "$TMP/state/active-$MTU" # another unit of that root may run: never stopped
+mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
+monce || fail 'the roll-forward after the takeover failed'
+grep -q "^migrate-workspaces --budget 1800 --journal $MJ $OLDR $NEWR sbx-k1\$" "$MOCK_LOG" || fail "the roll-forward did not put back only the marked key: $(grep migrate-workspaces "$MOCK_LOG")"
+in_new sbx-k1 && in_new sbx-k2 && [[ ! -e "$NEWR/.moved-sbx-k1" ]] || fail 'the marked key is not back in place, or its mark stayed'
+grep -qE "systemctl (stop|restart) $MTU" "$MOCK_LOG" && fail 'the roll-forward stopped the target'
+[[ "$(mstate)" == fwd_done ]] || fail "the roll-forward did not finish: $(mstate)"
+# Not known: waits.
+undo_setup
+MIG_OWNER=none mig_answer undoing 2 true '["sbx-k1","sbx-k2"]'
+mwo || fail 'the run with no toOwner failed'
+monce || fail 'the --once run with no toOwner failed'
+grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock -X POST" "$MOCK_LOG" && fail 'drained the target with its owner not known'
+grep -q -- '--back' "$MOCK_LOG" && fail 'moved keys with the owner not known'
+[[ "$(mevents)" == '' ]] && grep -q '"agent":"migrate_waiting"' "$TMP/out" || fail "no toOwner: $(mrep)"
+# A key in the old root with no mark and no journal step: left, named.
+mig_setup
+mv "$OLDR/sbx-k2" "$NEWR/sbx-k2"; mv "$OLDR/.lease-state/sbx-k2.json" "$NEWR/.lease-state/sbx-k2.json"
+rm -f "$TMP/state/active-$MU"
+mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
+monce || fail 'the roll-forward with an unmarked key failed'
+in_old sbx-k1 && in_new sbx-k2 && grep -q 'left there, for the operator to check: sbx-k1' "$TMP/out" || fail 'an unmarked key in the old root was moved, or not named'
+[[ "$(mstate)" == fwd_done ]] || fail "the roll-forward with an unmarked key: $(mstate)"
+pass 'an undo moves keys out only while toOwner names this host at its epoch (another owner: migrate_failed stale, keys left forward; unknown: it waits); the roll-forward puts back only marked (or journaled) keys, drops each mark once in place, and never stops the target'
+
 # 84. a lost 200 to migrated, then an undo (review M1): the undo's entry is taken over at once and
 #     saved, even while its drain waits behind a closed gate; no forward migrated is sent again and
 #     nothing moves back until the undo's own flow does.
@@ -4328,8 +4401,9 @@ grep -q "systemctl stop $MU" "$MOCK_LOG" && grep -q "systemctl start $MU" "$MOCK
 pass 'a rollback keeps failed:<reason> until migrate_failed is taken; a 400 to migrated is sent again 4 times, then the keys back and migrate_failed; a restore restarts a running worker only once its close began'
 
 # 86. the review's surviving mutations: the stop re-checked by InvocationID at the move; an undo's old
-#     unit checked stopped; undone restores a stopped old unit; a roll-forward stops a running target
-#     first; a 503 to migrated sends it again; an undo's target drain is held by the gate.
+#     unit checked stopped; undone restores a stopped old unit; a roll-forward never stops a running
+#     target (final review I1, I3: its marks hold the keys); a 503 to migrated sends it again; an
+#     undo's target drain is held by the gate.
 mig_setup
 printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
 mwo || fail 'the drained run before the restart failed'
@@ -4353,11 +4427,12 @@ grep -q "systemctl enable $MU" "$MOCK_LOG" && (($(line_of "systemctl start $MU")
   fail 'undone did not start the stopped old unit before the ack'
 mig_setup
 mv "$OLDR/sbx-k2" "$NEWR/sbx-k2"; mv "$OLDR/.lease-state/sbx-k2.json" "$NEWR/.lease-state/sbx-k2.json"
+date +%s >"$NEWR/.moved-sbx-k1"
 rm -f "$TMP/state/active-$MU"
 mig_answer "done" 2 true '["sbx-k1","sbx-k2"]' undo_ended
 monce || fail 'the roll-forward with the target running failed'
-(($(line_of "systemctl stop $MTU") > 0 && $(line_of "systemctl stop $MTU") < $(line_of "migrate-workspaces --budget"))) && in_new sbx-k1 ||
-  fail 'a roll-forward did not stop the running target before the move'
+! grep -qE "systemctl (stop|restart) $MTU" "$MOCK_LOG" && in_new sbx-k1 ||
+  fail 'a roll-forward stopped a running target (its marks refuse the keys until they are in place: final review I1, I3)'
 mig_setup
 printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MW"
 echo 503 >"$TMP/state/mig-status-migrated"
@@ -4372,7 +4447,7 @@ printf '%s' "$DRAINED" >"$TMP/state/ctl-post-$MTW"
 mwo || fail 'the undo behind a closed gate failed'
 ! grep -qF "unix-socket /run/sbx/workers/$MTW/control.sock" "$MOCK_LOG" || fail 'the target was asked to drain behind a closed gate'
 rm -f "$TMP/state/shared-status"
-pass 'the move re-checks the InvocationID; an undo checks the old unit stopped; undone starts a stopped old unit; a roll-forward stops a running target first; a 503 sends migrated again; an undo drain waits for the gate'
+pass 'the move re-checks the InvocationID; an undo checks the old unit stopped; undone starts a stopped old unit; a roll-forward leaves a running target running; a 503 sends migrated again; an undo drain waits for the gate'
 
 # 88. the --once run drops expired moved marks (review S1) in each shared worker's root: one older
 #     than 3720 s by its content (or, malformed, by its mtime) goes, a younger one stays; none behind a
