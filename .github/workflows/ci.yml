@@ -137,8 +137,9 @@ jobs:
   # shellchecks deploy/, and the live gate (RELAY_LIVE_SMOKE=1) cannot run in CI at all.
   deploy-scripts:
     runs-on: ubuntu-latest
-    # 15: the suite took 9m40s on main before template auto-install's host-agent tests (#1139).
-    timeout-minutes: 15
+    # 25: the suite took 9m40s on main before template auto-install's host-agent tests (#1139), and
+    # 12-15 min by December 2026 (718-915 s over the last runs, main cancelled at the old 15 once).
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
