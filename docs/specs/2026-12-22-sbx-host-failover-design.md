@@ -1731,8 +1731,8 @@ both cgroups empty after it, the cut answered 0 or 32 and the request filed, the
 
 **Run at the failover release gate (§9.7): the two-host drain** (plan 4c Task 11 Part B, §1.2
 acceptance 4 and 5), a drain that moves a real build between two hosts with Execs in flight. It
-runs once, on a two-host stack, with plan 4's crash acceptance (§1.2 acceptance 1), which has not
-run live either. Until then the drain is verified by its tests only.
+ran on the gate's two-host stack, with plan 4's crash acceptance (§1.2 acceptance 1); both passed
+(§9.7).
 
 ### 9.6 The workspace move script on CephFS, live (plan 5)
 
@@ -1766,9 +1766,9 @@ and one key with an old mtime (2026-12-01).
 **Run at the failover release gate (§9.7): the migration end to end** (plan 5 Task 13 Part B): a
 replica set built on two hosts, both per-host default workers migrated with sandboxes and an open
 lease, an undo, the flip, a create's spread, and a drain that then moves a migrated default
-sandbox. It runs once, on an isolated two-host stack, never on a deployment's production hosts,
-before plan 4's crash and plan 4c's drain runs, which then use the migrated replicas. Until then
-the migration is verified by its tests and Part A.
+sandbox. It ran on the gate's isolated two-host stack, never on a deployment's production hosts,
+before plan 4's crash and plan 4c's drain runs, which then used the migrated replicas; it passed
+(§9.7).
 
 ### 9.7 The release gate: two hosts, live (2026-12-28)
 
@@ -1815,8 +1815,8 @@ cheap way to widen the margin.
 2. **A host given back a build it ran before restarts its worker on a stale token**
    (rossoctl/moca#1459). A drain, a release or a takeover stops the worker but leaves it installed
    with its token, whose owner epoch the relay then refuses (`worker token epoch is below the
-ownership record's`); the agent minted only at install and at half life. It broke an `admin
-move` back (622 s to the first Exec) and a crash takeover onto a host that held the build
+   ownership record's`); the agent minted only at install and at half life. It broke an `admin
+   move` back (622 s to the first Exec) and a crash takeover onto a host that held the build
    during an earlier drain (acceptance 1 failed: 21 refused attaches, the Exec gave up after
    10 min). Fixed: on a shared host the agent renews an agent-installed worker's token before it
    starts it.
