@@ -1814,9 +1814,10 @@ cheap way to widen the margin.
    7.0 HWE kernel. A shared host needs a kernel without this bug; a host check is follow-up work.
 2. **A host given back a build it ran before restarts its worker on a stale token**
    (rossoctl/moca#1459). A drain, a release or a takeover stops the worker but leaves it installed
-   with its token, whose owner epoch the relay then refuses (`worker token epoch is below the
-   ownership record's`); the agent minted only at install and at half life. It broke an `admin
-   move` back (622 s to the first Exec) and a crash takeover onto a host that held the build
+   with its token, whose owner epoch the relay then refuses
+   (`worker token epoch is below the ownership record's`); the agent minted only at install and at
+   half life. It broke an `admin move` back (622 s to the first Exec) and a crash takeover onto a
+   host that held the build
    during an earlier drain (acceptance 1 failed: 21 refused attaches, the Exec gave up after
    10 min). Fixed: on a shared host the agent renews an agent-installed worker's token before it
    starts it.
