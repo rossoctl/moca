@@ -25,7 +25,7 @@ const token = signer.mint({
 let server: ReturnType<typeof startServer>;
 let base: string;
 let cp: http.Server;
-let cpReply: { status: number; body: unknown };
+let cpReply: { status: number; body: unknown; headers?: Record<string, string> };
 const saved: Record<string, string | undefined> = {};
 
 function post(
@@ -105,7 +105,7 @@ beforeEach(async () => {
     },
   };
   cp = http.createServer((_req, res) => {
-    res.writeHead(cpReply.status, { 'Content-Type': 'application/json' });
+    res.writeHead(cpReply.status, { 'Content-Type': 'application/json', ...cpReply.headers });
     res.end(JSON.stringify(cpReply.body));
   });
   await new Promise<void>((r) => cp.listen(0, '127.0.0.1', () => r()));
@@ -231,6 +231,27 @@ describe('POST /turn with a token', () => {
     // included — from the same knob the saturation path advertises.
     expect(res.headers['retry-after']).toBe('5');
     expect(vi.mocked(executeTurn)).not.toHaveBeenCalled();
+    expect(vi.mocked(runTurn)).not.toHaveBeenCalled();
+  });
+
+  it("503s host_unavailable with the control plane's migrating, until and Retry-After (plan 5 Task 8)", async () => {
+    cpReply = {
+      status: 503,
+      body: { error: 'host_unavailable', migrating: true, until: 1_757_000_240 },
+      headers: { 'Retry-After': '7' },
+    };
+    const res = await post(
+      '/turn',
+      { sessionId: 'sid-1', prompt: 'hi' },
+      { Authorization: `Bearer ${token}` },
+    );
+    expect(res.status).toBe(503);
+    expect(res.json).toMatchObject({
+      error: 'host_unavailable',
+      migrating: true,
+      until: 1_757_000_240,
+    });
+    expect(res.headers['retry-after']).toBe('7');
     expect(vi.mocked(runTurn)).not.toHaveBeenCalled();
   });
 

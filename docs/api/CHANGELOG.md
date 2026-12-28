@@ -20,6 +20,187 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.68.0
+
+The default template as replica builds, and its migration off the per-host static workers (host
+failover plan 5, design §5, §6.4, §6.5, §7, §10 item 6). Additive:
+
+- `replicas: {n, hosts?}` on `POST /v1/templates/{id}/builds`: an admin makes a built-in or
+  system-wide template's build as a replica set of `n` (1 to 8) builds of the same inputs, each
+  with its own handle and worker, and with `hosts` the template host to build each on: each one
+  heard by the control plane installing workers itself on the shared filesystem
+  (`limits.agentInstall` and `limits.shared` in its last inventory), else `400 invalid_request`.
+  `POST /v1/templates` takes it only for an id the caller owns or is creating (a system-wide
+  template of the admin's); a built-in template such as `default` uses `/{id}/builds`. Anyone but
+  an admin is refused `403 forbidden`; a personal template (a new id included), or a deployment
+  without worker tokens (`SH_WORKER_TOKENS`, whose replicas of one image would share one worker),
+  `400 invalid_request`. Each index is reused on its own, so a larger `n` queues only the missing
+  replicas; the answer lists them all in `replicas`. A create that finds no build handle naming a
+  worker of its own in 8 draws is `500 internal_error` and writes nothing (retry it).
+- `replica` on `TemplateBuild`: a build's index in its replica set. A build's set is the
+  template's registered builds with an index and the same inputs; there is no set field.
+- A queued replica is claimed only by a host whose inventory says `limits.agentInstall` (which
+  names a snapshot by its build's handle): its build host while that host is heard within 60 s
+  (by the later of memory and its fence record, and for 60 s after the control plane starts), then
+  a heard shared host that owns no build of the set, then any. The builder owns what it built, so
+  replicas built on distinct hosts run on distinct hosts. A replica rejected `T.unique` for another
+  build's manifest hash is queued once more with a new handle (a `create` record, audited
+  `template_build_requeued`, the rejected build's reason saying so); the host's answer is unchanged.
+- A tagged replica set, or one no tag has moved past (staged), is wanted with no lease: placed first
+  in its class, never displaced or preempted, no `quota.active` charge, and no first-use lease at a
+  create or a mint (a mint or create on an unattached member answers `409 template_not_active`
+  with no lease). `409 no_active_slot`'s Retry-After leaves such builds out, and its message reads
+  "every host holding this build is at its active limit with leased builds or builds kept active".
+  Retiring the build `default` names, a replica, moves the tag to another member of its set.
+- A create, or a combined profile's session create, that names a replica by a bare id or a tag
+  goes to one member of its set: one it would not refuse (a sweep state, an `orphanAt`, a pin host
+  draining or silent past 60 s, readiness `unavailable`, an open migration's target), `active`
+  first, chosen by a hash of the new id. With every member refused, the most waitable member's
+  answer is the create's. `id@build` is unchanged.
+- A crash takeover's and a drain's target ranks hosts by how many of the unit's sibling replicas
+  they own, then by running workers, then by id: a preference, never a hold, so no new hold reason.
+  The operator view's per-build `to` follows. A drain's `to` (and a move's) is provisional: its
+  `released` report decides again.
+- The egress credential route (`POST /v1/egress/credential`) admits a store egress build's sandbox
+  from the host its ownership record names, at any epoch, and no longer from its builder once the
+  record names another host (with no record, still the builder). A malformed record admits no
+  host; records that cannot be read answer `503 redis_unavailable`. Before, an egress sandbox that
+  a crash takeover or a drain moved lost its credentials.
+- `PUT /v1/admin/builds/{build}/move` (`{to?, graceSeconds?}`, any admin or the installer
+  bearer) moves one host-managed build off an owner that does not drain, as a drain of its worker:
+  the owner's wanted answer lists the worker in `drain` with the move's grace (default 60) and
+  since, and its `released` report (accepted for a moved build where it required a draining host)
+  moves the record to `to` when that is a target then, else to the best target; audited
+  `build_moved` with `cause: move`. Every drain hold applies; one that applies now, or a `to` that
+  is no target, or one that differs from another request on the same worker (`to_conflict`),
+  refuses it `409 move_refused` with its `reason`. Asked again after the agent's `drain_failed`,
+  a request is renewed with a fresh `since`, so the drain is tried again. Kept in `hosts.json` across
+  restarts, for the owner and epoch asked of, and dropped once the record moves (audited
+  `build_move_cleared`). `DELETE` cancels it (the worker's drain undone).
+- `moves`, `replicaSets` (with `coLocated`) and `migrations` (`FailoverMigration`: each open
+  one with its age, due time and `overdue`, and an ended one for an hour from its `endedAt`) in
+  `GET /v1/admin/failover`. A host's `staticWorkers` now counts the workers its agent reports
+  running (`memory.runningWorkers`) that are no host-managed build's: every declared template's
+  worker, with a template record or not (1.67.0 counted held builds with no ownership record, so
+  missed a declared worker installed without one). A stored migration gains `endedAt`.
+- `DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure` (#1454; any admin or the
+  installer bearer) clears one host's sticky `incompatible` copy assignment of a build: the
+  assignment is dropped, the next wanted pass assigns and lists the copy again, and the host is a
+  move target only once its new probe passes and its inventory lists the build. A `copy`
+  provenance record (a new record kind) on the template's stream; audited `copy_cleared`.
+  Refused `409 copy_refused` with `reason` `not_incompatible`, `build_retired` or `held`
+  (`CopyRefusal`), and `404` for an unknown template, build (`unknown_build`) or host
+  (`not_found`, `reason: unknown_host`).
+- A declared template's worker migrated to a store build (plan 5 D8, D10), by the routes
+  `POST /v1/admin/migrations` (`{worker, to?, host?, graceSeconds?}`), `GET /v1/admin/migrations`
+  and `POST /v1/admin/migrations/{worker}/undo`, any admin or the installer bearer; kept in
+  `migrations.json` across restarts, each change a `migration` provenance record (a new record
+  kind) on the old template's stream. Refusals are `409 migration_refused` with a `reason`
+  (`MigrationRefusal`). While one is open, every mint, create and activation on the old worker
+  (and a create on the target) answers `503 host_unavailable` with `migrating: true` and `until`
+  (Retry-After 5; past it `stuck: migration_overdue`), whatever SH_FAILOVER says. The host's
+  inventory says `limits.migrate`; its wanted answer lists `migrate`; its agent reports
+  `migrate_drained`, `migrated` (`worker`, `keys`, `openLeases`, `undo`) and `migrate_failed` on
+  `POST /v1/hosts/{host}/workers/report`, whose `buildId` is no longer required for those. The
+  records that name the old worker are rewritten to the target only after `migrated`; an undo
+  rewrites back exactly the keys it moved. Each start and undo is a new `attempt`, which the
+  wanted entry carries with its `state` and every report must name (a `migrated` of a replaced
+  attempt is refused `superseded`); a `done` or `undone` entry stays listed until the agent's
+  `migrate_ack`. `POST /v1/admin/migrations/{worker}/cancel` cancels one before `moved`.
+  The session exchanges (`/internal/credentials`, `/internal/turn-credentials`) answer the same
+  `503 host_unavailable` with `migrating` for a session on the migrating template's worker, and
+  a done migration (or an undo) repins its sessions (`sandboxBuildId`, `sandboxTemplate`).
+  A create (or session create) that names a done migration's old build, by tag, by `@build` or
+  by a folded per-host template such as `default-w2`, goes to the target's replica set instead.
+  While a migration of a host is open, a drain of that host is refused `409 migration_refused`
+  and a move of the target `409 move_refused`, both with `reason: migration_open`.
+  An undo that ends early (cancelled, failed or refused) is listed `done` with `undo: true`,
+  `outcome: undo_ended` and its `keys`, for the agent to roll forward and acknowledge.
+  The sessions repinned at `done` include those the build index never listed (made before it, or
+  before a template store, with no build but the old template). A create on a done migration's
+  old build whose target is no longer registered is `409 template_unavailable`.
+  The data plane passes an interactive turn's `503 host_unavailable` through with its wait
+  fields and Retry-After, and hands a queued turn's refused claim back without charging an
+  attempt (for up to two hours).
+  The sessions a migration repins are fixed once as its `sessions`: of the same template, those
+  whose key moved; for a fold, every session of the old template. The undo reverses that set.
+  The agent's fourth report, `migrate_ack` (`undo?`), takes a `done`, `undone` or `undo_ended`
+  entry out of the wanted answer; the moved keys of an undo that ended early answer the 503 until
+  it. A repeat of `migrated` for the same attempt while its rewrite runs answers 200.
+- `POST /v1/admin/migrations/{worker}/abandon` (`{movedBack?}`, any admin or the installer
+  bearer; final review I4) ends a migration, or an undo, whose host was lost for good, without its
+  agent: only once the host has sent no inventory for 60 s (else `409 migration_refused`
+  `host_heard`), and only while `draining`, `undoing` before its keys were reported back, or an
+  undo ended early and not yet acknowledged (`moved` and `not_open` otherwise). A migration is
+  `failed` (reason `abandoned`); an undo `done` with `undoEnded`, acknowledged; its 503 ends at
+  once. The records are left as they are; `movedBack` records an undo's keys the admin found
+  moved back (by their `.moved-<key>` mark in the target's shared root) as the migration's
+  `abandoned.movedBack`, and without it the answer's `check` lists every moved key to look for.
+  A stored migration gains `abandoned` (`{at, by, movedBack?}`). Audited `migration_abandoned`.
+- The wanted `migrate` entry of an undo (`undoing`) carries `toOwner`, the target's ownership
+  record as read (`{host, epoch}`, or null; absent when unreadable): the agent moves keys out of
+  the target's root only while it names its host at the entry's `ownerEpoch` (final review I3).
+  A migration's `done` and its undo also move each repinned session's data-plane affinity
+  (`sh:sandbox:affinity:<id>`) to the worker its files are on (final review I2).
+- A worker refuses an Exec or a lease-mode change for a workspace key an undo moved out of its root
+  (`.moved-<key>` in the root, for 3720 s: the longest token life and a leeway) with the retryable
+  `worker_stopping: workspace moved: ...`, which a client retries after a fresh mint, as any
+  `worker_stopping:`. No proto change. Such a worker adds `sbx:moved-marks-v1` to its Hello
+  capabilities (so to its presence record), and an undo is refused `409 migration_refused`
+  `reason: target_too_old` unless the target's worker is attached and lists it.
+- Retiring a migrated declared worker (plan 5 Task 12). A retire of a build (or of a template)
+  is refused `409 build_in_use` with `reason: migration_open` while its worker's migration is
+  open or its `done` not yet acknowledged by the host, or while the build is an open migration's
+  target, and with `reason: migration_not_done` when its worker's migration failed or was undone.
+  Once the old build is retired an undo is refused `409 migration_refused` `reason: retired`, the
+  point of no return. A create that names a build retired after its worker's migration (a folded
+  `default-w2`, or `default@<old build>`) is `410 template_retired` naming the template the
+  worker moved to. `SH_SANDBOX_TEMPLATES` entries may carry `retired: true` with the template
+  store (`SH_PROVENANCE_DIR`); without it, and as a worker of `SH_EGRESS_HOSTS`, such an entry
+  refuses the start; it is imported retired into an empty catalog, and left out of discovery's
+  `sandboxTemplates` unless its id still has a registered build. A migration's start is refused
+  `no_target`, and its `migrated` answered `stale` (the files go back), when the target build was
+  retired meanwhile, checked under the target template's lock.
+- Two new provenance record kinds: `migration` (each change of a migration, on the old template's
+  stream) and `copy` (a cleared `incompatible` copy, on the template's stream).
+  `deploy/sbx/template-onboarding/verify-provenance.py` of this release accepts both.
+
+What clients should know:
+
+- `mocactl sbx templates create|build ... --replicas N [--hosts A,B,...]` makes a replica set, and
+  `templates show` gains a REPLICA column and, for an admin, OWNER. `mocactl sbx admin migrate
+WORKER [--to BUILD] [--host HOST] [--grace S] [--wait]`, with `--undo`, `--cancel` and
+  `--abandon [--moved-back K1,K2]`,
+  `admin migrations`, `admin move BUILD [--to HOST] [--grace S]` with `--cancel`, and
+  `admin clear-copy ID --build BUILD --host HOST` call the new routes; each write previews what it
+  would do and changes nothing without `--yes`. `admin failover` adds the REPLICA SET, MOVE and
+  MIGRATION tables.
+- `mocactl` waits on the `migrating` 503 at a create, a mint and an activation as on any
+  `503 host_unavailable`, and says the template is being migrated, and until when.
+- `mocactl sbx create` and `up` still send the bare `default`, which now spreads over the set.
+  `up --template default-w2` no longer reuses a sandbox whose record was folded into `default`.
+
+Upgrade notes:
+
+- **An older provenance verifier refuses the store.** A template store that has a `migration` or a
+  `copy` record fails an older `verify-provenance.py` (an unknown record kind). Verify with this
+  release's script.
+- **The order** (design §10 item 6): every host's bundle first (the agent's `limits.migrate`, the
+  move script `sbx-migrate-workspaces.sh`, the worker's moved-key refusal, and `install-host.sh`,
+  which now refuses an operator bundle's static-token worker with `SBX_SHARED` set), then the
+  control plane; the relay does not change. An older control plane never asks a new agent to
+  migrate; a new control plane refuses a migration `agent_too_old` on a host whose agent is older;
+  an old worker binary answers `/drain` 404 and fails the migration `worker_too_old`, moving
+  nothing. Install this release's `microvm-worker` (`SBX_WORKER_BIN`, the operator's, not part
+  of the agent bundle) on every default host before the replica set is built, and restart
+  (never reinstall) the old static workers on it first: a replica on an older worker binary
+  does not refuse a moved key, and an undo onto it is refused `target_too_old`.
+- **Roll the control plane back to 1.67.0 only once every migration is done and acknowledged, the
+  flip made and the per-host templates retired** (or undo them first): an older one neither
+  answers the `migrating` 503 nor rewrites records, nor sends a create on a done migration's old
+  build (a bare `default` before the flip, `default-w2`) to the replica set, so such a create
+  would land on the stopped old worker.
+
 ## 1.67.0
 
 Host failover's operations half (host failover plan 4c, design §6.2, §6.4, §6.5, §7): the

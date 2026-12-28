@@ -3,6 +3,7 @@ import { defaultAuditLog } from './audit-log.js';
 import { touchBundle } from './bundle-budget.js';
 import { firstBinding, inferenceAuthHeader, type InferenceAuthHeader } from './credential-store.js';
 import { CpError } from './errors.js';
+import { sessionMigrationRefusal } from './migrations.js';
 import type { CpConfig, CpDeps } from './handlers.js';
 import { holdPinnedWorker } from './host-handlers.js';
 import type { InferenceTarget } from './model-catalog.js';
@@ -466,6 +467,10 @@ export async function exchangeCredential(
   deps: CpDeps,
 ): Promise<ExchangeResponse> {
   const rec = await sessionFromToken(presentedToken, deps);
+  // Its template's worker being migrated, or its key moved back (plan 5, Task 8 review M1): a
+  // retryable 503 migrating, from memory, before the credential is resolved or anything recorded.
+  const migrating = sessionMigrationRefusal(deps.migrations, rec, Math.floor(deps.now() / 1000));
+  if (migrating) throw migrating;
 
   const resolved = await resolveInference(rec, deps);
   const { secretValue, credentialName, baseUrl, authHeader, usedOperatorFallback } = resolved;

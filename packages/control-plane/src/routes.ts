@@ -668,6 +668,18 @@ export const ROUTES: readonly RouteSpec[] = [
     bodyRequired: false,
     operationId: 'retireTemplateBuild',
   },
+  // Host failover §5, #1454: an admin clears one host's sticky `incompatible` copy assignment of a
+  // build, so the next wanted pass assigns the copy again and its probe decides afresh. 'admin', as
+  // the move routes, so the installer bearer can act while the identity provider is down.
+  {
+    method: 'DELETE',
+    path: '/v1/templates/{id}/builds/{build}/copies/{host}/failure',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    bodyRequired: false,
+    operationId: 'clearCopyFailure',
+  },
   // Template lifecycle spec §5.2: an admin rejects a registered build after the fact.
   {
     method: 'POST',
@@ -727,6 +739,73 @@ export const ROUTES: readonly RouteSpec[] = [
     sessionScoped: false,
     profiles: BOTH,
     operationId: 'getFailoverView',
+  },
+  // An admin's move of one build off its owner (host failover plan 5 D7), and its cancel: a drain of
+  // its worker alone. 'admin' as the drain routes, so the installer bearer can cancel one while the
+  // identity provider is down.
+  {
+    method: 'PUT',
+    path: '/v1/admin/builds/{build}/move',
+    auth: 'admin',
+    sessionScoped: false,
+    // No body is a move to the best target with the default grace (parseBuildMove).
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'putBuildMove',
+  },
+  {
+    method: 'DELETE',
+    path: '/v1/admin/builds/{build}/move',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'deleteBuildMove',
+  },
+  // A declared worker's migration to a store build (host failover plan 5 D8, D10), its list and its
+  // undo. 'admin' as the move routes, so the installer bearer reads and acts while the identity
+  // provider is down.
+  {
+    method: 'POST',
+    path: '/v1/admin/migrations',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'startMigration',
+  },
+  {
+    method: 'GET',
+    path: '/v1/admin/migrations',
+    auth: 'admin',
+    sessionScoped: false,
+    profiles: BOTH,
+    operationId: 'listMigrations',
+  },
+  {
+    method: 'POST',
+    path: '/v1/admin/migrations/{worker}/undo',
+    auth: 'admin',
+    sessionScoped: false,
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'undoMigration',
+  },
+  {
+    method: 'POST',
+    path: '/v1/admin/migrations/{worker}/cancel',
+    auth: 'admin',
+    sessionScoped: false,
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'cancelMigration',
+  },
+  {
+    method: 'POST',
+    path: '/v1/admin/migrations/{worker}/abandon',
+    auth: 'admin',
+    sessionScoped: false,
+    bodyRequired: false,
+    profiles: BOTH,
+    operationId: 'abandonMigration',
   },
   {
     // 'admin' as GET /v1/policy above: an operator act (#1295); the widen and demote-first

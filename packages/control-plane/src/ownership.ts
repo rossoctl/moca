@@ -46,6 +46,14 @@ export interface CpRedisLike {
    */
   zRemRangeByScore(key: string, min: number | string, max: number | string): Promise<unknown>;
   del(keys: string[]): Promise<unknown>;
+  /**
+   * One SCAN round (node-redis's shape): the next cursor ('0' at the end) and the keys it found.
+   * Optional, so a fake need not offer it; only a migration's repin of unindexed sessions reads it.
+   */
+  scan?(
+    cursor: string,
+    opts: { MATCH: string; COUNT: number },
+  ): Promise<{ cursor: string | number; keys: string[] }>;
   xAdd(
     key: string,
     id: string,
@@ -169,6 +177,63 @@ export const ownerKey = (subject: string): string => `sh:cp:owner:${subjectHash(
  */
 export const buildSessionsKey = (buildId: string): string =>
   `sh:cp:build:${subjectHash(buildId)}:sessions`;
+
+/**
+ * A migration's session repin (host failover plan 5, Task 8 review M1, re-review Should-fix 2 and 3),
+ * one session, atomically with its build index: while the session is pinned to `ARGV[1]`, or (when
+ * `ARGV[2]` is not empty) has no build and is of template `ARGV[2]` (one made before a template
+ * store), its build becomes `ARGV[3]` and its template `ARGV[4]`, it is listed under the new build
+ * (KEYS[3], at its createdAt) and leaves the old one's (KEYS[2]). A session pinned elsewhere since,
+ * or gone, is left, so the repin is idempotent. 1 when it repinned.
+ * KEYS: session, old build's index, new build's index. ARGV: from build, from template ('' for
+ * pinned only), to build, to template, session id.
+ */
+export const REPIN_SESSION_LUA = `
+if redis.call('HGET', KEYS[1], 'owner') == false then return 0 end
+local b = redis.call('HGET', KEYS[1], 'sandboxBuildId') or ''
+local t = redis.call('HGET', KEYS[1], 'sandboxTemplate') or ''
+if b ~= ARGV[1] and not (b == '' and ARGV[2] ~= '' and t == ARGV[2]) then return 0 end
+redis.call('HSET', KEYS[1], 'sandboxBuildId', ARGV[3], 'sandboxTemplate', ARGV[4])
+redis.call('ZADD', KEYS[3], tonumber(redis.call('HGET', KEYS[1], 'createdAt')) or 0, ARGV[5])
+if b ~= '' then redis.call('ZREM', KEYS[2], ARGV[5]) end
+return 1
+`;
+
+/**
+ * The data plane's session-to-sandbox affinity key (harness sandbox-affinity.ts affinityKey, pinned
+ * by ownership.test.ts reading that source): the sandbox that served the session's last turn, which
+ * the harness's selection prefers (select-sandbox.ts). A worker's sandbox id is its worker id.
+ */
+export const affinityKey = (sid: string): string => `sh:sandbox:affinity:${sid}`;
+/** The TTL of an affinity entry a migration writes where none was: the harness's default, ms. */
+export const AFFINITY_TTL_MS = 86_400_000;
+
+/**
+ * A migration's affinity move (host failover plan 5, final review I2), one session: while its entry
+ * names the worker its workspace left (ARGV[1]), or it has none (or a corrupt one), it names the
+ * worker the workspace is in now (ARGV[2]), its tier and TTL kept (a new one: tier '', ARGV[3] ms).
+ * An entry naming another sandbox (the session moved on since, with a reset) is left. 1 when it
+ * wrote. KEYS: the affinity key. ARGV: from worker, to worker, TTL ms.
+ */
+export const POINT_AFFINITY_LUA = `
+local v = redis.call('GET', KEYS[1])
+if v then
+  local ok, d = pcall(cjson.decode, v)
+  if ok and type(d) == 'table' and type(d.sandboxId) == 'string' and d.sandboxId ~= '' then
+    if d.sandboxId ~= ARGV[1] then return 0 end
+    local tier = d.tier
+    if type(tier) ~= 'string' then tier = '' end
+    redis.call('SET', KEYS[1], cjson.encode({sandboxId = ARGV[2], tier = tier}), 'KEEPTTL')
+    return 1
+  end
+end
+redis.call('SET', KEYS[1], cjson.encode({sandboxId = ARGV[2], tier = ''}), 'PX', ARGV[3])
+return 1
+`;
+
+/** The most SCAN rounds scanSessionIds makes (COUNT SCAN_COUNT each): a bound, logged when hit. */
+export const SCAN_ROUNDS_MAX = 100_000;
+const SCAN_COUNT = 1000;
 
 /** Keys of session DATA the cascade can address by name (plan gap #10). */
 const dataKeys = (sid: string): string[] => [
@@ -298,6 +363,85 @@ export class OwnershipIndex {
       await this.guard(() => this.redis.zRem(key, sid));
     }
     return active;
+  }
+
+  /**
+   * The ids of the sessions the build index lists on `buildId` (lifecycle spec §5.1): every session
+   * created with that build since the index existed, whatever its state; a reader checks each.
+   */
+  async sessionsOnBuild(buildId: string): Promise<string[]> {
+    const key = buildSessionsKey(buildId);
+    return this.guard(() => this.redis.zRange(key, '+inf', '-inf', { BY: 'SCORE', REV: true }));
+  }
+
+  /**
+   * A migration's repin of one session (plan 5, review M1; re-review Should-fix 2, 3): while it is
+   * pinned to `from.buildId`, or, `from.template` given, has no build and is of that template, its
+   * pin becomes `to`, and its build index entry moves with it, in one script (REPIN_SESSION_LUA).
+   * False when it was neither, and then nothing changes.
+   */
+  async repinSession(
+    sid: string,
+    from: { buildId: string; template: string },
+    to: { buildId: string; template: string },
+  ): Promise<boolean> {
+    const done = await this.guard(() =>
+      this.redis.eval(REPIN_SESSION_LUA, {
+        keys: [sessionKey(sid), buildSessionsKey(from.buildId), buildSessionsKey(to.buildId)],
+        arguments: [from.buildId, from.template, to.buildId, to.template, sid],
+      }),
+    );
+    return Number(done) === 1;
+  }
+
+  /**
+   * A migration's move of one session's data-plane affinity (final review I2) from the worker its
+   * workspace left to the one it is in now (POINT_AFFINITY_LUA): so its next turn goes where its
+   * files are, not to a sandbox of the same template that is still attached (a replica its undo
+   * moved the files off, or, forward, a sibling) or to a reset. False when the entry names another
+   * sandbox, and then nothing changes.
+   */
+  async pointAffinity(sid: string, fromWorker: string, toWorker: string): Promise<boolean> {
+    const done = await this.guard(() =>
+      this.redis.eval(POINT_AFFINITY_LUA, {
+        keys: [affinityKey(sid)],
+        arguments: [fromWorker, toWorker, String(AFFINITY_TTL_MS)],
+      }),
+    );
+    return Number(done) === 1;
+  }
+
+  /**
+   * Every session's id, by a SCAN of the session hashes (their runtime hashes left out), for a
+   * migration's repin of the sessions the build index never listed (made before it, or before a
+   * template store: re-review Should-fix 2). Bounded: SCAN_ROUNDS_MAX rounds of SCAN_COUNT, a hit
+   * logged. Empty, logged, on a client without SCAN (a test fake that offers none).
+   */
+  async scanSessionIds(): Promise<string[]> {
+    const scan = this.redis.scan?.bind(this.redis);
+    if (!scan) {
+      console.error(
+        '[control-plane] this Redis client offers no SCAN: unindexed sessions are not found',
+      );
+      return [];
+    }
+    const prefix = sessionKey('');
+    const ids = new Set<string>();
+    let cursor = '0';
+    for (let round = 0; ; round++) {
+      if (round >= SCAN_ROUNDS_MAX) {
+        console.error(`[control-plane] session scan stopped after ${SCAN_ROUNDS_MAX} rounds`);
+        break;
+      }
+      const r = await this.guard(() => scan(cursor, { MATCH: `${prefix}*`, COUNT: SCAN_COUNT }));
+      for (const k of r.keys) {
+        const id = k.slice(prefix.length);
+        if (id && !id.includes(':')) ids.add(id);
+      }
+      cursor = String(r.cursor);
+      if (cursor === '0') break;
+    }
+    return [...ids];
   }
 
   async get(sid: string): Promise<SessionRecord | null> {
@@ -457,7 +601,11 @@ export class OwnershipIndex {
     /** On a `build_moved`: the owner the build moved from, and the ownership epoch it moved to. */
     fromHost?: string;
     ownerEpoch?: number;
-    /** On a `build_moved`: `drain` for a draining host's ownership release (plan 4c D5); absent for a crash move. */
+    /**
+     * On a `build_moved`: `drain` for a draining host's ownership release (plan 4c D5), `move` for
+     * an admin's one-build move (plan 5 D7); absent for a crash move. On a `build_move_cleared`:
+     * `cancelled`, `moved`, `owner_changed` or `build_gone`.
+     */
     cause?: string;
     /** The gating rule ids a policy refusal failed, comma-separated (spec §8.1). */
     rules?: string;
@@ -483,6 +631,11 @@ export class OwnershipIndex {
      * chose, not secrets (spec §3.1).
      */
     scope?: string;
+    /**
+     * On a `template_build_requeued` (host failover plan 5, D2): the replica build whose T.unique
+     * clash at registration queued `buildId` once more.
+     */
+    requeueOf?: string;
   }): Promise<void> {
     await this.guard(() =>
       this.redis.xAdd(
@@ -519,6 +672,7 @@ export class OwnershipIndex {
           ...(entry.toMode ? { toMode: entry.toMode } : {}),
           ...(entry.modeEpoch !== undefined ? { modeEpoch: String(entry.modeEpoch) } : {}),
           ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
+          ...(entry.requeueOf ? { requeueOf: entry.requeueOf } : {}),
         },
         { TRIM: { strategy: 'MAXLEN', strategyModifier: '~', threshold: AUDIT_MAXLEN } },
       ),

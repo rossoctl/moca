@@ -3,6 +3,7 @@ import { exchangeCredential, sessionTemplate } from '../src/exchange.js';
 import { HANDLERS, type CpDeps } from '../src/handlers.js';
 import { parseTemplates, sessionTemplatesFromEnv } from '../src/sandbox-config.js';
 import type { SessionRecord } from '../src/ownership.js';
+import { MemoryTemplateCatalog } from '../src/template-catalog.js';
 import { makeDeps, ctx, alice, codeOf, seedCredential } from './helpers/deps.js';
 
 /** Session sandbox templates (session-templates spec §3.3). */
@@ -180,5 +181,29 @@ describe('the exchange and the views', () => {
     ]);
     const d = makeDeps();
     expect((await HANDLERS.getDiscovery!(ctx({}), d)).body).not.toHaveProperty('sandboxTemplates');
+  });
+  it('discovery leaves out a retired entry whose id the catalog no longer serves; one with a registered build stays (plan 5 Task 12, review S1)', async () => {
+    const W2 = { id: 'default-w2', worker: 'sbx_default_w2', description: '', tools: [] };
+    // `default`'s imported worker retired, but the template has a registered replica: still offered.
+    const DEF = {
+      id: 'default',
+      worker: 'sbx_default',
+      description: 'the default',
+      tools: ['bash'],
+    };
+    const t = makeDeps({
+      config: {
+        sessionTemplates: [
+          ...TEMPLATES,
+          { ...DEF, retired: true as const },
+          { ...W2, retired: true as const },
+        ],
+      },
+      templates: new MemoryTemplateCatalog([...TEMPLATES, DEF, { ...W2, retired: true }]),
+    });
+    const res = await HANDLERS.getDiscovery!(ctx({}), t);
+    expect(
+      (res.body as { sandboxTemplates: { id: string }[] }).sandboxTemplates.map((x) => x.id),
+    ).toEqual(['django-django-11133', 'py312', 'default']);
   });
 });

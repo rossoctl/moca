@@ -167,6 +167,16 @@
 # started again. A worker in both `preempt` and `drain` is drained, not preempted. The whole of it is
 # in the comment before drain_ctl().
 #
+# The migration (host failover plan 5, D8, D10, D12): the inventory's limits say `migrate: true` (only
+# while the move script is there and executable: without it the old worker would be drained and left
+# stopped; final review Minor 7), so a control plane may list in the wanted answer's `migrate` a declared static worker of this host to move
+# into a store build's worker (its replica). The agent drains the old worker over its control socket
+# (unshared), stops, disables and checks it, and only then, in the --once unit, moves its workspaces
+# into the replica's shared root with migrate-workspaces.sh (SBX_MIGRATE_SCRIPT; a rename, or a verified
+# copy across filesystems, journaled and reversible), and reports `migrated` (never restarting the
+# replica, which may serve other sandboxes); any failure before that moves the keys back and starts the old worker again. An
+# undo moves exactly the migrated keys back. The whole of it is in the comment before mig_entries().
+#
 # A lock ($SBX_SRV/.activation.lock, flock) keeps a build poll and a --wanted-only run from applying
 # the wanted state at once: the one that does not get it skips, saying so.
 #
@@ -337,6 +347,12 @@
 #   SBX_AGENT_JOURNAL_TIMEOUT_S  1 to 3600, default 60 (empty is the default too): the bound on one
 #                            journal read of the egress step (its cursor check too); see the egress
 #                            step above
+#   SBX_AGENT_MIGRATE_BUDGET_S  60 to 7200, default 1800 (empty is the default too): how long one
+#                            --once run's migration step moves workspaces (migrate-workspaces.sh
+#                            --budget) before it leaves the rest to the next run; never past what is
+#                            left of the --once unit's own TimeoutStartSec (2 h), less 300 s
+#   SBX_MIGRATE_SCRIPT       default sbx-migrate-workspaces.sh beside this script (install-host.sh
+#                            --host-agent installs it), or migrate-workspaces.sh in a checkout
 #   SBX_CEPH_SESSION_TIMEOUT_S, SBX_CEPH_SESSION_AUTOCLOSE_S  optional, whole numbers of seconds, at
 #                            least 1: the CephFS MDS session_timeout and session_autoclose of the
 #                            file system SBX_SHARED is on, as the operator read them there
@@ -456,6 +472,15 @@ if [[ -z "${SBX_SHARED_ROOT_SCRIPT:-}" ]]; then
   SBX_SHARED_ROOT_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sbx-shared-root.sh"
   [[ -e "$SBX_SHARED_ROOT_SCRIPT" || ! -e "${SBX_SHARED_ROOT_SCRIPT%/*}/shared-root.sh" ]] ||
     SBX_SHARED_ROOT_SCRIPT="${SBX_SHARED_ROOT_SCRIPT%/*}/shared-root.sh"
+fi
+# sbx-migrate-workspaces.sh beside this script (install-host.sh --host-agent installs both); in a
+# checkout, migrate-workspaces.sh beside it.
+if [[ -z "${SBX_MIGRATE_SCRIPT:-}" ]]; then
+  MIGRATE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sbx-migrate-workspaces.sh"
+  [[ -e "$MIGRATE_SCRIPT" || ! -e "${MIGRATE_SCRIPT%/*}/migrate-workspaces.sh" ]] ||
+    MIGRATE_SCRIPT="${MIGRATE_SCRIPT%/*}/migrate-workspaces.sh"
+else
+  MIGRATE_SCRIPT="$SBX_MIGRATE_SCRIPT"
 fi
 : "${SBX_TEMPLATE_BUILD:=$REPO_ROOT/deploy/sbx/template-onboarding/template-build.sh}"
 : "${SBX_INSTALL_HOST:=$REPO_ROOT/deploy/sbx/install-host.sh}"
@@ -652,6 +677,10 @@ check_settings() {
   : "${SBX_AGENT_JOURNAL_TIMEOUT_S:=60}"
   [[ "$SBX_AGENT_JOURNAL_TIMEOUT_S" =~ ^[1-9][0-9]{0,3}$ ]] && ((SBX_AGENT_JOURNAL_TIMEOUT_S <= 3600)) ||
     refuse 'SBX_AGENT_JOURNAL_TIMEOUT_S must be a whole number of seconds from 1 to 3600'
+  # The migration's time budget per --once run (mig_budget); empty is the default.
+  : "${SBX_AGENT_MIGRATE_BUDGET_S:=1800}"
+  [[ "$SBX_AGENT_MIGRATE_BUDGET_S" =~ ^[1-9][0-9]{1,3}$ ]] && ((SBX_AGENT_MIGRATE_BUDGET_S >= 60 && SBX_AGENT_MIGRATE_BUDGET_S <= 7200)) ||
+    refuse 'SBX_AGENT_MIGRATE_BUDGET_S must be a whole number of seconds from 60 to 7200'
   # The Ceph session settings the inventory's fence reports (fence_report); unset is left out.
   for v in SBX_CEPH_SESSION_TIMEOUT_S SBX_CEPH_SESSION_AUTOCLOSE_S; do
     [[ -z "${!v:-}" || "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] ||
@@ -717,6 +746,7 @@ free_gb() { df -Pk "$SBX_SRV" 2>/dev/null | awk 'NR==2 { printf "%d", $4 / 10485
 
 # A file's size in bytes (GNU stat, then BSD's); empty when it is not there.
 file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || true; }
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || true; }
 
 # The records of the snapshots this host holds, as template-build.sh writes them.
 held_records() {
@@ -1120,10 +1150,11 @@ inventory() {
       printf '%s%s' "$sep" "$(jq -c --argjson r "$r" '{template: .id, manifestHash: .manifest_hash, running: $r}' "$f")"
       sep=','
     done < <(held_records)
-    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s,"drain":true%s%s}%s%s%s%s}' \
+    printf '],"copying":%s,"limits":{"activeLimit":%d,"idleLimitSeconds":%d,"buildConcurrency":%d,"diskFreeGb":%d,"diskFloorGb":%d,"startConcurrency":%d,"idleGraceSeconds":%d,"agentInstall":%s,"preempt":%s,"drain":true,"migrate":%s%s%s}%s%s%s%s}' \
       "$(copying_list)" "$SBX_ACTIVE_LIMIT" "$SBX_IDLE_LIMIT_S" "$SBX_BUILD_CONCURRENCY" "$(free_gb)" "$SBX_DISK_FLOOR_GB" \
       "$SBX_START_CONCURRENCY" "$SBX_IDLE_GRACE_S" "$([[ "$SBX_AGENT_INSTALL" == 1 ]] && echo true || echo false)" \
-      "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
+      "$([[ "$SBX_AGENT_PREEMPT" == 1 ]] && echo true || echo false)" \
+      "$([[ -x "$MIGRATE_SCRIPT" ]] && echo true || echo false)" "${secs:+,\"startSeconds\":$secs}" \
       "${SBX_SHARED:+,\"shared\":true}" "${FENCE:+,\"fence\":$FENCE}" "${SHARED_ROOT:+,\"sharedRoot\":$SHARED_ROOT}" \
       "${reg:+,\"registrySha256\":\"$reg\"}" "${ver:+,\"version\":\"$ver\"}"
   } | jq -c --argjson m "$mem" '. + $m' >"$out"
@@ -1679,6 +1710,8 @@ preemption() {
       fi
       continue
     fi
+    # A migration's worker is its steps' alone: never preempted.
+    if grep -qxF -- "$w" "$WORK/migrate.workers" 2>/dev/null; then continue; fi
     unit="sbx-worker@$w.service"
     systemctl is-active --quiet "$unit" || continue
     if [[ "$(drain_if_idle "$w")" != drained ]]; then
@@ -2111,7 +2144,7 @@ drain_sweep() {
   jq -r 'if (.preempt | type) == "array" then .preempt[] | .worker | strings else empty end' <<<"$1" 2>/dev/null >"$WORK/preempt.asked" || : >"$WORK/preempt.asked"
   while IFS=$'\t' read -r w b; do
     [[ "$w" =~ $WORKER_RE && ! -e "$SBX_SRV/drain/$w" ]] || continue
-    if grep -qxF -- "$w" "$WORK/drain.workers" "$WORK/drain.undone"; then continue; fi
+    if grep -qxF -- "$w" "$WORK/drain.workers" "$WORK/drain.undone" "$WORK/migrate.workers"; then continue; fi
     shared_worker "$w" && ! gate_closed "$w" && systemctl is-active --quiet "sbx-worker@$w.service" || continue
     if grep -qxF -- "$w" "$WORK/preempt.asked"; then skipped=1; continue; fi
     rc=0
@@ -2121,6 +2154,884 @@ drain_sweep() {
     drain_stop "$w" 'drain undone: a drain with no drain file' || true
   done <"$WORK/run.tsv"
   [[ -n "$skipped" ]] || DRAIN_SWEPT=1
+}
+
+# The migration (host failover plan 5, D8, D10, D12; the agent contract of its Task 8): the wanted
+# answer's `migrate` lists at most one entry per host, {worker (the old, declared one), toWorker
+# (the store build's worker it moves to), toBuild, ownerEpoch, graceSeconds, since, attempt, state,
+# undo, keys?, outcome?}. The cheap steps run in activation() (either unit), the file moves in the
+# --once unit's migration step (migration(), after activation, under $SBX_SRV/.migrate.lock, so a
+# --wanted-only run never waits on a copy), both under that lock (flock -n: held, skipped).
+#   - state draining: the old worker is drained over its control socket (POST /drain, no shared
+#     check: its workspaces are on this host's own root), every run until it answers drained, then
+#     stopped, disabled (`systemctl disable`: no boot starts it again) and its stop checked as the
+#     maintenance drain's (drain_attest); only then `migrate_drained`. A worker answering /drain with
+#     an HTTP error (404: older than plan 4c) is `migrate_failed worker_too_old`, its unit untouched.
+#     Then, in --once: its stop checked again (inactive, no process in its cgroups, the same
+#     InvocationID as at the stop: nothing ran it since), the prechecks (mig_prechecks: no_root,
+#     vmm_differs, idle_shorter, image_too_large), the shared root's gate open, the keys
+#     (migrate-workspaces.sh --list of its root) kept in $SBX_SRV/migrate/<old id>.keys, and the move
+#     into the target's root (SH_WORKSPACE_ROOT of each env file), journaled in $SBX_SRV/migrate/<old
+#     id>, within SBX_AGENT_MIGRATE_BUDGET_S and the unit's own bound (mig_budget); the rest the next
+#     run. Moved: `migrated {keys, openLeases}`, openLeases the moved state files with a lease open.
+#     The target is never restarted for them (final review I1: it may serve other sandboxes, sent to
+#     it before the flip): its worker ends such a record at the key's first Exec, worker_restart, as
+#     its start would (remote-worker vmpool endOpenLease).
+#   - the answer to `migrated`: 200 (or 503: sent again) keeps the files; 409 migration_refused stale,
+#     host_silent, not_open or superseded moves them back. Once sent, `migrated` is sent again until
+#     answered, whether the entry is still listed or not: the agent never rolls back for an entry
+#     that left after it was sent.
+#   - a failure before `migrated` (a precheck, a stop that is not clean, a move that failed) and an
+#     entry that leaves before it (a cancel, a failed migration): the moved keys back (--back), then
+#     the old unit enabled and started (undrained, if it never stopped), then `migrate_failed`.
+#   - state undoing (undo, keys): the target's worker drained as the maintenance drain does (behind
+#     the gate, its stop checked), `migrate_drained {undo}`; in --once both units' stops checked,
+#     exactly those keys moved back, `migrated {undo}`; on its 200 the old unit enabled and started.
+#     The target stays out of the start loop until then (and while an undo ended early is rolled
+#     forward), so no worker writes a key on the way. Each step that could drain the target or move
+#     a key out of its root first reads the entry's toOwner (mig_owned): another host's, or another
+#     epoch, and nothing moves: `migrate_failed {undo} stale` (the roll-forward follows); not known,
+#     it waits (final review I3).
+#   - state done or undone: `migrate_ack` (an undone one's old unit started first); state done with
+#     outcome undo_ended: the keys put back into the target's root (the old unit kept stopped), then
+#     `migrate_ack`. The ack clears this host's files for it.
+#   - $SBX_SRV/migrate/<old id>.state (0600, one tab-separated line, written before each step):
+#     attempt, undo (0/1), phase ('' none, asked, stopped, moving, moved, sent, migrated, back, fwd,
+#     fwd_done, undone_ok or failed:<reason>), the target's worker, the drain's NRestarts and
+#     InvocationID, migrate_drained taken (0/1), the draining line last said, the open leases moved,
+#     restarted (0/1: unused since the final review's I1, kept for the files of an earlier agent),
+#     migrate_failed taken (0/1), the 400s to migrated so far, and the reason a
+#     rollback gives.
+#   - an entry of a newer attempt (`superseded`, or listed with another attempt) is taken over
+#     (mig_adopt): its own flow from the start, the keys file and the journal kept (a re-list merges
+#     with the keys file), unless its target differs while files may be in the old one's root (moved
+#     back first). `superseded` with no entry listed (the newer attempt failed too): moved back.
+#   A worker a migration names (the old one, and an undo's target) is in neither the start loop,
+#   preemption, the lost-drain sweep nor a reinstall ($WORK/migrate.workers).
+M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''
+E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' E_EPOCH='' E_OHOST='' E_OEPOCH='' MCODE='' MREASON=''
+KEY_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' # the worker's checkKey rule (migrate-workspaces.sh's)
+ONCE_TIMEOUT_S=7200 MIGRATE_MARGIN_S=300 # sbx-host-agent.service's TimeoutStartSec=2h, kept in step by hand
+# An undo's move out of the target's root and an undo's roll-forward start no key after this long a
+# run (the script's --budget: it finishes the key it began, and moves one at least), so each --once run
+# reads the wanted state, and the target's toOwner, again between keys (final re-review R1). The
+# timeout kill is never this budget: it is what is left of the unit's bound (mig_script).
+MIGRATE_UNDO_BUDGET_S=60 MIG_CAP=''
+MIG_BAD_MAX=5 # the 400s to `migrated` before the attempt ends
+
+env_val() { (grep -E "^$1=" "$2" 2>/dev/null || true) | tail -n 1 | cut -d= -f2-; }
+mig_dir() { printf '%s/migrate' "$SBX_SRV"; }
+
+# mig_entries WANTED_JSON: the answer's `migrate` into $WORK/migrate.tsv (worker, toWorker, attempt,
+# state, undo, graceSeconds, outcome, keys comma-joined, ownerEpoch, and an undo's toOwner host and
+# epoch; `-` for none, toOwner `-` when the record is null and `?` when the answer has none), a
+# malformed one an error line.
+mig_entries() {
+  local w t a s u g o k e oh oe bad
+  : >"$WORK/migrate.tsv"
+  jq -r 'if (.migrate | type) == "array" then .migrate[]
+      | if (.worker | type) == "string" and (.toWorker | type) == "string" and (.attempt | type) == "number"
+          and (.state | type) == "string" and (.graceSeconds | type) == "number" and (.ownerEpoch | type) == "number"
+        then [.worker, .toWorker, (.attempt | tostring), .state, (if .undo == true then "1" else "0" end),
+          (.graceSeconds | tostring), (.outcome // "-" | tostring),
+          ((.keys // []) | map(strings) | if length == 0 then "-" else join(",") end), (.ownerEpoch | tostring),
+          (if has("toOwner") | not then "?" elif .toOwner == null then "-" else (.toOwner.host | tostring) end),
+          (if has("toOwner") | not then "?" elif .toOwner == null then "-" else (.toOwner.epoch | tostring) end)]
+        else ["-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"] end | @tsv
+    else empty end' <<<"$1" 2>/dev/null >"$WORK/migrate.all" || : >"$WORK/migrate.all"
+  while IFS=$'\t' read -r w t a s u g o k e oh oe; do
+    bad=''
+    [[ "$w" =~ $WORKER_RE && "$t" =~ $WORKER_RE && "$w" != "$t" && "$a" =~ ^[1-9][0-9]{0,14}$ && "$g" =~ ^(0|[1-9][0-9]{0,3})$ ]] || bad=1
+    [[ "$e" =~ ^(0|[1-9][0-9]{0,14})$ ]] || bad=1
+    [[ "$oh" == '?' && "$oe" == '?' || "$oh" == - && "$oe" == - || "$oh" =~ ^[a-z0-9][a-z0-9.-]{0,62}$ && "$oe" =~ ^(0|[1-9][0-9]{0,14})$ ]] || bad=1
+    case "$s" in draining | moved | undoing | done | undone) ;; *) bad=1 ;; esac
+    [[ -n "$bad" ]] || ((g <= 3600)) || bad=1
+    if [[ -z "$bad" && "$k" != - ]]; then
+      local x
+      for x in ${k//,/ }; do [[ "$x" =~ $KEY_RE ]] || bad=1; done
+    fi
+    if [[ -n "$bad" ]]; then
+      error 'a migrate entry is malformed: worker, toWorker, a whole attempt, a known state, graceSeconds 0-3600, workspace keys, a whole ownerEpoch and toOwner {host, epoch} or null'
+      continue
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$w" "$t" "$a" "$s" "$u" "$g" "$o" "$k" "$e" "$oh" "$oe" >>"$WORK/migrate.tsv"
+  done <"$WORK/migrate.all"
+}
+# e_get WORKER: its entry into E_*; false when the answer lists none.
+e_get() {
+  local w t a s u g o k e oh oe
+  E_TO='' E_ATT='' E_STATE='' E_UNDO=0 E_GRACE=0 E_OUTCOME='' E_KEYS='' E_EPOCH='' E_OHOST='' E_OEPOCH=''
+  while IFS=$'\t' read -r w t a s u g o k e oh oe; do
+    [[ "$w" == "$1" ]] || continue
+    E_TO="$t" E_ATT="$a" E_STATE="$s" E_UNDO="$u" E_GRACE="$g" E_OUTCOME="${o#-}" E_KEYS="${k#-}"
+    E_EPOCH="$e" E_OHOST="$oh" E_OEPOCH="$oe"
+    return 0
+  done <"$WORK/migrate.tsv"
+  return 1
+}
+# mig_owned: whether the undo's target (E_*) is this host's at the epoch the undo began with: its
+# ownership record, as the answer read it (toOwner), names this host at ownerEpoch (0); another
+# host or epoch, or no record (1: a crash takeover moved it, and that host's worker serves the
+# root); not known (2: the answer has no toOwner, the records unreadable). Keys leave the target's
+# root only on 0 (final review I3).
+mig_owned() {
+  [[ "$E_OHOST" != '?' ]] || return 2
+  [[ "$E_OHOST" == "$SBX_HOST_ID" && "$E_OEPOCH" == "$E_EPOCH" ]] || return 1
+}
+# mig_not_owned WORKER: the undo ends here, `migrate_failed {undo} stale`, its keys left forward,
+# where the records point (the control plane then lists it undo_ended, rolled forward); or, not
+# known, it waits. True when it did either.
+mig_not_owned() {
+  local rc=0
+  mig_owned || rc=$?
+  case "$rc" in
+  0) return 1 ;;
+  2) mig_said migrate_waiting "$1" "the target's ownership record is not known: no key leaves its root"; return 0 ;;
+  esac
+  error "undo of $1: the target's ownership record names ${E_OHOST/#-/no host} at epoch ${E_OEPOCH/#-/none}, not this host at $E_EPOCH: no key leaves its root, the undo ends"
+  mig_fail "$1" stale 0
+  return 0
+}
+# mig_workers: every old worker the answer or this host's state files name, one a line.
+mig_workers() {
+  local f w
+  {
+    cut -f1 "$WORK/migrate.tsv"
+    for f in "$(mig_dir)"/*.state; do
+      [[ -f "$f" ]] || continue
+      w="${f##*/}"; w="${w%.state}"
+      [[ ! "$w" =~ $WORKER_RE ]] || printf '%s\n' "$w"
+    done
+  } | awk '!seen[$0]++'
+}
+
+# mload WORKER: its state file into M_*; false (M_* empty) when it has none or it is malformed.
+mload() {
+  local f a u p t n i d s o r k q y
+  f="$(mig_dir)/$1.state"
+  M_ATT='' M_UNDO=0 M_PHASE='' M_TO='' M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''
+  [[ -f "$f" ]] || return 1
+  IFS=$'\t' read -r a u p t n i d s o r k q y <"$f" || true
+  if ! [[ "$a" =~ ^[1-9][0-9]{0,14}$ && "$t" =~ $WORKER_RE && "$u" =~ ^[01]$ ]]; then
+    error "the migration state $f is malformed: ignored"
+    return 1
+  fi
+  M_ATT="$a" M_UNDO="$u" M_PHASE="${p#-}" M_TO="$t" M_NR="${n#-}" M_INV="${i#-}" M_DRAINED="${d:-0}" M_SAID="${s#-}"
+  M_OPEN="${o:-0}" M_RST="${r:-0}" M_TOLD="${k:-0}" M_TRIES="${q:-0}" M_WHY="${y#-}"
+  [[ "$M_TRIES" =~ ^[0-9]{1,3}$ ]] || M_TRIES=0
+}
+# msave WORKER: M_* into its state file (0600, replaced whole); false when it cannot be written.
+msave() {
+  local f
+  f="$(mig_dir)/$1.state"
+  { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; } || return 1
+  (umask 077 && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$M_ATT" "$M_UNDO" "${M_PHASE:--}" "$M_TO" "${M_NR:--}" \
+    "${M_INV:--}" "$M_DRAINED" "${M_SAID:--}" "$M_OPEN" "$M_RST" "$M_TOLD" "$M_TRIES" "${M_WHY:--}" >"$f.tmp") && mv -f -- "$f.tmp" "$f"
+}
+msave_or_say() { msave "$1" || error "the migration state of worker $1 could not be written"; }
+# mclear WORKER: its state, keys and journal gone (the migration's outcome acknowledged, or rolled back).
+mclear() { rm -f -- "$(mig_dir)/$1.state" "$(mig_dir)/$1.keys" "$(mig_dir)/$1"; }
+m_new() { M_ATT="$E_ATT" M_UNDO="$E_UNDO" M_PHASE='' M_TO="$E_TO" M_NR='' M_INV='' M_DRAINED=0 M_SAID='' M_OPEN=0 M_RST=0 M_TOLD=0 M_TRIES=0 M_WHY=''; }
+# mig_adopt WORKER: the answer's newer attempt (E_*) taken over (Task 9 review M1): its own flow from
+# the start, the keys file and the journal kept, so keys an older attempt moved are found where they
+# are; saved at once, so no stale phase outlives the take-over.
+mig_adopt() {
+  m_new
+  msave "$1" || error "the migration state of worker $1 could not be written"
+  mig_said migrate_adopted "$1" "attempt $E_ATT ($E_STATE)"
+}
+
+# mig_report WORKER EVENT EXTRA_JSON: one report of the local attempt, POST .../workers/report; MCODE its
+# HTTP status (000: no answer), MREASON a 409 migration_refused's reason.
+mig_report() {
+  jq -cn --arg w "$1" --arg e "$2" --argjson a "$M_ATT" --argjson x "$3" '{event: $e, worker: $w, attempt: $a} + $x' >"$WORK/mig-report.json"
+  MCODE="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/report" "$WORK/mig-report.json" "$WORK/mig-answer.json")"
+  MREASON=''
+  [[ "$MCODE" != 409 ]] || MREASON="$(jq -r 'select(.error == "migration_refused") | .reason | strings' "$WORK/mig-answer.json" 2>/dev/null)" || MREASON=''
+}
+mig_undo_json() { if ((M_UNDO)); then printf '{"undo":true}'; else printf '{}'; fi; }
+mig_said() { say "$(jq -cn --arg a "$1" --arg w "$2" --arg y "${3:-}" '{agent: $a, worker: $w} + (if $y == "" then {} else {why: $y} end)')"; }
+
+# mig_stopped WORKER: its unit inactive (or failed) with no process left in its cgroups; and, given
+# INV, still the invocation that was stopped (nothing ran it since). WHY says what is not.
+mig_stopped() {
+  unit_props "sbx-worker@$1.service"
+  WHY=''
+  if [[ "$U_ACTIVE" != inactive && "$U_ACTIVE" != failed ]]; then WHY="unit_failed: ${U_ACTIVE:-unknown}"
+  elif [[ -n "${2:-}" && -n "$U_INV" && "$U_INV" != "$2" ]]; then WHY='unit_failed: restarted'
+  elif cgroup_left "$1"; then WHY=cgroup_left
+  fi
+  [[ -z "$WHY" ]]
+}
+# mig_stop WORKER: stopped (if it runs) and checked stopped; false, with an error line, otherwise.
+mig_stop() {
+  if systemctl is-active --quiet "sbx-worker@$1.service"; then
+    systemctl stop "sbx-worker@$1.service" || { error "stop sbx-worker@$1.service failed: no file moves while it may run; tried again next run"; return 1; }
+    STOPPED=$((STOPPED + 1))
+  fi
+  mig_stopped "$1" || { error "worker $1 is not stopped ($WHY): no file moves while it may run; tried again next run"; return 1; }
+}
+
+# mig_restore_old WORKER: the old worker serves again: enabled, and started, or (still running,
+# drained or asked to) undrained, as drain_undo does: DELETE /drain, and stopped and started again
+# when that does not undo it.
+mig_restore_old() {
+  local w="$1" unit="sbx-worker@$1.service" out rc
+  systemctl enable "$unit" || error "enable $unit failed: it does not start at boot until enabled again"
+  if systemctl is-active --quiet "$unit"; then
+    rc=0
+    out="$(drain_ctl "$w" DELETE)" || rc=$?
+    # Restarted only when it says its close has begun (draining or drained, which DELETE cannot
+    # undo); a running worker that undid the drain, never had one, or did not answer is left alone.
+    if ((rc == 0)) && jq -e '.undone == false and (.state == "draining" or .state == "drained")' >/dev/null 2>&1 <<<"$out"; then
+      systemctl stop "$unit" && systemctl start "$unit" || error "restart of $unit failed: it may refuse every exec; started again next run"
+    fi
+  else
+    if systemctl start "$unit"; then STARTED=$((STARTED + 1)); else error "start $unit failed"; fi
+  fi
+  mig_said restored "$w"
+}
+
+# mig_has_files WORKER: an earlier attempt may have moved keys: its keys file or its journal is here
+# (one taken over keeps both, mig_adopt). Then the attempt never ends by restoring the old worker:
+# the keys go back first (mig_back), whatever its own phase says (final review C1).
+mig_has_files() { [[ -e "$(mig_dir)/$1.keys" || -e "$(mig_dir)/$1" ]]; }
+# mig_to_back WORKER REASON: the rollback marked for migration() (--once), which moves the keys back
+# and only then restores the old worker and sends `migrate_failed` (mig_back).
+mig_to_back() {
+  M_UNDO=0 M_WHY="$2" M_PHASE=back
+  msave_or_say "$1"
+  mig_said migrate_rolling_back "$1" "$2: keys an earlier attempt moved go back first"
+}
+
+# mig_fail WORKER REASON RESTORE: the attempt ends before any file moved: `migrate_failed` (sent
+# again while the entry lists it), said once; with RESTORE 1 the old worker serves again first. With
+# RESTORE 1 and an earlier attempt's files here, the keys go back first (mig_to_back).
+mig_fail() {
+  if ((${3:-0} == 1)) && mig_has_files "$1"; then mig_to_back "$1" "$2"; return 0; fi
+  M_PHASE="failed:$2"
+  msave_or_say "$1"
+  ((${3:-0} == 0)) || mig_restore_old "$1"
+  mig_tell_failed "$1"
+  mig_said migrate_failed "$1" "$2"
+}
+mig_tell_failed() {
+  mig_report "$1" migrate_failed "$(jq -cn --arg r "${M_PHASE#failed:}" --argjson u "$M_UNDO" '{reason: $r} + (if $u == 1 then {undo: true} else {} end)')"
+  if [[ "$MCODE" == 200 || "$MCODE" == 409 ]]; then
+    M_TOLD=1; msave_or_say "$1"
+    printf '%s\n' "$1" >>"$WORK/migrate.told"
+  else
+    error "migrate_failed for worker $1 was not taken (HTTP $MCODE): sent again next run"
+  fi
+}
+
+# mig_drain WORKER ROLE: one step of the drain of the old worker (ROLE old: unshared, no gate, disabled
+# once stopped) or of an undo's target (ROLE target: behind the gate, as the maintenance drain), from
+# M_PHASE '' or asked; at a clean stop M_PHASE is stopped and `migrate_drained` reported.
+mig_drain() {
+  local u="$1" role="$2" unit="sbx-worker@$1.service" out rc st said
+  if [[ "$role" == target ]] && gate_holds "$u"; then return 0; fi
+  unit_props "$unit"
+  if [[ "$M_PHASE" == asked ]]; then
+    if [[ "$U_NR" != "$M_NR" ]] || [[ -n "$M_INV" && -n "$U_INV" && "$U_INV" != "$M_INV" ]]; then
+      mig_fail "$M_KEYW" 'unit_failed: restarted' "$([[ "$role" == old ]] && echo 1 || echo 0)"; return 0
+    fi
+    case "$U_ACTIVE" in
+    active) ;;
+    inactive | failed) mig_idle "$u" "$role"; return 0 ;;
+    *) return 0 ;;
+    esac
+  else
+    case "$U_ACTIVE" in
+    active)
+      M_PHASE=asked M_NR="$U_NR" M_INV="$U_INV" M_SAID=''
+      msave "$M_KEYW" || { error "the migration state of worker $M_KEYW could not be written: $u not asked to drain"; return 0; }
+      ;;
+    inactive | failed) mig_idle "$u" "$role"; return 0 ;;
+    *) return 0 ;;
+    esac
+  fi
+  rc=0
+  out="$(drain_ctl "$u" POST "$E_GRACE")" || rc=$?
+  if ((rc == 22)); then
+    # An older worker has no /drain: it never drained, so it is left as it is (unless an earlier
+    # attempt's keys are to go back first).
+    if [[ "$role" == old ]] && mig_has_files "$M_KEYW"; then mig_to_back "$M_KEYW" worker_too_old; return 0; fi
+    M_PHASE=failed:worker_too_old; msave_or_say "$M_KEYW"; mig_tell_failed "$M_KEYW"; mig_said migrate_failed "$M_KEYW" worker_too_old
+    return 0
+  fi
+  st="$(jq -r 'select(type == "object") | .state | strings' <<<"$out" 2>/dev/null)" || st=''
+  if ((rc != 0)) || [[ "$st" != draining && "$st" != drained ]]; then mig_fail "$M_KEYW" no_answer "$([[ "$role" == old ]] && echo 1 || echo 0)"; return 0; fi
+  if [[ "$st" == draining ]]; then
+    said="draining:$(jq -r '"\(.inFlight):\(.leaseVMs)"' <<<"$out" 2>/dev/null)" || said=draining
+    if [[ "$M_SAID" != "$said" ]]; then
+      say "$(jq -c --arg w "$u" '{agent: "draining", worker: $w, inFlight, leaseVMs, why: "migration"}' <<<"$out")"
+      M_SAID="$said"
+    fi
+    msave_or_say "$M_KEYW"
+    return 0
+  fi
+  if ! systemctl stop "$unit"; then mig_fail "$M_KEYW" 'unit_failed: stop failed' "$([[ "$role" == old ]] && echo 1 || echo 0)"; return 0; fi
+  STOPPED=$((STOPPED + 1))
+  say "{\"agent\":\"stopped\",\"worker\":\"$u\",\"was\":\"drained\",\"why\":\"migration\"}"
+  mig_stopped_now "$u" "$role"
+}
+# mig_idle WORKER ROLE: its unit not running at the drain: a clean last exit (success/0, or for a
+# shared target a cut since it) and empty cgroups is a stop; anything else fails the attempt.
+mig_idle() {
+  local u="$1" role="$2"
+  if cgroup_left "$u"; then mig_fail "$M_KEYW" cgroup_left "$([[ "$role" == old ]] && echo 1 || echo 0)"; return 0; fi
+  if [[ "$role" == target ]]; then gate_fresh "$u" || return 0; fi
+  if [[ "$U_RESULT" == success && "$U_STATUS" == 0 ]] || { [[ "$role" == target ]] && cut_since_exit "sbx-worker@$u.service"; }; then
+    M_NR="$U_NR" M_INV="$U_INV"
+    mig_stopped_now "$u" "$role"
+    return 0
+  fi
+  mig_fail "$M_KEYW" "unit_failed: ${U_RESULT:-unknown}/${U_STATUS:-unknown}" "$([[ "$role" == old ]] && echo 1 || echo 0)"
+}
+# mig_stopped_now WORKER ROLE: the stop just made (or found) checked as the drain's (drain_attest:
+# inactive, success/0, the NRestarts and InvocationID asked, empty cgroups); the old one disabled
+# first; then stopped and `migrate_drained`.
+mig_stopped_now() {
+  local u="$1" role="$2"
+  if [[ "$role" == old ]] && ! systemctl disable "sbx-worker@$u.service"; then
+    mig_fail "$M_KEYW" 'unit_failed: disable failed' 1; return 0
+  fi
+  D_NR="$M_NR" D_INV="$M_INV"
+  if ! drain_attest "$u"; then mig_fail "$M_KEYW" "$WHY" "$([[ "$role" == old ]] && echo 1 || echo 0)"; return 0; fi
+  M_INV="$U_INV" M_PHASE=stopped
+  msave "$M_KEYW" || { error "the migration state of worker $M_KEYW could not be written: its move waits"; return 0; }
+  mig_said migrate_stopped "$u"
+  mig_drained
+}
+mig_drained() {
+  ((M_DRAINED == 0)) || return 0
+  mig_report "$M_KEYW" migrate_drained "$(mig_undo_json)"
+  if [[ "$MCODE" == 200 ]]; then M_DRAINED=1; msave_or_say "$M_KEYW"; else error "migrate_drained for worker $M_KEYW was not taken (HTTP $MCODE): sent again next run"; fi
+}
+
+# mig_ack WORKER: `migrate_ack` of the entry's outcome; taken, this host's files for it go.
+mig_ack() {
+  M_ATT="$E_ATT" M_UNDO="$E_UNDO"
+  mig_report "$1" migrate_ack "$(mig_undo_json)"
+  if [[ "$MCODE" == 200 ]]; then
+    mclear "$1"
+    printf '%s\n' "$1" >>"$WORK/migrate.acked"
+    mig_said migrate_acked "$1" "$E_STATE${E_OUTCOME:+ $E_OUTCOME}"
+  else
+    error "migrate_ack for worker $1 was not taken (HTTP $MCODE): sent again next run"
+  fi
+}
+
+# mig_activation WANTED_JSON: the cheap steps of each migration (see above), in activation() after the
+# stops; then $WORK/migrate.workers, the workers the other steps leave alone.
+mig_activation() {
+  local w
+  mig_entries "$1"
+  : >"$WORK/migrate.workers"; : >"$WORK/migrate.acked"
+  exec 6>"$SBX_SRV/.migrate.lock"
+  if flock -n 6; then
+    while IFS= read -r w; do mig_apply "$w"; done < <(mig_workers)
+  elif [[ -s "$WORK/migrate.tsv" ]] || compgen -G "$(mig_dir)/*.state" >/dev/null; then
+    say '{"agent":"skipped","why":"a migration step holds the migration lock: its drain and acknowledgements wait for the next run"}'
+  fi
+  exec 6>&-
+  while IFS= read -r w; do
+    printf '%s\n' "$w" >>"$WORK/migrate.workers"
+    # Acknowledged this run: its outcome is final, and an undo's target is free to start.
+    if grep -qxF -- "$w" "$WORK/migrate.acked"; then continue; fi
+    if e_get "$w" && { [[ "$E_STATE" == undoing ]] || [[ "$E_STATE" == "done" && "$E_OUTCOME" == undo_ended ]]; }; then
+      printf '%s\n' "$E_TO" >>"$WORK/migrate.workers"
+    elif mload "$w" 2>/dev/null && ((M_UNDO == 1)) && [[ "$M_PHASE" != undone_ok ]]; then
+      printf '%s\n' "$M_TO" >>"$WORK/migrate.workers"
+    fi
+  done < <(mig_workers)
+}
+
+# mig_told_here WORKER: its migrate_failed was taken in this run already (the --once run's early
+# file step), so the activation after it sends it no second time.
+mig_told_here() { grep -qxF -- "$1" "$WORK/migrate.told" 2>/dev/null; }
+# mig_told_or_clear WORKER: a failed attempt's files go once its migrate_failed was taken; sent again
+# until it is (review S3).
+mig_told_or_clear() {
+  ((M_TOLD == 1)) || mig_tell_failed "$1"
+  ((M_TOLD == 0)) || mclear "$1"
+}
+
+# mig_apply WORKER: one old worker's cheap step this run.
+mig_apply() {
+  local w="$1" has=0
+  M_KEYW="$w"
+  mload "$w" && has=1
+  if ! e_get "$w"; then
+    # Its entry left: before any file moved, the old worker serves again; the rest is migration()'s.
+    ((has)) || return 0
+    if ((M_UNDO == 0)); then
+      case "$M_PHASE" in
+      '' | asked | stopped)
+        # Nothing this attempt moved; an earlier one's keys (taken over) go back first.
+        if mig_has_files "$w"; then mig_to_back "$w" entry_left
+        else mig_restore_old "$w"; mclear "$w"; mig_said migrate_rolled_back "$w" entry_left; fi ;;
+      failed:*) mig_told_or_clear "$w" ;;
+      esac
+    else
+      case "$M_PHASE" in
+      '' | asked | stopped | undone_ok | fwd_done) mclear "$w" ;;
+      failed:*) mig_told_or_clear "$w" ;;
+      esac
+    fi
+    return 0
+  fi
+  case "$E_STATE" in
+  draining)
+    ((E_UNDO == 0)) || return 0
+    if ((has)) && [[ "$M_ATT" != "$E_ATT" || "$M_UNDO" != 0 ]]; then
+      # Another attempt's: taken over; one that may have left files in another target's root is
+      # migration()'s to move back first.
+      if [[ "$M_TO" != "$E_TO" ]]; then
+        case "$M_PHASE" in moving | moved | sent | back | fwd) return 0 ;; esac
+      fi
+      mig_adopt "$w"; has=1
+    fi
+    ((has)) || { m_new; M_UNDO=0; }
+    case "$M_PHASE" in
+    '' | asked) mig_drain "$w" old ;;
+    stopped) mig_drained ;;
+    failed:*) mig_told_here "$w" || mig_tell_failed "$w" ;;
+    esac ;;
+  undoing)
+    ((E_UNDO == 1)) || return 0
+    if ((has)) && [[ "$M_ATT" != "$E_ATT" || "$M_UNDO" != 1 ]]; then
+      if [[ "$M_TO" != "$E_TO" ]]; then
+        case "$M_PHASE" in moving | moved | sent | back | fwd) return 0 ;; esac
+      fi
+      mig_adopt "$w"; has=1
+    fi
+    ((has)) || m_new
+    case "$M_PHASE" in
+    '' | asked) mig_not_owned "$w" || mig_drain "$E_TO" target ;;
+    stopped) mig_drained ;;
+    failed:*) mig_told_here "$w" || mig_tell_failed "$w" ;;
+    esac ;;
+  done)
+    if [[ "$E_OUTCOME" == undo_ended ]]; then
+      # Rolled forward (migration()) before the ack, so the target's keys are all back first.
+      ((has)) && [[ "$M_ATT" == "$E_ATT" && "$M_PHASE" == fwd_done ]] && mig_ack "$w"
+      return 0
+    fi
+    ((E_UNDO == 0)) || return 0
+    # The records follow the files: they stay where they are; the old unit stays stopped and disabled.
+    mig_ack "$w" ;;
+  undone)
+    # The old worker serves its keys again (started on the undo's 200; again here if that was lost).
+    systemctl is-active --quiet "sbx-worker@$w.service" || mig_restore_old "$w"
+    mig_ack "$w" ;;
+  esac
+}
+
+# mig_budget: the seconds the move may take this run: SBX_AGENT_MIGRATE_BUDGET_S, within what is left
+# of the --once unit's own bound (ONCE_TIMEOUT_S, less MIGRATE_MARGIN_S for the report); 0 or less, none.
+mig_budget() {
+  local left=$((ONCE_TIMEOUT_S - MIGRATE_MARGIN_S - SECONDS)) b="$SBX_AGENT_MIGRATE_BUDGET_S"
+  [[ -z "$MIG_CAP" ]] || ((b <= MIG_CAP)) || b="$MIG_CAP"
+  if ((left < b)); then printf '%d' "$left"; else printf '%d' "$b"; fi
+}
+# mig_script_undo ARGS...: mig_script for an undo's moves (--back, the roll-forward), within
+# MIGRATE_UNDO_BUDGET_S.
+mig_script_undo() {
+  local rc=0
+  MIG_CAP="$MIGRATE_UNDO_BUDGET_S"
+  mig_script "$@" || rc=$?
+  MIG_CAP=''
+  return "$rc"
+}
+# mig_script ARGS...: migrate-workspaces.sh with the gate's state directory, under timeout when the
+# host has it. --budget (mig_budget) stops the script between keys only; the kill comes at what is
+# left of the unit's own bound, never at the budget, since a key's copy killed mid-way starts again
+# from the beginning on the next run (its journal says `copying`): a kill at the budget would stop a
+# key longer than one budget at the same point on every run (PR #1457 review). Its exit status is the
+# script's (124 or 137: stopped at the bound, a resume).
+mig_script() {
+  local b left pre=()
+  b="$(mig_budget)" left=$((ONCE_TIMEOUT_S - MIGRATE_MARGIN_S - SECONDS))
+  ! command -v timeout >/dev/null || pre=(timeout -k 30 "$((left + MIGRATE_MARGIN_S / 2))")
+  SBX_SHARED_STATE="$SHARED_STATE_DIR" ${pre[@]+"${pre[@]}"} "$MIGRATE_SCRIPT" --budget "$b" "$@" </dev/null >"$WORK/mig-move.out" 2>&1
+}
+mig_script_why() { tail -n 1 "$WORK/mig-move.out" | sed -n 's/^migrate-workspaces.sh: \([a-z_]*\): .*/\1/p'; }
+
+# mig_roots OLD TARGET: MF and MT, each worker's SH_WORKSPACE_ROOT (its env file's); false when
+# either has none.
+mig_roots() {
+  MF="$(env_val SH_WORKSPACE_ROOT "$SBX_ENV_DIR/workers/$1.env")" MT="$(env_val SH_WORKSPACE_ROOT "$SBX_ENV_DIR/workers/$2.env")"
+  [[ "$MF" =~ $PLAIN_PATH_RE && "$MT" =~ $PLAIN_PATH_RE && "$MF" != "$MT" ]]
+}
+
+# mig_prechecks OLD TARGET: before any file moves (D12); WHY is the reason and its words when one fails.
+#   no_root: either env file or root missing; vmm_differs: SH_VMM (the unit's firecracker unless the
+#   env file says) differs; idle_shorter: the target's SH_WORKSPACE_IDLE (whole hours) is shorter
+#   than the old one's, or either cannot be read (its start sweep would reclaim moved workspaces the
+#   old one kept); image_too_large, on Firecracker: the old SH_WORKSPACE_IMAGE_MB, or its largest
+#   workspace.img, above the target snapshot's workspace drive (workspace_mb in its manifest, 2048
+#   for one built before the field: CheckWorkspaceImage's rule).
+mig_prechecks() {
+  local o="$SBX_ENV_DIR/workers/$1.env" t="$SBX_ENV_DIR/workers/$2.env" ov tv oi ti omb drive m f s
+  WHY=''
+  if ! [[ -f "$o" && -f "$t" ]] || ! mig_roots "$1" "$2" || ! [[ -d "$MF" && -d "$MT" ]]; then
+    WHY="no_root: the workspace roots of $1 (${MF:-none}) and $2 (${MT:-none}) must both exist"; return 1
+  fi
+  ov="$(env_val SH_VMM "$o")" tv="$(env_val SH_VMM "$t")"
+  ov="${ov:-firecracker}" tv="${tv:-firecracker}"
+  [[ "$ov" == "$tv" ]] || { WHY="vmm_differs: $1 runs $ov, $2 $tv"; return 1; }
+  oi="$(env_val SH_WORKSPACE_IDLE "$o")" ti="$(env_val SH_WORKSPACE_IDLE "$t")"
+  if ! [[ "$oi" =~ ^[1-9][0-9]{0,5}h$ && "$ti" =~ ^[1-9][0-9]{0,5}h$ ]] || ((${ti%h} < ${oi%h})); then
+    WHY="idle_shorter: $2's SH_WORKSPACE_IDLE (${ti:-none}) is shorter than $1's (${oi:-none}), or unreadable"; return 1
+  fi
+  [[ "$ov" == firecracker ]] || return 0
+  omb="$(env_val SH_WORKSPACE_IMAGE_MB "$o")"
+  [[ "$omb" =~ ^[0-9]{1,9}$ ]] || omb=0
+  for f in "$MF"/*/workspace.img; do
+    [[ -f "$f" ]] || continue
+    s="$(file_size "$f")"
+    [[ "$s" =~ ^[0-9]+$ ]] || continue
+    s=$(((s + 1048575) / 1048576))
+    ((s <= omb)) || omb="$s"
+  done
+  m="$(env_val SH_SNAPSHOT_DIR "$t")/$(env_val SH_SNAPSHOT_IMAGE "$t")/manifest.json"
+  if ! drive="$(jq -er '(.workspace_mb // 2048) | numbers | floor' "$m" 2>/dev/null)"; then
+    WHY="image_too_large: the target's snapshot manifest $m cannot be read for its workspace drive"; return 1
+  fi
+  ((omb <= drive)) || { WHY="image_too_large: $1's workspace images are up to $omb MiB, above $2's snapshot drive of $drive MiB"; return 1; }
+}
+
+# mig_open_leases: how many moved keys' state files in the target's root have a lease open.
+mig_open_leases() {
+  local k n=0
+  while IFS= read -r k; do
+    [[ "$k" =~ $KEY_RE ]] || continue
+    if jq -e '.open != null' "$MT/.lease-state/$k.json" >/dev/null 2>&1; then n=$((n + 1)); fi
+  done <"$(mig_dir)/$M_KEYW.keys"
+  printf '%d' "$n"
+}
+mig_keys_args() {
+  local k
+  MKEYS=()
+  [[ -f "$(mig_dir)/$M_KEYW.keys" ]] || return 0
+  while IFS= read -r k; do [[ ! "$k" =~ $KEY_RE ]] || MKEYS+=("$k"); done <"$(mig_dir)/$M_KEYW.keys"
+}
+mig_gate_ok() {
+  [[ -n "${SBX_SHARED:-}" ]] || { error "worker $M_KEYW: a migration moves into a shared root, and SBX_SHARED is not set on this host"; return 1; }
+  shared_status
+  [[ "$SHARED_STATE" == ok ]] || { mig_said migrate_waiting "$M_KEYW" "the shared root's gate is not ok (${SHARED_STATE:-unknown})"; return 1; }
+}
+
+# mig_sweep_marks: the expired moved marks dropped (Task 9 review S1): each shared worker's root
+# (SH_WORKSPACE_ROOT of an env file with SH_WORKSPACE_SHARED=1) loses every .moved-<key> older than
+# MOVED_MARK_LIFE_S by its content (the time in seconds; its mtime when that is not a time). The
+# worker refuses an Exec for a key while its mark is younger (MovedMarkLife, remote-worker vmpool
+# moved.go) and drops old ones at its own start; this sweeps the roots of workers that run for good.
+# --once only, with the shared root's gate ok (it reads the shared storage).
+MOVED_MARK_LIFE_S=3720
+mig_sweep_marks() {
+  local env root m t now n=0
+  [[ -n "${SBX_SHARED:-}" ]] || return 0
+  shared_status
+  [[ "$SHARED_STATE" == ok ]] || return 0
+  now="$(date +%s)"
+  for env in "$SBX_ENV_DIR"/workers/*.env; do
+    [[ -f "$env" && "$(env_val SH_WORKSPACE_SHARED "$env")" == 1 ]] || continue
+    root="$(env_val SH_WORKSPACE_ROOT "$env")"
+    [[ "$root" =~ $PLAIN_PATH_RE && -d "$root" ]] || continue
+    for m in "$root"/.moved-*; do
+      [[ -f "$m" && "${m##*/.moved-}" =~ $KEY_RE ]] || continue
+      t="$(head -c 32 "$m" 2>/dev/null | tr -d '[:space:]')" || t=''
+      [[ "$t" =~ ^[1-9][0-9]{0,11}$ ]] || t="$(file_mtime "$m")"
+      [[ "$t" =~ ^[0-9]+$ ]] && ((now - t >= MOVED_MARK_LIFE_S)) || continue
+      rm -f -- "$m" && n=$((n + 1))
+    done
+  done
+  ((n == 0)) || say "{\"agent\":\"moved_marks_dropped\",\"count\":$n}"
+}
+
+# migration: the --once step (see above), under the lock: before the builds when a migration is under
+# way here, else after activation; before distribution either way.
+migration() {
+  local wanted='' w
+  [[ ! -s "$WORK/wanted.json" ]] || wanted="$(<"$WORK/wanted.json")"
+  if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$wanted"; then
+    wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted")" || { error 'wanted state unreadable: the migration step skipped'; return 0; }
+  fi
+  mig_entries "$wanted"
+  mig_sweep_marks
+  [[ -s "$WORK/migrate.tsv" ]] || compgen -G "$(mig_dir)/*.state" >/dev/null || return 0
+  [[ -x "$MIGRATE_SCRIPT" ]] || { error "no migrate-workspaces.sh at $MIGRATE_SCRIPT (SBX_MIGRATE_SCRIPT; install-host.sh --host-agent installs it): no workspace moves"; return 0; }
+  exec 6>"$SBX_SRV/.migrate.lock"
+  if ! flock -n 6; then
+    say '{"agent":"skipped","why":"another run holds the migration lock: the move waits for the next poll"}'
+    exec 6>&-
+    return 0
+  fi
+  if (($(mig_budget) < 1)); then
+    say '{"agent":"skipped","why":"this run has used its time: the move waits for the next poll"}'
+  else
+    while IFS= read -r w; do mig_move "$w"; done < <(mig_workers)
+  fi
+  exec 6>&-
+}
+
+# mig_move WORKER: one old worker's file step this run.
+mig_move() {
+  local w="$1" has=0 ent=0
+  M_KEYW="$w"
+  mload "$w" && has=1
+  e_get "$w" && ent=1
+  if ((has)); then
+    case "$M_PHASE" in
+    sent)
+      # Its outcome listed: activation() acknowledges it. Otherwise sent again, whatever the answer lists.
+      ((ent)) && [[ "$E_ATT" == "$M_ATT" && ("$E_STATE" == "done" || "$E_STATE" == undone) ]] && return 0
+      mig_send "$w"; return 0 ;;
+    back) mig_back "$w"; return 0 ;;
+    fwd) mig_rollfwd "$w"; return 0 ;;
+    esac
+  fi
+  if ((ent == 0)); then
+    ((has)) || return 0
+    case "$M_PHASE" in
+    moving | moved)
+      if ((M_UNDO == 0)); then M_WHY=entry_left M_PHASE=back; msave_or_say "$w"; mig_back "$w"
+      else E_KEYS=''; M_PHASE=fwd; msave_or_say "$w"; mig_rollfwd "$w"; fi ;;
+    esac
+    return 0
+  fi
+  case "$E_STATE" in
+  draining)
+    ((has)) || return 0
+    if [[ "$M_ATT" != "$E_ATT" || "$M_UNDO" != 0 ]]; then
+      # Files of an attempt to another target: back first (the newer attempt starts from the old root).
+      case "$M_PHASE" in
+      moving | moved | sent | back | fwd)
+        if [[ "$M_TO" != "$E_TO" ]]; then M_WHY=superseded M_PHASE=back; msave_or_say "$w"; mig_back "$w"; return 0; fi ;;
+      esac
+      mig_adopt "$w"
+      return 0
+    fi
+    case "$M_PHASE" in stopped | moving | moved) mig_forward "$w" ;; esac ;;
+  undoing)
+    ((has)) && [[ "$M_ATT" == "$E_ATT" && "$M_UNDO" == 1 ]] || return 0
+    case "$M_PHASE" in stopped | moving | moved) mig_undo_move "$w" ;; esac ;;
+  moved)
+    # Taken and being rewritten, with no state here (lost): `migrated` again, the records follow.
+    if ((has == 0)) || [[ "$M_ATT" != "$E_ATT" ]]; then m_new; M_UNDO=0; fi
+    [[ -f "$(mig_dir)/$w.keys" ]] || : >"$(mig_dir)/$w.keys"
+    M_PHASE=sent; msave_or_say "$w"; mig_send "$w" ;;
+  done)
+    [[ "$E_OUTCOME" == undo_ended ]] || return 0
+    if ((has == 0)) || [[ "$M_ATT" != "$E_ATT" ]]; then m_new; fi
+    [[ "$M_PHASE" == fwd_done ]] && return 0
+    M_PHASE=fwd; msave_or_say "$w"; mig_rollfwd "$w" ;;
+  esac
+}
+
+# mig_forward WORKER: the move of a draining migration, from stopped, moving or moved.
+mig_forward() {
+  local w="$1" rc n
+  # Nothing ran the old worker since its checked stop; then the prechecks; then the gate.
+  if ! mig_stopped "$w" "$M_INV"; then mig_end "$w" "$WHY"; return 0; fi
+  if [[ "$M_PHASE" != moved ]] && ! mig_prechecks "$w" "$M_TO"; then mig_end "$w" "${WHY%%:*}" "$WHY"; return 0; fi
+  mig_roots "$w" "$M_TO" || { mig_end "$w" no_root; return 0; }
+  if [[ "$M_PHASE" == stopped ]]; then
+    mig_gate_ok || return 0
+    { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; }
+    # Merged with the keys an earlier attempt listed (and may have moved): never a shorter list.
+    if ! { "$MIGRATE_SCRIPT" --list "$MF" 2>"$WORK/mig-move.out" && { cat "$(mig_dir)/$w.keys" 2>/dev/null || true; }; } | { grep -E "$KEY_RE" || true; } | sort -u >"$(mig_dir)/$w.keys.tmp" ||
+      ! mv -f -- "$(mig_dir)/$w.keys.tmp" "$(mig_dir)/$w.keys"; then
+      error "the keys of $MF could not be listed: $(tail -n 1 "$WORK/mig-move.out")"; return 0
+    fi
+    M_PHASE=moving
+    msave "$w" || { error "the migration state of worker $w could not be written: nothing moved"; return 0; }
+  fi
+  if [[ "$M_PHASE" == moving ]]; then
+    mig_gate_ok || return 0
+    mig_keys_args
+    rc=0
+    mig_script --journal "$(mig_dir)/$w" "$MF" "$MT" ${MKEYS[@]+"${MKEYS[@]}"} || rc=$?
+    case "$rc" in
+    0) M_PHASE=moved; msave_or_say "$w"; mig_said migrate_moved "$w" "$((${#MKEYS[@]})) key(s) into $MT" ;;
+    75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
+    *) mig_end "$w" "move_failed: $(mig_script_why)" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
+    esac
+  fi
+  # A moved lease left open is the target worker's to end, at the key's first Exec: no restart.
+  n="$(mig_open_leases)"
+  M_OPEN="$n" M_PHASE=sent
+  msave "$w" || { error "the migration state of worker $w could not be written: migrated waits"; return 0; }
+  mig_send "$w"
+}
+
+# mig_end WORKER REASON [DETAIL]: a draining attempt ends before `migrated`: nothing moved yet
+# (stopped, and no earlier attempt's files), the old worker serves again and `migrate_failed`; some
+# keys may have moved, back first.
+mig_end() {
+  [[ -z "${3:-}" ]] || error "migration of $1: $3"
+  if [[ "$M_PHASE" == stopped ]] && ! mig_has_files "$1"; then mig_fail "$1" "$2" 1; return 0; fi
+  M_WHY="$2" M_PHASE=back
+  msave_or_say "$1"
+  mig_back "$1"
+}
+
+# mig_send WORKER: `migrated` (or {undo}) for the local attempt, and what its answer says (see above).
+mig_send() {
+  local w="$1" x
+  if ((M_UNDO)); then x='{"undo":true}'
+  else x="$(jq -Rsc --argjson o "$M_OPEN" '{keys: (split("\n") | map(select(length > 0))), openLeases: $o}' <"$(mig_dir)/$w.keys")"; fi
+  mig_report "$w" migrated "$x"
+  if [[ "$MCODE" == 200 ]]; then
+    if ((M_UNDO)); then
+      # The records name the old worker again: it serves its keys; the target leaves the hold.
+      M_PHASE=undone_ok; msave_or_say "$w"
+      mig_restore_old "$w"
+      mig_said migrate_undone "$w"
+    else
+      M_PHASE=migrated; msave_or_say "$w"
+      mig_said migrated "$w" "the records follow the files to $M_TO"
+    fi
+    return 0
+  fi
+  case "$MCODE:$MREASON" in
+  409:stale | 409:host_silent | 409:not_open)
+    mig_said migrate_refused "$w" "$MREASON"
+    if ((M_UNDO)); then E_KEYS=''; M_PHASE=fwd; msave_or_say "$w"; mig_rollfwd "$w"
+    else M_WHY="$MREASON" M_PHASE=back; msave_or_say "$w"; mig_back "$w"; fi ;;
+  409:superseded) mig_superseded "$w" ;;
+  400:*)
+    # A body this control plane cannot take: sent again a bounded number of times, then failed.
+    M_TRIES=$((M_TRIES + 1)); msave_or_say "$w"
+    if ((M_TRIES < MIG_BAD_MAX)); then error "migrated for worker $w was refused 400 ($M_TRIES of $MIG_BAD_MAX): sent again next run"; return 0; fi
+    error "migrated for worker $w was refused 400 $MIG_BAD_MAX times: the attempt ends here"
+    if ((M_UNDO)); then M_PHASE=failed:migrated_refused; mig_tell_failed "$w"; E_KEYS=''; M_PHASE=fwd; msave_or_say "$w"; mig_rollfwd "$w"
+    else M_WHY=migrated_refused M_PHASE=back; msave_or_say "$w"; mig_back "$w"; fi ;;
+  *) error "migrated for worker $w was not taken (HTTP $MCODE${MREASON:+ $MREASON}): sent again next run" ;;
+  esac
+}
+
+# mig_superseded WORKER: `migrated` answered superseded: a newer attempt exists. The answer read
+# again: its entry, of a newer attempt to the same target, is taken over (mig_adopt, the files kept
+# for it); one to another target, or none at all (the newer attempt failed too: the records name
+# the old worker), moves the keys back. An answer that still lists this attempt is a stale read:
+# sent again next run.
+mig_superseded() {
+  local w="$1" wanted
+  mig_said migrate_refused "$w" superseded
+  wanted="$(api GET "/v1/hosts/$SBX_HOST_ID/wanted")" || { error "superseded: the wanted state is unreadable: migrated sent again next run"; return 0; }
+  mig_entries "$wanted"
+  if e_get "$w"; then
+    if ((E_ATT <= M_ATT)); then error "superseded, but the answer lists attempt $E_ATT: migrated sent again next run"; return 0; fi
+    if [[ "$E_TO" == "$M_TO" ]]; then mig_adopt "$w"; return 0; fi
+  fi
+  M_UNDO=0 M_WHY=superseded M_PHASE=back
+  msave_or_say "$w"
+  mig_back "$w"
+}
+
+# mig_back WORKER: a forward attempt rolled back: the old worker kept stopped, every key it moved back
+# (the keys file, --back with the journal), and only then the old unit enabled and started, then
+# `migrate_failed` with the reason. A run that cannot finish it resumes next run.
+mig_back() {
+  local w="$1" rc
+  mig_stop "$w" || return 0
+  mig_keys_args
+  if ((${#MKEYS[@]} > 0)); then
+    mig_roots "$w" "$M_TO" || { error "migration of $w: no workspace roots to move its keys back between: rolled back next run"; return 0; }
+    rc=0
+    mig_script --back --journal "$(mig_dir)/$w" "$MF" "$MT" "${MKEYS[@]}" || rc=$?
+    case "$rc" in
+    0) ;;
+    75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
+    *) error "migration of $w: moving its keys back failed ($(tail -n 1 "$WORK/mig-move.out")): tried again next run"; return 0 ;;
+    esac
+  fi
+  mig_restore_old "$w"
+  # Kept failed:<reason> until migrate_failed is taken (review S3); then this host's files go.
+  M_PHASE="failed:${M_WHY:-entry_left}" M_TOLD=0
+  msave_or_say "$w"
+  mig_tell_failed "$w"
+  ((M_TOLD == 0)) || mclear "$w"
+  mig_said migrate_rolled_back "$w" "${M_WHY:-entry_left}"
+}
+
+# mig_undo_move WORKER: the keys of an undo moved back, from stopped, moving or moved; then `migrated {undo}`.
+mig_undo_move() {
+  local w="$1" rc
+  # Only out of a root this host still serves (I3): read again from this run's answer.
+  mig_not_owned "$w" && return 0
+  if ! mig_stopped "$M_TO" "$M_INV"; then mig_fail "$w" "$WHY" 0; return 0; fi
+  if ! mig_stopped "$w"; then mig_fail "$w" "old $WHY" 0; return 0; fi
+  mig_roots "$w" "$M_TO" || { mig_fail "$w" no_root 0; return 0; }
+  if [[ "$M_PHASE" == stopped ]]; then
+    mig_gate_ok || return 0
+    { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; }
+    (umask 077 && tr ',' '\n' <<<"$E_KEYS" | grep -E "$KEY_RE" >"$(mig_dir)/$w.keys" || true)
+    M_PHASE=moving
+    msave "$w" || { error "the migration state of worker $w could not be written: nothing moved"; return 0; }
+  fi
+  if [[ "$M_PHASE" == moving ]]; then
+    mig_gate_ok || return 0
+    mig_keys_args
+    if ((${#MKEYS[@]} > 0)); then
+      rc=0
+      mig_script_undo --back --journal "$(mig_dir)/$w" "$MF" "$MT" "${MKEYS[@]}" || rc=$?
+      case "$rc" in
+      0) ;;
+      75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
+      *) error "migration of $w: the undo's move failed: $(tail -n 1 "$WORK/mig-move.out")"; mig_fail "$w" "move_failed: $(mig_script_why)" 0; return 0 ;;
+      esac
+    fi
+    M_PHASE=moved; msave_or_say "$w"
+  fi
+  M_PHASE=sent
+  msave "$w" || { error "the migration state of worker $w could not be written: migrated waits"; return 0; }
+  mig_send "$w"
+}
+
+# mig_moved_back WORKER KEY: the journal says KEY went back (a back- step), this undo's or a rollback's.
+mig_moved_back() { awk -v k="$2" '$1 == k && $2 ~ /^back-/ { f = 1 } END { exit !f }' "$(mig_dir)/$1" 2>/dev/null; }
+# mig_rollfwd WORKER: an undo that ended before every key was back, rolled forward: the old unit kept
+# stopped and disabled, the keys (the entry's, else the keys file) put back into the target's root.
+# Only a key that went back is placed: its .moved-<key> mark still in the target's root, so the
+# worker serving that root (here, or after a takeover another host's) refuses it until it is in
+# place, and the move script drops the mark only then (final review I3); or its move back in the
+# journal (its mark expired since: no token for it lives, and its sandboxes answer 503 until the
+# ack). So the target is never stopped for it (I1). A key in the old root with neither is left
+# there, named for the operator. Then fwd_done (activation() acks it).
+mig_rollfwd() {
+  local w="$1" rc k need='' roll=() left=()
+  { [[ -d "$(mig_dir)" ]] || mkdir -m 0700 "$(mig_dir)"; }
+  if [[ -n "$E_KEYS" ]]; then (umask 077 && tr ',' '\n' <<<"$E_KEYS" | grep -E "$KEY_RE" >"$(mig_dir)/$w.keys" || true); fi
+  [[ -f "$(mig_dir)/$w.keys" ]] || : >"$(mig_dir)/$w.keys"
+  mig_stop "$w" || return 0
+  systemctl disable "sbx-worker@$w.service" || error "disable sbx-worker@$w.service failed"
+  mig_keys_args
+  if ((${#MKEYS[@]} > 0)); then
+    mig_roots "$w" "$M_TO" || { error "migration of $w: no workspace roots to roll its undo forward between: tried again next run"; return 0; }
+    for k in "${MKEYS[@]}"; do
+      [[ -e "$MF/$k" || -e "$MF/.lease-state/$k.json" ]] || continue
+      if [[ -e "$MT/.moved-$k" ]] || mig_moved_back "$w" "$k"; then roll+=("$k"); need=1; else left+=("$k"); fi
+    done
+    ((${#left[@]} == 0)) || error "migration of $w: ${#left[@]} key(s) in $MF went back by no step of this host's (no .moved- mark in $MT, none in the journal): left there, for the operator to check: ${left[*]}"
+    if [[ -n "$need" ]]; then
+      mig_gate_ok || return 0
+      rc=0
+      mig_script_undo --journal "$(mig_dir)/$w" "$MF" "$MT" "${roll[@]}" || rc=$?
+      case "$rc" in
+      0) ;;
+      75 | 124 | 137) mig_said migrate_resume "$w" "$(tail -n 1 "$WORK/mig-move.out")"; return 0 ;;
+      *) error "migration of $w: rolling its undo forward failed ($(tail -n 1 "$WORK/mig-move.out")): tried again next run"; return 0 ;;
+      esac
+    fi
+  fi
+  M_PHASE=fwd_done
+  msave_or_say "$w"
+  mig_said migrate_rolled_forward "$w" "${#roll[@]} key(s) put back in $M_TO's root"
 }
 
 # record_of_worker WORKER: this host's own template record naming the worker; nothing when none does.
@@ -2188,7 +3099,7 @@ reinstall_stale() {
     [[ "$w" =~ $WORKER_RE ]] || continue
     if grep -qxF -- "$w" "$WORK/preempted" 2>/dev/null || grep -qxF -- "$w" "$WORK/remove.workers" 2>/dev/null; then continue; fi
     # Being drained: drain_builds' alone (a reinstall would stop and start it under the drain).
-    if grep -qxF -- "$w" "$WORK/drain.workers" 2>/dev/null; then continue; fi
+    if grep -qxF -- "$w" "$WORK/drain.workers" 2>/dev/null || grep -qxF -- "$w" "$WORK/migrate.workers" 2>/dev/null; then continue; fi
     t="$(head -n 1 "$SBX_SRV/install-failed/$w" 2>/dev/null | cut -f1)" || t=''
     if [[ "$t" =~ ^[0-9]{1,12}$ ]] && ((now >= t && now - t < INSTALL_BACKOFF_S)); then continue; fi
     unit="sbx-worker@$w.service" was=0 wb=''
@@ -2329,6 +3240,7 @@ activation() {
   # The maintenance drain after the stops, then its undo and the lost-file sweep, then preemption, which
   # leaves a draining worker alone; all before the starts (and the start book: a worker stopped for
   # them is no longer starting).
+  mig_activation "$wanted"
   drain_builds "$wanted"
   drain_undo
   drain_sweep "$wanted"
@@ -2344,6 +3256,8 @@ activation() {
     if [[ -s "$WORK/preempted" ]] && grep -qxF -- "$w" "$WORK/preempted"; then continue; fi
     # Being drained: never started here (the control plane lists it in drain, not in run).
     if [[ -s "$WORK/drain.workers" ]] && grep -qxF -- "$w" "$WORK/drain.workers"; then continue; fi
+    # Named by a migration (the old worker, an undo's target): its steps start it, or lift the hold.
+    if [[ -s "$WORK/migrate.workers" ]] && grep -qxF -- "$w" "$WORK/migrate.workers"; then continue; fi
     if [[ -s "$WORK/graced.ids" ]] && grep -qxF -- "$b" "$WORK/graced.ids"; then
       # A grace keeps a running worker; it never starts one (its unit stopped since the inventory).
       if systemctl is-active --quiet "$unit"; then graced=$((graced + 1)); fi
@@ -3392,7 +4306,13 @@ main() {
     summary ",\"egress\":\"$EGRESS\",\"egressRead\":$EG_READ,\"egressAccepted\":$EG_ACCEPTED,\"egressRefused\":$EG_REFUSED,\"egressSkipped\":$EG_SKIPPED,\"egressRejected\":$EG_REJECTED,\"egressNotOurs\":$EG_NOT_OURS"
     return 0
   fi
-  local free
+  local free mig_early=0
+  # A migration under way here (a state file: its old worker drained and stopped, waiting on its
+  # move, or a move or a report to finish) takes its file step before the builds, so no build (up to
+  # the unit's 2 h bound) holds its sandboxes' 503 (final review Minor 6); then not again after the
+  # activation. With none, the step runs after the activation as before, where a drain that ended
+  # in this run's activation moves at once.
+  if compgen -G "$(mig_dir)/*.state" >/dev/null; then mig_early=1; migration; fi
   free="$(free_gb)"
   # A build pulls its image: claiming one with no registry login fails it at the pull and loses it.
   # With SBX_REGISTRY set, require a login for it in REGISTRY_AUTH_FILE first.
@@ -3412,6 +4332,7 @@ main() {
   # The wanted state is applied whether or not a build was claimed (a registry login or the disk
   # floor holds builds, never activations).
   activation
+  ((mig_early)) || migration
   distribution
   summary
 }

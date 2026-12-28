@@ -130,6 +130,16 @@ export type IdempotencyClaimResult =
   | { outcome: 'replay'; sandboxId: string }
   | { outcome: 'conflict' };
 
+/** What rewriteWorker did: rewrote the record, left it (its worker changed since), or found none. */
+export type RewriteOutcome = 'rewritten' | 'skipped' | 'missing';
+
+/** A record's new template, worker and build (rewriteWorker, host failover plan 5 D8). */
+export interface WorkerTarget {
+  template: string;
+  worker: string;
+  buildId: string;
+}
+
 export interface SandboxStore {
   create(rec: SandboxRecord, limits: SandboxLimits, nowS: number): Promise<CreateOutcome>;
   get(id: string, nowS: number): Promise<SandboxRecord | null>;
@@ -138,6 +148,14 @@ export interface SandboxStore {
   /** Newest first, terminated (but retained) records included. */
   listAll(nowS: number): Promise<SandboxRecord[]>;
   markDeleted(id: string, nowS: number, retentionS: number): Promise<DeleteOutcome>;
+  /**
+   * A migration's record rewrite (host failover plan 5, D8, D10), one record, atomically: while the
+   * record names `from.worker`, its template, worker and build become `to`'s, and nothing else
+   * changes (its expiry, retention and indexes stay); a record whose worker changed since is left
+   * (`skipped`), so the rewrite is idempotent and never moves a sandbox some other step moved.
+   * Live and retained records alike; `missing` when the record is gone.
+   */
+  rewriteWorker(id: string, from: { worker: string }, to: WorkerTarget): Promise<RewriteOutcome>;
   /**
    * Records `dismissedAt` on an EXPIRED, never deleted record, keeping its retention; a later call
    * keeps the first time. Undefined for a missing, live or deleted one. Returns the record after it,
@@ -276,6 +294,21 @@ export class MemorySandboxStore implements SandboxStore {
 
   async listAll(nowS: number): Promise<SandboxRecord[]> {
     return this.list(nowS, () => true);
+  }
+
+  // No await before the mutation, as setMode.
+  async rewriteWorker(
+    id: string,
+    from: { worker: string },
+    to: WorkerTarget,
+  ): Promise<RewriteOutcome> {
+    const r = this.recs.get(id);
+    if (!r) return 'missing';
+    if (r.worker !== from.worker) return 'skipped';
+    r.template = to.template;
+    r.worker = to.worker;
+    r.buildId = to.buildId;
+    return 'rewritten';
   }
 
   async markDeleted(id: string, nowS: number, retentionS: number): Promise<DeleteOutcome> {

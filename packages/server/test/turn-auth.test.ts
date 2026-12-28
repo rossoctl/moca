@@ -1071,3 +1071,43 @@ describe('configRef from the exchange', () => {
     ).rejects.toMatchObject({ code: 'credential_unavailable' });
   });
 });
+
+// An interactive turn on a session whose worker is migrating (host failover plan 5, Task 8
+// re-review): the exchange's 503 host_unavailable passes through with its body's wait fields and its
+// Retry-After, rather than becoming credential_unavailable.
+describe('the exchange 503 host_unavailable passes through', () => {
+  it('as host_unavailable with migrating, until and the Retry-After', async () => {
+    const fetchImpl = (async () => ({
+      status: 503,
+      headers: { get: (n: string) => (n.toLowerCase() === 'retry-after' ? '5' : null) },
+      text: async () =>
+        JSON.stringify({
+          error: 'host_unavailable',
+          message: 'session sid-1: its worker is being migrated',
+          readiness: 'unavailable',
+          reason: 'host_unavailable',
+          migrating: true,
+          until: 1_757_000_240,
+          secret: 'not passed on',
+        }),
+    })) as unknown as typeof fetch;
+    const e = await resolveTurnAuth(
+      { authorization: `Bearer ${sessionToken()}` },
+      { sessionId: 'sid-1' },
+      deps({ fetchImpl }),
+    ).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(CpError);
+    expect(e).toMatchObject({
+      code: 'host_unavailable',
+      retryAfterS: 5,
+      extra: {
+        readiness: 'unavailable',
+        reason: 'host_unavailable',
+        migrating: true,
+        until: 1_757_000_240,
+      },
+    });
+    expect((e as CpError).extra).not.toHaveProperty('secret');
+    expect(PASSTHROUGH.has('host_unavailable')).toBe(true);
+  });
+});

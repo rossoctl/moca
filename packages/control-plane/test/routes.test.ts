@@ -74,6 +74,7 @@ describe('the route table', () => {
         'PUT /v1/templates/{id}/owner',
         'POST /v1/templates/{id}/retire',
         'DELETE /v1/templates/{id}/builds/{build}',
+        'DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure',
         'POST /v1/templates/{id}/builds/{build}/reject',
         'POST /v1/templates/{id}/activate',
         'POST /v1/templates/{id}/deactivate',
@@ -84,6 +85,15 @@ describe('the route table', () => {
         'GET /v1/admin/settings',
         // The operator view (host failover plan 4c D10).
         'GET /v1/admin/failover',
+        // One build's move (host failover plan 5 D7).
+        'PUT /v1/admin/builds/{build}/move',
+        'DELETE /v1/admin/builds/{build}/move',
+        // A declared worker's migration (host failover plan 5 D8).
+        'POST /v1/admin/migrations',
+        'GET /v1/admin/migrations',
+        'POST /v1/admin/migrations/{worker}/undo',
+        'POST /v1/admin/migrations/{worker}/abandon',
+        'POST /v1/admin/migrations/{worker}/cancel',
         'PUT /v1/policy',
         'POST /v1/policy/dry-run',
         'GET /v1/quota',
@@ -203,6 +213,17 @@ describe('the route table', () => {
       ['DELETE /v1/hosts/{host}/drain', 'admin'],
       // The operator view (plan 4c D10): read while the identity provider is down, too.
       ['GET /v1/admin/failover', 'admin'],
+      // One build's move (plan 5 D7): cancelled while the identity provider is down, too.
+      ['PUT /v1/admin/builds/{build}/move', 'admin'],
+      ['DELETE /v1/admin/builds/{build}/move', 'admin'],
+      ['DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure', 'admin'],
+      // A declared worker's migration (plan 5 D8): read and undone while the identity provider is
+      // down, too.
+      ['POST /v1/admin/migrations', 'admin'],
+      ['GET /v1/admin/migrations', 'admin'],
+      ['POST /v1/admin/migrations/{worker}/undo', 'admin'],
+      ['POST /v1/admin/migrations/{worker}/cancel', 'admin'],
+      ['POST /v1/admin/migrations/{worker}/abandon', 'admin'],
     ]);
     const wrong = ROUTES.filter(
       (r) =>

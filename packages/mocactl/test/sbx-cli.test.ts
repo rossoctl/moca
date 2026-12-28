@@ -476,7 +476,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     /** A mint refused 503 host_unavailable (host failover §6.4): a takeover at `until`, or stuck. */
     const lost =
       (
-        extra: { until?: number; stuck?: string; draining?: boolean },
+        extra: { until?: number; stuck?: string; draining?: boolean; migrating?: boolean },
         retryAfter: string,
         error = 'host_unavailable',
       ) =>
@@ -545,6 +545,61 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(io.errs).toContain(
         "sbx: the sandbox's host is being drained for maintenance; it moves to another host by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
       );
+    });
+
+    it("waits out a migrating worker's 503 at the mint, saying it is being migrated (plan 5 D8)", async () => {
+      const { home, env, io } = setup();
+      const m = minting([lost({ migrating: true, until: 4102444800 }, '5'), minted]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(k.slept).toEqual([5_000]);
+      expect(io.errs).toContain(
+        "sbx: the sandbox's worker is being migrated (or moved back); it serves again by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
+      );
+    });
+
+    it("words the 503 of an undo draining the replica the sandbox is on as the migration's, never its host's (plan 5 D10)", async () => {
+      const { home, env, io } = setup();
+      const m = minting([
+        () => ({
+          status: 503,
+          body: {
+            error: 'host_unavailable',
+            message:
+              "template 'default': worker sbx_default_b is draining to move hf5_default_2's workspaces back",
+            readiness: 'unavailable',
+            reason: 'host_unavailable',
+            migrating: true,
+            until: 4102444800,
+          },
+          headers: { 'retry-after': '5' },
+        }),
+        minted,
+      ]);
+      const x = execs();
+      const k = clock();
+      expect(
+        await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+          home,
+          fetchImpl: m.cp.fetchImpl,
+          execFactory: x.execFactory,
+          sleep: k.sleep,
+          now: k.now,
+        }),
+      ).toBe(0);
+      expect(io.errs).toContain(
+        "sbx: the sandbox's worker is being migrated (or moved back); it serves again by 2100-01-01T00:00:00Z; waiting 5 s for the template's worker",
+      );
+      expect(io.errs.join('\n')).not.toMatch(/host is (unavailable|being drained)/);
     });
 
     it('gives up on host_unavailable at the same 10-minute bound', async () => {
@@ -1721,6 +1776,58 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       "sbx: the sandbox's host is unavailable, and no other host can take it over yet: no other host holds a verified copy; retrying in 30 s",
       "sbx: the sandbox's host is being drained for maintenance; its move, due at 1970-01-01T00:10:00Z, is overdue; retrying in 1 s",
     ]);
+  });
+
+  it("waits out a migrating worker's 503 at the create, in the migration's words, never a takeover's (plan 5 D8)", async () => {
+    const { home, env, io } = setup();
+    const answers = [
+      hostUnavailable({ migrating: true, until: 600 }, '5'),
+      hostUnavailable({ migrating: true, until: 600, stuck: 'migration_overdue' }, '30'),
+    ];
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => answers[n++] ?? { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'default' },
+    );
+    expect(slept).toEqual([5_000, 30_000]);
+    const said = io.errs.filter((e) => e.startsWith('sbx: template'));
+    expect(said).toEqual([
+      "sbx: template default's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it serves again by 1970-01-01T00:10:00Z; retrying in 5 s",
+      "sbx: template default's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it was due to serve again by 1970-01-01T00:10:00Z, and is overdue (its host's agent may still be moving files); retrying in 30 s",
+    ]);
+    for (const l of said) expect(l).not.toMatch(/taken over|unavailable|drained|replicas/);
+  });
+
+  it("gives up on a migrating worker's 503 at the create keeping migrating, in the migration's words", async () => {
+    const { home, env, io } = setup();
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => hostUnavailable({ migrating: true, until: 1000 }, '360'),
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    rt.sleep = async () => {};
+    rt.now = () => 0;
+    const err = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'default' },
+    ).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'host_unavailable',
+      until: 1000,
+      migrating: true,
+      message:
+        "template default's worker is being migrated (or moved back), or a migration is moving sandboxes onto it; it serves again by 1970-01-01T00:16:40Z",
+    });
   });
 
   it("says a create's wait once while it does not change, as activate does", async () => {

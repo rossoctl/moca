@@ -106,6 +106,8 @@ import { MEMBER_HANDLERS } from './member-handlers.js';
 import { FAILOVER_VIEW_HANDLERS } from './failover-view.js';
 import { HOST_LIMITS_HANDLERS } from './host-limits-handlers.js';
 import type { HostLimitsStore } from './host-limits.js';
+import { MIGRATION_HANDLERS } from './migration-handlers.js';
+import type { MigrationStore } from './migrations.js';
 import type { MembersStore } from './members.js';
 import { EGRESS_HANDLERS } from './egress-handlers.js';
 import { TURN_HANDLERS } from './turn-handlers.js';
@@ -475,6 +477,11 @@ export interface CpDeps {
    * `provenance`: absent without SH_PROVENANCE_DIR, and then each host uses its own limits.
    */
   hostLimits?: HostLimitsStore;
+  /**
+   * The declared workers' migrations to store builds (host failover plan 5 D8, migrations.ts),
+   * opened with `provenance`: absent without SH_PROVENANCE_DIR, and then nothing is migrated.
+   */
+  migrations?: MigrationStore;
   /**
    * Enrollment and roles through the API, opened with `provenance`: absent without
    * SH_PROVENANCE_DIR, when roles and enrollment come from the settings alone, as before.
@@ -1044,6 +1051,27 @@ export function indexPage(profile: RouteProfile, version?: string): string {
   return lines.join('\n') + '\n';
 }
 
+/**
+ * Discovery's session templates: each declared entry's id, description and tools. A retired entry
+ * (plan 5 Task 12) is kept for the catalog, and offered only while its id still has a registered
+ * build there: `default` stays offered after its imported worker retires (its replicas serve it),
+ * a folded `default-w2` does not (review S1).
+ */
+async function offeredTemplates(
+  deps: CpDeps,
+  templates: SandboxTemplate[],
+): Promise<{ id: string; description: string; tools: string[] }[]> {
+  const out = [];
+  for (const t of templates) {
+    if (t.retired) {
+      const doc = await deps.templates?.get(t.id);
+      if (!doc?.builds.some((b) => b.status === 'registered')) continue;
+    }
+    out.push({ id: t.id, description: t.description, tools: t.tools });
+  }
+  return out;
+}
+
 export const HANDLERS: Record<string, Handler> = {
   healthz: async () => ({ status: 200, body: 'ok' }),
 
@@ -1096,13 +1124,7 @@ export const HANDLERS: Record<string, Handler> = {
         // Only when declared (session-templates spec §3.3), so discovery elsewhere is byte-identical.
         // The seed is the harness's business: clients see what they choose between.
         ...(deps.config.sessionTemplates
-          ? {
-              sandboxTemplates: deps.config.sessionTemplates.map((t) => ({
-                id: t.id,
-                description: t.description,
-                tools: t.tools,
-              })),
-            }
+          ? { sandboxTemplates: await offeredTemplates(deps, deps.config.sessionTemplates) }
           : {}),
         version: deps.config.version ?? null,
         profile,
@@ -1397,8 +1419,10 @@ export const HANDLERS: Record<string, Handler> = {
     // refuse the create.
     let resolved: { id: string; buildId: string; build: TemplateBuild } | undefined;
     let forUse: Awaited<ReturnType<typeof resolveForUse>> | undefined;
+    // Drawn before the resolution: a replica set's member is chosen by it (plan 5, D6).
+    const sessionId = deps.newId();
     if (requestedTemplate !== undefined && deps.templates && deps.provenance) {
-      forUse = await resolveForUse(deps, p, requestedTemplate);
+      forUse = await resolveForUse(deps, p, requestedTemplate, sessionId);
       resolved = { id: forUse.id, buildId: forUse.buildId, build: forUse.build };
     }
     const templates = deps.config.sessionTemplates;
@@ -1465,7 +1489,6 @@ export const HANDLERS: Record<string, Handler> = {
       );
     }
 
-    const sessionId = deps.newId();
     const rec: SessionRecord = {
       sessionId,
       owner: p.sub,
@@ -2018,6 +2041,7 @@ export const HANDLERS: Record<string, Handler> = {
   ...HOST_HANDLERS,
   ...MEMBER_HANDLERS,
   ...HOST_LIMITS_HANDLERS,
+  ...MIGRATION_HANDLERS,
   ...FAILOVER_VIEW_HANDLERS,
   ...EGRESS_HANDLERS,
   ...TURN_HANDLERS,

@@ -548,7 +548,7 @@ describe('activation (§6.2-§6.3)', () => {
     await inventory(d, 'host-1', { [hash('1')]: 't1', [hash('2')]: 't2' }, 1);
     await activate(d, 't1');
     expect((await activate(d, 't2').catch((x) => x)).message).toBe(
-      'every host holding this build is at its active limit with leased builds',
+      'every host holding this build is at its active limit with leased builds or builds kept active',
     );
   });
 
@@ -1369,7 +1369,7 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     expect((await d.provenance!.chain('template/t1')).length).toBe(before);
   });
 
-  it('lists the nine events when refusing an unknown one', async () => {
+  it('lists the thirteen events when refusing an unknown one', async () => {
     const d = await leased();
     const e = await report(d, 'started').catch(
       (x: unknown) => x as { code: string; message: string },
@@ -1377,7 +1377,7 @@ describe('a worker the host cannot start (self-serve templates §4.3)', () => {
     expect(e).toMatchObject({
       code: 'invalid_request',
       message:
-        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed',
+        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released, drain_failed, migrate_drained, migrated, migrate_failed or migrate_ack',
     });
   });
 

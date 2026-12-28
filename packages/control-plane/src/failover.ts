@@ -1,6 +1,6 @@
 import { hostManaged } from './activation.js';
 import { relayCurrent, type BuildOwner } from './build-owner.js';
-import { auditBestEffort } from './handler-util.js';
+import { auditBestEffort, seconds } from './handler-util.js';
 import type { CpDeps } from './handlers.js';
 import {
   FENCE_REFUSALS,
@@ -12,8 +12,9 @@ import {
   type SharedRootState,
 } from './host-fence.js';
 import { heldBy, workerIdOf } from './host-handlers.js';
-import type { HostDrainRecord } from './host-limits.js';
-import type { TemplateDoc } from './template-catalog.js';
+import type { BuildMoveRecord, HostDrainRecord } from './host-limits.js';
+import { inputsKey } from './replica-set.js';
+import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
  * Crash takeover (host failover spec §6.4, plan 4): a sweep marks a build orphaned when its owner's
@@ -276,7 +277,9 @@ export function targetOf(
 /**
  * Every move target targetOf could pick, best first (targetOf's is the first): the rules and the
  * order are targetOf's, and the order is the same for every build (fewest workers running, then the
- * host id), so the targets of several builds keep it when intersected (drainDecisions).
+ * host id), so the targets of several builds keep it when intersected (drainDecisions). `avoid`
+ * (plan 5 D4, siblingsOwned) ranks first when given: fewest siblings, then that order. The callers
+ * that move a unit rank the unit's common targets by its own `avoid` (apart), which is the same.
  */
 export function targetsOf(
   buildId: string,
@@ -287,6 +290,7 @@ export function targetsOf(
   nowMs: number,
   silentS: number,
   draining: ReadonlySet<string>,
+  avoid: ReadonlyMap<string, number> = new Map(),
 ): { to: string[] } | { stuck: 'no_failover_target' | 'target_shared_root_not_ok' } {
   const builds = docs.flatMap((d) =>
     d.builds.filter((b) => b.buildId === buildId && b.status === 'registered' && hostManaged(b)),
@@ -316,7 +320,54 @@ export function targetsOf(
   const ok = held.filter((h) => rootOf(records.get(h.id)!, live.get(h.id)) === 'ok');
   if (ok.length === 0) return { stuck: 'target_shared_root_not_ok' };
   ok.sort((a, b) => a.running - b.running || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { to: ok.map((h) => h.id) };
+  const to = ok.map((h) => h.id);
+  return { to: apart(to, avoid) };
+}
+
+/**
+ * `hosts`, in targetsOf's order, ranked again by `avoid` first (plan 5 D4): fewest siblings, then
+ * the order they came in (a stable sort). Never drops a host: anti-affinity is a preference, never a
+ * hold, so a host that owns a sibling is still a target, last among equals.
+ */
+export const apart = (hosts: readonly string[], avoid: ReadonlyMap<string, number>): string[] =>
+  [...hosts].sort((a, b) => (avoid.get(a) ?? 0) - (avoid.get(b) ?? 0));
+
+/**
+ * A move unit's siblings per host (plan 5 D4), its `avoid`: of the replica sets its registered
+ * builds (`unit`, by build id) belong to, the other registered members, counted once per worker (a
+ * replica's worker is its own, D2), at the host this pass decided to move it to (`decided`, by build
+ * id) or else where its ownership record names. A member with no record counts nowhere; a build
+ * with no index has no siblings. Computed once per unit, never per build, so every build of one
+ * unit ranks its targets alike and their intersection keeps the order (plan 4c's common target).
+ */
+export function siblingsOwned(
+  unit: readonly string[],
+  owners: ReadonlyMap<string, BuildOwner>,
+  docs: readonly TemplateDoc[],
+  decided: ReadonlyMap<string, string>,
+): Map<string, number> {
+  const mine = new Set(unit);
+  const sets = new Set<string>();
+  for (const d of docs)
+    for (const b of d.builds) {
+      if (b.status !== 'registered' || !mine.has(b.buildId)) continue;
+      const inputs = b.replica === undefined ? undefined : inputsKey(b);
+      if (inputs !== undefined) sets.add(`${d.id}\n${inputs}`);
+    }
+  const at = new Map<string, string>();
+  if (sets.size > 0)
+    for (const d of docs)
+      for (const b of d.builds) {
+        if (b.status !== 'registered' || b.replica === undefined) continue;
+        if (mine.has(b.buildId)) continue;
+        const inputs = inputsKey(b);
+        if (inputs === undefined || !sets.has(`${d.id}\n${inputs}`)) continue;
+        const host = decided.get(b.buildId) ?? owners.get(b.buildId)?.host;
+        if (host !== undefined) at.set(b.worker, host);
+      }
+  const out = new Map<string, number>();
+  for (const h of at.values()) out.set(h, (out.get(h) ?? 0) + 1);
+  return out;
 }
 
 /**
@@ -408,7 +459,6 @@ export function orphanPlan(i: {
     epoch: number;
     orphanAt?: number;
     until: number;
-    targets: string[];
   }[] = [];
   // A build's stuck reason in the orphaned branch, for its worker's other builds.
   const stuckOf = new Map<string, FailoverRefusal>();
@@ -469,7 +519,6 @@ export function orphanPlan(i: {
       epoch: o.epoch,
       ...(o.orphanAt !== undefined ? { orphanAt: o.orphanAt } : {}),
       until,
-      targets: target.to,
     });
   }
   // One worker can carry two builds (drainDecisions): they move together, to one host, in one step
@@ -490,40 +539,62 @@ export function orphanPlan(i: {
     const u = unitOf(p.buildId);
     byUnit.set(u, [...(byUnit.get(u) ?? []), p]);
   }
+  // A unit is ready when every build it carries is pending and each one's wait is over (none just
+  // marked): with a target, it moves this tick.
+  const readyOf = (u: string) => {
+    const ps = byUnit.get(u);
+    return (
+      ps !== undefined &&
+      members.get(u)!.length === ps.length &&
+      ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until)
+    );
+  };
+  // Each unit's target, the best of the targets its builds all have, ranked by its replica siblings
+  // (plan 5 D4, siblingsOwned), counting the targets of the units chosen before it in this pass, so
+  // replicas lost together go to different hosts when they can. The units that move this tick
+  // choose first, in id order, then the waiting ones (review S1: a wait must not keep the better
+  // host from a move, which is for good); a waiting unit's target counts too: it is the view's, and
+  // where its move goes once the wait is over, unless a later pass decides otherwise.
+  // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
+  const foundBy = new Map<string, string[]>();
+  for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
+  const sorted = [...foundBy.keys()].sort();
+  const decided = new Map<string, string>();
+  const chosen = new Map<string, string | null>();
+  for (const u of [...sorted.filter(readyOf), ...sorted.filter((u) => !readyOf(u))]) {
+    const ids = foundBy.get(u)!;
+    const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
+    let common = blocked ? [] : found.get(ids[0]!)!;
+    for (const id of ids) common = common.filter((h) => found.get(id)!.includes(h));
+    const to = apart(common, siblingsOwned(members.get(u)!, i.owners, i.docs, decided))[0] ?? null;
+    chosen.set(u, to);
+    if (to !== null) for (const id of members.get(u)!) decided.set(id, to);
+  }
   for (const [u, ps] of byUnit) {
     const all = members.get(u)!;
     const held = all.map((id) => stuckOf.get(id)).find((r) => r !== undefined);
-    let common = ps[0]!.targets;
-    for (const p of ps) common = common.filter((h) => p.targets.includes(h));
-    const ready =
-      all.length === ps.length && ps.every((p) => p.orphanAt !== undefined && i.nowMs >= p.until);
+    // Not held: every member's targets were found (one with none is stuck), so the unit's is chosen.
+    const to = chosen.get(u) ?? null;
+    const ready = readyOf(u);
     const until = Math.max(...ps.map((p) => p.until));
     for (const p of ps)
       out[p.at] =
         held !== undefined
           ? { kind: 'stuck', buildId: p.buildId, reason: held }
-          : common.length === 0
+          : to === null
             ? { kind: 'stuck', buildId: p.buildId, reason: 'no_failover_target' }
             : ready
               ? {
                   kind: 'move',
                   buildId: p.buildId,
                   epoch: p.epoch,
-                  to: common[0]!,
+                  to,
                   orphanAt: p.orphanAt!,
                 }
               : { kind: 'wait', buildId: p.buildId, until };
   }
   const targets = new Map<string, string | null>();
-  const foundBy = new Map<string, string[]>();
-  for (const id of found.keys()) foundBy.set(unitOf(id), [...(foundBy.get(unitOf(id)) ?? []), id]);
-  for (const [u, ids] of foundBy) {
-    // One build of the unit stuck, or with no target of its own: the unit moves nowhere.
-    const blocked = members.get(u)!.some((id) => stuckOf.has(id) || noTarget.has(id));
-    let common = blocked ? [] : found.get(ids[0]!)!;
-    for (const id of ids) common = common.filter((h) => found.get(id)!.includes(h));
-    for (const id of ids) targets.set(id, common[0] ?? null);
-  }
+  for (const [u, ids] of foundBy) for (const id of ids) targets.set(id, chosen.get(u)!);
   return { decisions: out, targets };
 }
 
@@ -579,7 +650,8 @@ export type ReleaseRefusal = (typeof RELEASE_REFUSALS)[number];
 export type DrainDecision =
   /**
    * Released: the agent drains `worker` and reports `released` at `epoch`, the record's owner epoch
-   * as read; `to` is the target as decided now (the handler decides again on the report), the same
+   * as read; `to` is the target as decided now, provisional (the handler decides again on the
+   * report, from the records then, so a replica set's spread can put it elsewhere), the same
    * for every build of `worker`;
    * `graceS` and `since` (epoch s) are the drain's.
    */
@@ -607,7 +679,17 @@ export type DrainDecision =
  */
 export function drainDecisions(i: {
   host: string;
-  drain: HostDrainRecord;
+  /** The host's drain; absent: only `moves`' workers are decided (plan 5 D7). */
+  drain?: HostDrainRecord;
+  /**
+   * The builds an admin asked to move off `host` (plan 5 D7, liveMoves), by build id, when the host
+   * does not drain (a drain decides every build, with its own grace: these are then not read). Each
+   * one's worker is decided as a draining host's is, with every hold, and every build that worker
+   * carries with it, one unit: the request of its first build by `since`, then id, gives the unit's
+   * grace, since and `to`, which is its target when it is one of the unit's common targets, else
+   * D4's best.
+   */
+  moves?: ReadonlyMap<string, { to?: string; graceS: number; since: number }>;
   owners: Map<string, BuildOwner>;
   hosts: HostRecords;
   docs: readonly TemplateDoc[];
@@ -625,12 +707,30 @@ export function drainDecisions(i: {
   const mine = i.live.get(i.host);
   const seen = new Set<string>();
   const targets = new Map<string, string[]>();
+  const ours = (b: TemplateBuild) =>
+    b.status === 'registered' &&
+    hostManaged(b) &&
+    i.owners.get(b.buildId)?.host === i.host &&
+    mine?.holds[b.buildId] !== undefined;
+  // Not draining: the moved builds' workers, each with its unit's request (the first by since).
+  const asked = new Map<string, { to?: string; graceS: number; since: number; id: string }>();
+  if (!i.drain)
+    for (const d of i.docs)
+      for (const b of d.builds) {
+        const m = i.moves?.get(b.buildId);
+        if (!m || !ours(b)) continue;
+        const cur = asked.get(b.worker);
+        if (!cur || m.since < cur.since || (m.since === cur.since && b.buildId < cur.id))
+          asked.set(b.worker, { ...m, id: b.buildId });
+      }
+  const grace = (w: string) =>
+    i.drain ? { graceS: i.drain.graceSeconds, since: i.drain.since } : asked.get(w)!;
   for (const d of i.docs)
     for (const b of d.builds) {
       const buildId = b.buildId;
-      if (b.status !== 'registered' || !hostManaged(b) || seen.has(buildId)) continue;
-      const o = i.owners.get(buildId);
-      if (o?.host !== i.host || mine?.holds[buildId] === undefined) continue;
+      if (!ours(b) || seen.has(buildId)) continue;
+      if (!i.drain && !asked.has(b.worker)) continue;
+      const o = i.owners.get(buildId)!;
       seen.add(buildId);
       const hold = (reason: DrainHold) => out.push({ kind: 'hold', buildId, reason });
       const failed = i.drainFailed[buildId];
@@ -641,7 +741,7 @@ export function drainDecisions(i: {
       else if (!relayCurrent(o)) hold('relay_unchecked');
       else if (failed)
         out.push({ kind: 'hold', buildId, reason: 'drain_failed', detail: failed.reason });
-      else if (!mine.shared) hold('not_shared');
+      else if (!mine!.shared) hold('not_shared');
       else if (!i.drainCapable) hold('agent_too_old');
       else if (rootOf(i.hosts.records.get(i.host), mine) !== 'ok') hold('shared_root_not_ok');
       else {
@@ -664,8 +764,8 @@ export function drainDecisions(i: {
             worker: b.worker,
             epoch: o.epoch,
             to: t.to[0]!,
-            graceS: i.drain.graceSeconds,
-            since: i.drain.since,
+            graceS: grace(b.worker).graceS,
+            since: grace(b.worker).since,
           });
         }
       }
@@ -685,17 +785,38 @@ export function drainDecisions(i: {
   );
   // A worker's builds are released as one unit (the report releases them together, releaseMany), so
   // to one host: the best of the targets they all have, in targetsOf's order; none in common, all
-  // held.
+  // held. Workers in id order, each ranked by its replica siblings (plan 5 D4, siblingsOwned),
+  // counting the releases decided before it, so a host's replicas go to different hosts when they
+  // can. A release's `to` is provisional: each `released` report decides again from the records as
+  // they are then, a sibling released already counted where its record now names. With no more of
+  // a set's replicas than free targets that is where this pass sent it; with more, which replica
+  // lands where can follow the reports' order (review S2), but the split over the targets cannot.
   const common = new Map<string, string[]>();
+  const unitOf = new Map<string, string[]>();
   for (const x of kept)
     if (x.kind === 'release') {
       const t = targets.get(x.buildId)!;
       const c = common.get(x.worker);
       common.set(x.worker, c ? c.filter((h) => t.includes(h)) : t);
+      unitOf.set(x.worker, [...(unitOf.get(x.worker) ?? []), x.buildId]);
     }
+  const decided = new Map<string, string>();
+  const toOf = new Map<string, string | undefined>();
+  for (const w of [...common.keys()].sort()) {
+    const unit = unitOf.get(w)!;
+    const c = common.get(w)!;
+    // An admin's `to`, while it is a target of the whole unit; else the best, as for a drain.
+    const want = asked.get(w)?.to;
+    const to =
+      want !== undefined && c.includes(want)
+        ? want
+        : apart(c, siblingsOwned(unit, i.owners, i.docs, decided))[0];
+    toOf.set(w, to);
+    if (to !== undefined) for (const id of unit) decided.set(id, to);
+  }
   return kept.map((x): DrainDecision => {
     if (x.kind !== 'release') return x;
-    const to = common.get(x.worker)![0];
+    const to = toOf.get(x.worker);
     return to === undefined
       ? { kind: 'hold', buildId: x.buildId, reason: 'no_common_target' }
       : { ...x, to };
@@ -703,9 +824,58 @@ export function drainDecisions(i: {
 }
 
 /**
+ * The move requests (plan 5 D7) asked of `host` that its ownership records still match, by build
+ * id, as drainDecisions reads them: a request whose build's record names another host or epoch is
+ * spent (spentMoves), and asks nothing.
+ */
+export function liveMoves(
+  deps: CpDeps,
+  host: string,
+  owners: ReadonlyMap<string, BuildOwner>,
+): Map<string, { to?: string; graceS: number; since: number }> {
+  const out = new Map<string, { to?: string; graceS: number; since: number }>();
+  for (const [id, m] of deps.hosts?.moves(host) ?? []) {
+    const o = owners.get(id);
+    if (o?.host !== host || o.epoch !== m.epoch) continue;
+    out.set(id, {
+      ...(m.to !== undefined ? { to: m.to } : {}),
+      graceS: m.graceSeconds,
+      since: m.since,
+    });
+  }
+  return out;
+}
+
+/**
+ * The move requests nothing is left to do for (plan 5 D7), by build id, with why: `owner_changed`,
+ * the build's record names another host or epoch than the one asked of (its move, a host drain's
+ * release or a crash takeover moved it; or the record is gone); `build_gone`, no registered build
+ * has the id. Read from a full read of the records (owners.all), so a malformed record spends none.
+ */
+export function spentMoves(
+  deps: CpDeps,
+  owners: ReadonlyMap<string, BuildOwner>,
+  malformed: readonly string[],
+  docs: readonly TemplateDoc[],
+): Map<string, 'owner_changed' | 'build_gone'> {
+  const out = new Map<string, 'owner_changed' | 'build_gone'>();
+  const registered = new Set(
+    docs.flatMap((d) => d.builds.filter((b) => b.status === 'registered').map((b) => b.buildId)),
+  );
+  for (const [id, m] of deps.hosts?.moves() ?? []) {
+    if (malformed.includes(id)) continue;
+    const o = owners.get(id);
+    if (!registered.has(id)) out.set(id, 'build_gone');
+    else if (o?.host !== m.host || o.epoch !== m.epoch) out.set(id, 'owner_changed');
+  }
+  return out;
+}
+
+/**
  * Draining `host`'s decisions now (plan 4c D3), from what this process knows: none unless it drains
- * and this process heard its inventory within HOST_SILENT_S (a silent host's builds follow the
- * crash path); else drainDecisions', each build released or held. The sweep, the wanted answer
+ * or has a live move request (liveMoves, plan 5 D7), and this process heard its inventory within
+ * HOST_SILENT_S (a silent host's builds follow the crash path); else drainDecisions', each build
+ * released or held: all its builds when it drains, the moved builds' workers when not. The sweep, the wanted answer
  * (drainReleasesFor) and the operator view decide with it, so all three say the same.
  */
 export function drainDecisionsFor(
@@ -720,11 +890,13 @@ export function drainDecisionsFor(
   },
 ): DrainDecision[] {
   const st = deps.hosts?.get(host);
-  if (!st?.drain || !deps.hosts) return [];
+  if (!st || !deps.hosts) return [];
+  const moves = st.drain ? new Map() : liveMoves(deps, host, i.owners);
+  if (!st.drain && moves.size === 0) return [];
   if (i.nowMs - st.at * 1000 > HOST_SILENT_S * 1000) return [];
   return drainDecisions({
     host,
-    drain: st.drain,
+    ...(st.drain ? { drain: st.drain } : { moves }),
     ...i,
     draining: deps.hosts.draining(),
     silentS: HOST_SILENT_S,
@@ -733,6 +905,200 @@ export function drainDecisionsFor(
     drainCapable: st.limits.drain === true,
     drainFailed: st.drainFailed ?? {},
   });
+}
+
+/**
+ * Every `reason` of a `409 move_refused` (plan 5 D7): an imported build (`not_host_managed`: no
+ * ownership, no failover); no ownership record, or an owner that does not hold it (`no_owner`); an
+ * owner that drains (`draining`: its drain moves the build) or that this process has not heard
+ * within HOST_SILENT_S (`host_silent`: a silent host's builds follow the crash path); a `to` that is
+ * not a target of the build's worker (`to_not_target`), or that differs from another live request's
+ * on the same worker, which moves as one unit to one target (`to_conflict`); an open migration's
+ * target (`migration_open`, plan 5 Task 8 review S3); or any drain hold (DRAIN_HOLDS), as a
+ * draining host's build would be held now.
+ */
+export const MOVE_REFUSALS = [
+  'not_host_managed',
+  'no_owner',
+  'draining',
+  'host_silent',
+  'to_not_target',
+  'to_conflict',
+  // The build is an open migration's target (plan 5, Task 8 review S3): its owner is taking an old
+  // worker's keys, and a move would make the migration stale.
+  'migration_open',
+  ...DRAIN_HOLDS,
+] as const;
+export type MoveRefusal = (typeof MOVE_REFUSALS)[number];
+
+/**
+ * Whether an admin's move of `buildId` (plan 5 D7) would release it now, decided as the wanted
+ * answer would once it is asked: drainDecisions on its owner with this one request (and none of the
+ * agent's earlier drain failures for its worker's builds, which a new request clears). Refused with
+ * the first reason that applies (MOVE_REFUSALS), or the owner and its epoch the request is for, and
+ * the builds its worker carries, moved with it (`unit`). A `to` must be in targetsOf's list for
+ * every build of the unit, ranked by the unit's siblings (siblingsOwned, as drainDecisions ranks).
+ */
+export function moveCheck(
+  deps: CpDeps,
+  b: TemplateBuild,
+  move: { to?: string; graceS: number; since: number },
+  i: {
+    owners: Map<string, BuildOwner>;
+    hosts: HostRecords;
+    docs: readonly TemplateDoc[];
+    live: ReadonlyMap<string, HostLive>;
+    nowMs: number;
+  },
+): { refused: MoveRefusal; why: string } | { host: string; epoch: number; unit: string[] } {
+  const buildId = b.buildId;
+  if (!hostManaged(b))
+    return { refused: 'not_host_managed', why: 'an imported build has no ownership to move' };
+  const o = i.owners.get(buildId);
+  if (!o) return { refused: 'no_owner', why: 'it has no ownership record' };
+  if (deps.hosts?.drain(o.host))
+    return { refused: 'draining', why: `its owner ${o.host} drains: the drain moves it` };
+  const st = deps.hosts?.get(o.host);
+  if (!st || i.nowMs - st.at * 1000 > HOST_SILENT_S * 1000)
+    return {
+      refused: 'host_silent',
+      why: `its owner ${o.host} has sent no inventory for ${HOST_SILENT_S} s`,
+    };
+  const unitOf = (w: string) =>
+    i.docs.flatMap((d) => d.builds.filter((x) => x.worker === w).map((x) => x.buildId));
+  const failed = { ...(st.drainFailed ?? {}) };
+  for (const id of unitOf(b.worker)) delete failed[id];
+  const ds = drainDecisions({
+    host: o.host,
+    moves: new Map([[buildId, move]]),
+    ...i,
+    draining: deps.hosts!.draining(),
+    silentS: HOST_SILENT_S,
+    failover: deps.config.failover === true,
+    workerTokens: deps.config.workerTokens === true,
+    drainCapable: st.limits.drain === true,
+    drainFailed: failed,
+  });
+  const d = ds.find((x) => x.buildId === buildId);
+  if (!d) return { refused: 'no_owner', why: `its owner ${o.host} does not hold it` };
+  if (d.kind === 'hold')
+    return { refused: d.reason, why: `held (${d.reason}${d.detail ? `: ${d.detail}` : ''})` };
+  const unit = ds
+    .filter((x) => x.kind === 'release' && x.worker === d.worker)
+    .map((x) => x.buildId);
+  if (move.to !== undefined) {
+    const avoid = siblingsOwned(unit, i.owners, i.docs, new Map());
+    let common: string[] | undefined;
+    for (const id of unit) {
+      const t = targetsOf(
+        id,
+        o.host,
+        i.docs,
+        i.live,
+        i.hosts.records,
+        i.nowMs,
+        HOST_SILENT_S,
+        deps.hosts!.draining(),
+        avoid,
+      );
+      const to = 'stuck' in t ? [] : t.to;
+      common = common ? common.filter((h) => to.includes(h)) : to;
+    }
+    if (!(common ?? []).includes(move.to))
+      return {
+        refused: 'to_not_target',
+        why: `${move.to} is not a move target of it now (targets: ${(common ?? []).join(', ') || 'none'})`,
+      };
+  }
+  return { host: o.host, epoch: o.epoch, unit };
+}
+
+/**
+ * Clears `buildId`'s move request (plan 5 D7), as `subject`, and audits `build_move_cleared` with
+ * `cause` (`cancelled`, `moved`, `owner_changed`, `build_gone`). `expect`: only the request asked of
+ * that ownership, judged under the store's lock, so a request asked again since is kept. Answers
+ * the request cleared, if any.
+ */
+export async function clearMove(
+  deps: CpDeps,
+  buildId: string,
+  cause: 'cancelled' | 'moved' | 'owner_changed' | 'build_gone',
+  subject: string,
+  expect?: { host: string; epoch: number },
+): Promise<{ record: string | null; before?: BuildMoveRecord }> {
+  const store = deps.hostLimits;
+  const before = store?.move(buildId) ?? deps.hosts?.move(buildId);
+  if (!before) return { record: null };
+  if (expect && (before.host !== expect.host || before.epoch !== expect.epoch))
+    return { record: null };
+  let record: string | null = null;
+  if (store) {
+    let other = false;
+    ({ record } = await store
+      .changeMove(
+        buildId,
+        undefined,
+        subject,
+        seconds(deps),
+        (b) => {
+          other =
+            expect !== undefined &&
+            b !== undefined &&
+            (b.host !== expect.host || b.epoch !== expect.epoch);
+          if (other) throw new MoveKept();
+        },
+        (now) => deps.hosts?.setMove(buildId, now),
+      )
+      .catch((e: unknown) => {
+        if (e instanceof MoveKept) return { record: null };
+        throw e;
+      }));
+    // Asked again since, or cleared by another caller first (who audits it): nothing to say.
+    if (other || record === null) return { record: null };
+  } else deps.hosts?.setMove(buildId, undefined);
+  console.error(`move: build ${buildId}'s move off ${before.host} cleared (${cause})`);
+  await auditBestEffort(deps, 'failover', buildId, {
+    subject,
+    decision: 'build_move_cleared',
+    buildId,
+    fromHost: before.host,
+    cause,
+  });
+  return { record, before };
+}
+
+/** A clear that found the request asked again under the lock: it is kept (clearMove). */
+class MoveKept extends Error {}
+
+/**
+ * Drops each spent move request (spentMoves), best effort: a failed write is logged, and the next
+ * tick tries again (a spent request asks for nothing meanwhile: liveMoves skips it).
+ */
+async function dropSpentMoves(
+  deps: CpDeps,
+  owners: ReadonlyMap<string, BuildOwner>,
+  malformed: readonly string[],
+  docs: readonly TemplateDoc[],
+): Promise<void> {
+  let now: readonly TemplateDoc[] | undefined;
+  for (const [id, cause] of spentMoves(deps, owners, malformed, docs)) {
+    const m = deps.hosts!.move(id)!;
+    try {
+      // Judged again on a fresh read (review S3): the tick's read can predate a request asked of
+      // the record as it is now (a move landed since), which is not spent.
+      if (cause === 'owner_changed') {
+        const o = await deps.buildOwners!.get(id);
+        if (o?.host === m.host && o.epoch === m.epoch) continue;
+      } else {
+        now ??= (await deps.templates?.list()) ?? [];
+        if (now.some((d) => d.builds.some((b) => b.buildId === id && b.status === 'registered')))
+          continue;
+      }
+      await clearMove(deps, id, cause, 'control-plane', { host: m.host, epoch: m.epoch });
+    } catch (e) {
+      console.error(`move: build ${id}'s spent move request not cleared: ${errText(e)}`);
+    }
+  }
 }
 
 /**
@@ -786,7 +1152,9 @@ export function failoverDecisions(
   const orphans = plan.decisions;
   const orphaned = new Set(orphans.filter((d) => d.kind !== 'clear').map((d) => d.buildId));
   const drains = new Map<string, DrainDecision[]>();
-  for (const host of deps.hosts?.draining() ?? [])
+  // The draining hosts, and those with a build an admin asked to move (plan 5 D7).
+  const asked = new Set([...(deps.hosts?.moves().values() ?? [])].map((m) => m.host));
+  for (const host of new Set([...(deps.hosts?.draining() ?? []), ...asked]))
     drains.set(
       host,
       drainDecisionsFor(deps, host, i).filter((d) => !orphaned.has(d.buildId)),
@@ -846,6 +1214,8 @@ export async function sweepFailover(deps: CpDeps): Promise<void> {
     }
   mem.retain(new Set(all.owners.keys()));
   mem.prune(all.owners);
+  // A move request done, or overtaken by a host drain's release or a crash takeover (plan 5 D7).
+  await dropSpentMoves(deps, all.owners, all.malformed, docs);
   // The crash path's decisions win: a build it marks, waits on, finds stuck or moves is not drained
   // (plan 4c D7, failoverDecisions).
   const {

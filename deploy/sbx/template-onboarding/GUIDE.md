@@ -297,7 +297,12 @@ images**, from create to retire, and so did the failures shown with them. Those 
 off. A self-serve template with `egress: true` has since run end to end on a v0.12.0 deployment
 with auto-install and egress credentials: the host built it with the host's CA (`--egress-ca`,
 added automatically when the credentials drop-in exists), and a sandbox from it reached an
-allowlisted host. Egress is still only the host's allowlist, never the open internet.
+allowlisted host. Egress is still only the host's allowlist, never the open internet. Its
+credentials are served to the host that runs the build now: since API 1.68.0 that is the host its
+ownership record names, after a crash takeover, a drain or an admin's move, and no longer the host
+that built it once the build has moved (before, only the building host was served, so a moved
+egress sandbox lost its credentials). A build runs on another host only with one egress CA across
+the hosts ([the runbook](../../../docs/operate/sandbox-service/template-hosts.md#crash-takeover)).
 
 ### 4b.1 What you need, and what you get
 

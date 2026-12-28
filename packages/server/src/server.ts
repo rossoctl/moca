@@ -274,8 +274,17 @@ function writeAuthError(res: ServerResponse, err: unknown, sessionId?: string): 
   // credential_unavailable is this tier's other 503, and the document promises EVERY 503 on the
   // client surface carries Retry-After — so the auth path advertises the same knob the saturation
   // path does, rather than leaving an auth-503 client to guess its own backoff.
-  res.writeHead(status, status === 503 ? retryHeaders() : JSON_HEADERS).end(
+  // A control plane's own wait (host_unavailable, host failover plan 5): its Retry-After and its
+  // wait fields (turn-auth.ts waitOf) go to the client as they came.
+  const headers =
+    status !== 503
+      ? JSON_HEADERS
+      : err.retryAfterS !== undefined
+        ? { ...JSON_HEADERS, 'Retry-After': String(err.retryAfterS) }
+        : retryHeaders();
+  res.writeHead(status, headers).end(
     JSON.stringify({
+      ...(err.code === 'host_unavailable' ? err.extra : {}),
       error: err.code,
       ...(err.message && err.message !== err.code ? { message: err.message } : {}),
       ...(sessionId ? { sessionId } : {}),

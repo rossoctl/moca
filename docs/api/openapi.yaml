@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.67.0
+  version: 1.68.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -140,6 +140,9 @@ components:
             - template_retired
             - build_in_use
             - release_refused
+            - move_refused
+            - migration_refused
+            - copy_refused
             - worker_tokens_off
             - templates_not_enabled
             - no_build_host
@@ -201,7 +204,11 @@ components:
             its worker (ReadinessReason). template_not_active with readiness
             `unavailable`: the build's readinessReason. (1.65.0) host_unavailable:
             `host_unavailable`. (1.67.0) release_refused: why a draining host's ownership release
-            moved nothing (hostWorkerReport)
+            moved nothing (hostWorkerReport). (1.68.0) move_refused: why an admin's move of one
+            build was not asked (putBuildMove); migration_refused: why a migration, its undo or an
+            agent's report on one was not taken (MigrationRefusal); copy_refused: why an admin's
+            clear of a host's incompatible copy was not made (CopyRefusal); not_found on that
+            clear: `unknown_host`
         rule:
           type: string
           description: |
@@ -260,7 +267,9 @@ components:
             seconds (orphanAt plus T_fence, host failover spec §6.4). Absent with `stuck`, but for
             (1.67.0) `draining`: when the drained build's move is due (graceSeconds plus 90 from
             the drain's since, or from when the control plane first released the build if later),
-            kept with `stuck: drain_overdue` once that has passed
+            kept with `stuck: drain_overdue` once that has passed; or (1.68.0) `migrating`: when
+            the migration is due (its graceSeconds plus 180 from its since), kept with `stuck:
+            migration_overdue` once that has passed
         draining:
           type: boolean
           description: |
@@ -269,6 +278,17 @@ components:
             is due by `until`, Retry-After 5. Past `until` with no release, `stuck: drain_overdue`
             too, Retry-After 30. Absent otherwise. A build the drain holds running has no such
             answer: it is served as before
+        migrating:
+          type: boolean
+          description: |
+            1.68.0, host_unavailable: true when the sandbox's worker, a declared template's, is
+            being migrated to a store build (host failover plan 5 D8: drained, stopped, its
+            workspaces moved), when the sandbox is on the target an undo drains to move the keys
+            back (D10), or, on a create or an activation, when the build is an open migration's
+            target. Answered from
+            the control plane's memory before any other check, whatever SH_FAILOVER says. Due by
+            `until`, Retry-After 5; past it, `stuck: migration_overdue` too, Retry-After 30. Ends
+            for each sandbox once its record names the target (or the migration failed)
         stuck:
           type: string
           enum:
@@ -281,6 +301,7 @@ components:
               no_failover_target,
               target_shared_root_not_ok,
               drain_overdue,
+              migration_overdue,
             ]
           description: |
             1.65.0, host_unavailable: why no other host can take the build over (a host's fence
@@ -292,7 +313,9 @@ components:
             other than `ok`); the build waits for its own host's return, or for such a host's
             shared root to come back. Absent with `until`; or (1.67.0) `drain_overdue`, with
             `draining` and `until`: the drained build's move is past its due time and its host has
-            not released it (its agent may still be stopping the worker, or failing to)
+            not released it (its agent may still be stopping the worker, or failing to); or
+            (1.68.0) `migration_overdue`, with `migrating` and `until`: the migration is past its
+            due time (its host's agent may still be moving files, or failing to)
     TurnGrants:
       type: object
       description: |
@@ -1117,6 +1140,15 @@ components:
           description: |
             the `b-<26 hex>` handle the create answered, by which the build is followed until it is
             built (then its buildId is its manifest hash); equal to buildId for an imported build
+        replica:
+          type: integer
+          minimum: 0
+          maximum: 7
+          description: |
+            1.68.0 (host failover plan 5): its index in a replica set, one of the N builds of the
+            same inputs an admin made together with `replicas` (TemplateCreate). Each replica has its
+            own handle and worker, and the index is part of its inputs, so the N are N builds.
+            Absent for any other build
         reason:
           type: [object, 'null']
           description: |
@@ -1220,6 +1252,37 @@ components:
           type: string
           enum: [private, deployment]
           description: a new template's visibility; default `deployment`
+        replicas:
+          type: object
+          required: [n]
+          description: |
+            1.68.0 (host failover plan 5): make the build as a replica set of `n` builds of these
+            inputs, replica 0 to n-1, each with its own handle, worker and build host. An admin
+            only (`403 forbidden` for anyone else, before the rest of the body is judged), on a
+            built-in (no owner) or system-wide template (`400 invalid_request` otherwise, a new id
+            included), and only with worker tokens on (`400 invalid_request` without
+            SH_WORKER_TOKENS: a store build's worker is then named from its image, so the replicas
+            of one image would share one worker). `POST /v1/templates` takes it only for an existing id
+            the caller owns (a system-wide template of the admin's); a built-in template such as
+            `default` uses POST /v1/templates/{id}/builds. Each index is reused as a build without one is: a replica registered and
+            held, or on its way there, is answered for its index, and only the missing indexes are
+            queued, so a larger `n` adds replicas. A create without `replicas` never reuses a
+            replica, nor a replica create a build without an index
+          properties:
+            n: { type: integer, minimum: 1, maximum: 8 }
+            hosts:
+              type: array
+              items: { type: string }
+              description: |
+                the template host to build each replica on, by index: `n` distinct configured
+                template hosts, each heard by the control plane (its last inventory, at any time)
+                installing workers itself (`limits.agentInstall`) on the shared filesystem
+                (`limits.shared`); any other is `400 invalid_request`. A host that stops building
+                after the create (silent past 60 s, or limits changed) hands its replica to another
+                host at the claim. Absent: the template hosts heard from within 60 s (the control
+                plane's HOST_SILENT_S) whose agents install workers
+                themselves and that mount the shared filesystem, fewest builds of the template
+                first, then by id, repeated in that order when fewer than `n`
     TemplateQueued:
       type: object
       required: [templateId, buildId, build, status]
@@ -1242,6 +1305,22 @@ components:
             (image, spec, profile, gate record's sha256) that is registered or on its way there
             (§3.2): that build is answered, and no second one is queued. A registered build counts
             only while a fresh host holds its snapshot (with host agents). Absent for a new build
+        replicas:
+          type: array
+          description: |
+            1.68.0, for a create with `replicas`: every replica, by index, reused or queued; the
+            top-level `buildId`, `build`, `status` and `reused` are replica 0's. The answer is 200
+            when every replica is a registered build reused, else 202
+          items:
+            type: object
+            required: [replica, handle, buildId, build, status]
+            properties:
+              replica: { type: integer, minimum: 0 }
+              handle: { type: string, description: the replica's `b-<26 hex>` handle }
+              buildId: { type: [string, 'null'] }
+              build: { type: string }
+              status: { type: string, enum: [queued, building, probing, built, registered] }
+              reused: { type: boolean }
     LimitUse:
       type: object
       required: [limit, used]
@@ -1610,7 +1689,21 @@ components:
         now, on the answering replica, computed with the sweep's own decision functions from one read
         of the ownership records and the hosts' fence records. Times are epoch seconds (past ones
         rounded down, `until` rounded up).
-      required: [replica, now, failover, workerTokens, sweep, fence, hosts, builds, malformed]
+      required:
+        [
+          replica,
+          now,
+          failover,
+          workerTokens,
+          sweep,
+          fence,
+          hosts,
+          builds,
+          moves,
+          replicaSets,
+          migrations,
+          malformed,
+        ]
       properties:
         replica: { type: string, description: 'the answering control plane (its hostname)' }
         now: { type: integer }
@@ -1650,6 +1743,25 @@ components:
                   }
         hosts: { type: array, items: { $ref: '#/components/schemas/FailoverHost' } }
         builds: { type: array, items: { $ref: '#/components/schemas/FailoverBuild' } }
+        moves:
+          description: 1.68.0, the admins' one-build moves (host failover plan 5 D7), by build id
+          type: array
+          items: { $ref: '#/components/schemas/FailoverMove' }
+        replicaSets:
+          description: |
+            1.68.0, every replica set (plan 5 D2): a template's registered builds with an index and
+            the same inputs, each with its owner. `coLocated` when two members have one owner: a
+            drain or a takeover left them so, and an admin's move (PUT
+            /v1/admin/builds/{build}/move) restores the spread; nothing does it automatically.
+          type: array
+          items: { $ref: '#/components/schemas/ReplicaSet' }
+        migrations:
+          description: |
+            1.68.0, the declared workers' migrations (plan 5 D8, D10), by old worker id: each while
+            open (or an ended undo rolling forward), and for an hour after it ended (`done`,
+            `failed`, `undone`); GET /v1/admin/migrations lists them all
+          type: array
+          items: { $ref: '#/components/schemas/FailoverMigration' }
         malformed:
           type: object
           additionalProperties: false
@@ -1757,7 +1869,11 @@ components:
           { type: array, items: { type: string }, description: the stuck reasons of its builds }
         staticWorkers:
           type: integer
-          description: workers it runs with no ownership record (declared templates); a drain leaves them
+          description: |
+            the declared templates' workers it runs: (1.68.0) the workers its agent reports running
+            (the inventory's `memory.runningWorkers`) that are no host-managed build's worker, with
+            a template record or not; a drain leaves them running, and it is 0 once each is
+            migrated (1.67.0 counted the held builds marked running with no ownership record)
     FailoverBuild:
       type: object
       additionalProperties: false
@@ -1811,7 +1927,14 @@ components:
           type: [integer, 'null']
           description: "the takeover time, or the drained move's due time"
         waitRemainingS: { type: [integer, 'null'] }
-        to: { type: [string, 'null'], description: the move target as decided now }
+        to:
+          type: [string, 'null']
+          description: |
+            the move target as decided now. For a drained build, provisional: the `released`
+            report is decided again from the ownership records then, and the targets are ranked by
+            the build's replica siblings each owns (plan 5 D4), so with more replicas of one set
+            than free targets which replica goes where can follow the order the reports come in
+            (how many go to each target does not)
         stuck:
           type: [string, 'null']
           enum:
@@ -1862,6 +1985,302 @@ components:
                 reason: { type: string }
                 at: { type: integer }
             - type: 'null'
+    FailoverMove:
+      type: object
+      additionalProperties: false
+      description: |
+        1.68.0, an admin's move of one build (host failover plan 5 D7), as the drain decides it now.
+      required:
+        [
+          buildId,
+          template,
+          worker,
+          host,
+          epoch,
+          asked,
+          graceSeconds,
+          by,
+          since,
+          state,
+          to,
+          hold,
+          holdDetail,
+        ]
+      properties:
+        buildId: { type: string }
+        template: { type: [string, 'null'] }
+        worker: { type: [string, 'null'] }
+        host: { type: string, description: the owner it was asked of }
+        epoch: { type: integer, description: the ownership epoch it was asked at }
+        asked: { type: [string, 'null'], description: 'the host asked for; null: the best target' }
+        graceSeconds: { type: integer, minimum: 0, maximum: 3600 }
+        by: { type: string }
+        since: { type: integer }
+        state:
+          type: string
+          enum: [asked, drain, spent]
+          description: |
+            `asked`: the request names the build's ownership now and is decided as a drain's
+            (released: `to`; held: `hold`); `drain`: its owner drains, and the drain decides it with
+            its own grace (the request is spent once that drain's release moves it); `spent`: the
+            record moved since (the move landed, or a crash takeover): the sweep drops it.
+        to:
+          type: [string, 'null']
+          description: the target as decided now, when released; provisional, as a drain's
+        hold:
+          type: [string, 'null']
+          description: why it is held now (a FailoverBuild `hold` value)
+        holdDetail: { type: [string, 'null'] }
+    BuildMove:
+      type: object
+      additionalProperties: false
+      description: 1.68.0, an admin's move request for one build (plan 5 D7), as stored.
+      required: [buildId, graceSeconds, to, host, epoch, by, since]
+      properties:
+        buildId: { type: string }
+        graceSeconds: { type: integer, minimum: 0, maximum: 3600 }
+        to: { type: [string, 'null'], description: 'the host asked for; null: the best target' }
+        host: { type: string, description: the owner it was asked of }
+        epoch: { type: integer, description: the ownership epoch it was asked at }
+        by: { type: string, description: the admin who asked }
+        since:
+          type: integer
+          description: epoch seconds it was asked; asked again for the same ownership keeps it
+    MigrationRefusal:
+      type: string
+      description: |
+        1.68.0, why a migration (POST /v1/admin/migrations), its undo, or an agent's report on one
+        was not taken (`409 migration_refused`'s `reason`). The start: `not_declared` (no declared
+        template's worker), `not_running` (no host heard within 60 s runs it; name `host` for a
+        stopped one), `runs_elsewhere` (more than one host runs it, or not the one named),
+        `host_silent` (its host not heard within 60 s), `agent_too_old` (its host's agent does not
+        say `limits.migrate`), `not_shared` (its host has no shared root), `worker_tokens_off`,
+        `no_target` (no kept-active replica owned by its host, or no registered build `to` names),
+        `not_host_managed`, `target_not_here` (the target's ownership record names another
+        host), `target_not_held`, `relay_unchecked` (no relay of this release epoch-checked an
+        attach of the target since its record was made or moved), `draining` (its host drains,
+        or the target is being moved), `host_busy` (another migration of its host is open),
+        `open` (this one is), `done` (it is migrated: undo it first). The undo: `not_done`,
+        `stale`, `retired` (its old build is retired: the point of no return), and
+        `target_too_old` (the target's worker is not attached, or does not advertise
+        `sbx:moved-marks-v1`: restart it on this release's microvm-worker first). The abandon:
+        `host_heard` (its host was heard within 60 s: cancel instead, and its agent rolls back). An agent's `migrated`: `stale` (the target's record moved since the migration
+        began: move the files back), `host_silent`, `not_open` (not in the state the report is
+        for), `superseded` (a report of an attempt the migration no longer is: do nothing for
+        it), `migrate_failed`'s and the cancel's `moved` (the records are already being
+        rewritten: keep the files), and a host drain's `migration_open` (a migration of the host
+        is open)
+      enum:
+        [
+          not_declared,
+          not_running,
+          runs_elsewhere,
+          host_silent,
+          agent_too_old,
+          not_shared,
+          worker_tokens_off,
+          no_target,
+          not_host_managed,
+          target_not_here,
+          target_not_held,
+          relay_unchecked,
+          draining,
+          host_busy,
+          open,
+          done,
+          not_done,
+          retired,
+          target_too_old,
+          host_heard,
+          stale,
+          not_open,
+          moved,
+          superseded,
+          migration_open,
+        ]
+    Migration:
+      type: object
+      additionalProperties: false
+      description: |
+        1.68.0, a declared worker's migration to a store build (host failover plan 5 D8, D10), as
+        stored in the template store (`migrations.json`), keyed by the old worker. `draining`: its
+        host's wanted answer lists `migrate`, and its agent drains, stops and disables the old
+        worker, then moves each workspace into the target's shared root; `moved`: the agent
+        reported every key moved, and the records are being rewritten; `done`: every record that
+        named the old worker names the target; `failed`: the agent rolled back (the files back, the
+        old worker started), or its report was refused; `undoing`: an undo moves the keys back;
+        `undone`: they are back
+      required:
+        [worker, host, from, to, graceSeconds, since, by, state, keys, reason, drainedAt, attempt]
+      properties:
+        worker: { type: string, description: 'the old, declared worker' }
+        host: { type: string, description: 'the host it runs on, which moves its files' }
+        from:
+          type: object
+          required: [template, buildId]
+          properties:
+            template: { type: string }
+            buildId: { type: string, description: the imported build's id }
+        to:
+          type: object
+          required: [template, buildId, worker, ownerEpoch]
+          properties:
+            template: { type: string }
+            buildId: { type: string }
+            worker: { type: string }
+            ownerEpoch:
+              type: integer
+              minimum: 0
+              description: the target's ownership epoch when the migration (or its undo) began
+        graceSeconds: { type: integer, minimum: 0, maximum: 3600 }
+        since:
+          type: integer
+          description: epoch seconds the migration (or its undo) began
+        by: { type: string, description: the admin who asked }
+        state: { type: string, enum: [draining, moved, done, failed, undoing, undone] }
+        keys:
+          type: [array, 'null']
+          items: { type: string }
+          description: the workspace keys the agent reported moved; what an undo moves back
+        reason:
+          { type: [string, 'null'], description: 'why it failed, or why an undo did not happen' }
+        drainedAt:
+          type: [integer, 'null']
+          description: when the agent reported the old worker drained and stopped
+        attempt:
+          type: integer
+          minimum: 1
+          description: |
+            1 at the worker's first start, one more at each start that replaces a failed or undone
+            migration and at each undo; every agent report names it
+        acked:
+          type: integer
+          minimum: 1
+          description: the attempt whose `done` or `undone` the agent acknowledged (`migrate_ack`)
+        movedBack:
+          type: boolean
+          enum: [true]
+          description: |
+            undoing: the agent reported every key moved back and the rewrite back has begun; from
+            then the undo is neither cancelled nor failed
+        undoEnded:
+          type: boolean
+          enum: [true]
+          description: |
+            `done` again because its undo ended early (a cancel, `migrate_failed`, `stale` or
+            `host_silent` while undoing); its entry says `outcome: undo_ended`, and its moved keys
+            answer `503 host_unavailable` with `migrating` until the agent's `migrate_ack`
+        sessions:
+          type: array
+          items: { type: string }
+          description: |
+            the Moca Pi sessions the migration repins, fixed once while `moved`: of the old
+            worker's own template, those whose key the agent moved; for a fold into another
+            template, every session pinned to the old build or of the old template with no build.
+            The undo repins back exactly these
+        endedAt:
+          type: integer
+          description: |
+            when it became `done`, `failed` or `undone`, epoch seconds; absent while open (and from
+            a record written before it was kept)
+        abandoned:
+          type: object
+          additionalProperties: false
+          required: [at, by]
+          properties:
+            at: { type: integer, description: 'when, epoch seconds' }
+            by: { type: string, description: 'the admin' }
+            movedBack:
+              type: array
+              items: { type: string }
+              description: |
+                the keys the admin found moved back (their `.moved-<key>` mark in the target's
+                shared root): their files are on the lost host
+          description: |
+            an admin's abandon (POST /v1/admin/migrations/{worker}/abandon): its host was lost for
+            good, and the migration was ended without its agent
+    FailoverMigration:
+      type: object
+      additionalProperties: false
+      description: |
+        1.68.0, a migration as the operator view lists it (GET /v1/admin/failover `migrations`).
+        `ageS` counts from `since` (the migration's start, or its undo's). `until`, while open (or
+        an ended undo rolling forward): when it is due (graceSeconds plus 180 from since), past
+        which it is `overdue`, as its 503 says `stuck: migration_overdue`; null once ended.
+        `endedAt`: when it became `done`, `failed` or `undone` (null while open, or for one ended
+        before 1.68.0 kept it)
+      required:
+        [
+          worker,
+          host,
+          from,
+          to,
+          state,
+          attempt,
+          since,
+          ageS,
+          until,
+          overdue,
+          endedAt,
+          keyCount,
+          reason,
+          undoEnded,
+        ]
+      properties:
+        worker: { type: string, description: the old, declared worker }
+        host: { type: string }
+        from:
+          type: object
+          additionalProperties: false
+          required: [template, buildId]
+          properties:
+            template: { type: string }
+            buildId: { type: string }
+        to:
+          type: object
+          additionalProperties: false
+          required: [template, buildId, worker]
+          properties:
+            template: { type: string }
+            buildId: { type: string }
+            worker: { type: string }
+        state: { type: string, enum: [draining, moved, done, failed, undoing, undone] }
+        attempt: { type: integer, minimum: 1 }
+        since: { type: integer }
+        ageS: { type: integer, minimum: 0 }
+        until: { type: [integer, 'null'] }
+        overdue: { type: boolean }
+        endedAt: { type: [integer, 'null'] }
+        keyCount: { type: integer, minimum: 0, description: the keys reported moved }
+        reason: { type: [string, 'null'] }
+        undoEnded: { type: boolean, description: '`done` again because its undo ended early' }
+    CopyRefusal:
+      type: string
+      description: |
+        1.68.0 (#1454), why an admin's clear of a host's incompatible copy assignment was not made
+        (`409 copy_refused`'s `reason`): `not_incompatible` (the host has no copy assignment of the
+        build, one with no failure, or another failure: only `incompatible` is sticky),
+        `build_retired` (the build is retired or rejected), `held` (the host's last inventory lists
+        the build: a cleared mark would get it no fresh probe; remove the snapshot there first)
+      enum: [not_incompatible, build_retired, held]
+    ReplicaSet:
+      type: object
+      additionalProperties: false
+      required: [template, members, coLocated]
+      properties:
+        template: { type: string }
+        members:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [buildId, replica, worker, owner]
+            properties:
+              buildId: { type: string }
+              replica: { type: integer }
+              worker: { type: string }
+              owner: { type: [string, 'null'], description: null with no ownership record }
+        coLocated: { type: boolean, description: two members have one owner }
     HostDrain:
       type: object
       description: |
@@ -2651,7 +3070,8 @@ paths:
             policy's `maintenance` is set, so no activation is taken until an admin clears it. A
             session on an active template is created as ever. `host_unavailable` (1.65.0) with
             Retry-After, as the sandbox create: the template's build is orphaned on a lost host,
-            waiting for a takeover, or (1.67.0, `draining`) drained off its host; no lease is taken
+            waiting for a takeover, or (1.67.0, `draining`) drained off its host; no lease is taken; or (1.68.0,
+            `migrating`) its worker is being migrated, or it is a migration's target
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3795,7 +4215,8 @@ paths:
           description: |
             `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
             allowance of 0, so making templates isn't enabled for them (never for a new build of
-            a system-wide template, 1.46.0)
+            a system-wide template, 1.46.0); or `forbidden` (1.68.0): `replicas` from a caller who
+            is not an admin
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3819,6 +4240,14 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '429':
           description: '`quota_exceeded`, with `quota`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            `internal_error`: (1.68.0) a create with `replicas` found no build handle naming a
+            worker of its own in 8 draws, and wrote nothing; or the template's owner or
+            system-wide state kept changing during the create. Retry it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3991,7 +4420,8 @@ paths:
           description: |
             `not_enrolled`, or `templates_not_enabled` (1.45.0): the template's owner has a memory
             allowance of 0, so making templates isn't enabled for them (never for a new build of
-            a system-wide template, 1.46.0)
+            a system-wide template, 1.46.0); or `forbidden` (1.68.0): `replicas` from a caller who
+            is not an admin
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4015,6 +4445,14 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '429':
           description: '`quota_exceeded`, with `quota`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            `internal_error`: (1.68.0) a create with `replicas` found no build handle naming a
+            worker of its own in 8 draws, and wrote nothing; or the template's owner or
+            system-wide state kept changing during the create. Retry it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4102,10 +4540,94 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a live sandbox runs on the build, or an active session is pinned to it'
+          description: |
+            `build_in_use`: a live sandbox runs on the build, or an active session is pinned to it;
+            or (1.68.0) a declared worker's migration still works on it, with `reason`:
+            `migration_open` (its worker's migration is open or not yet acknowledged by its host, or
+            it is an open migration's target) or `migration_not_done` (its worker's migration
+            failed or was undone: migrate it again first)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/templates/{id}/builds/{build}/copies/{host}/failure:
+    delete:
+      operationId: clearCopyFailure
+      summary: Clear one host's sticky incompatible copy assignment of a build (an admin)
+      description: |
+        1.68.0 (host failover §5, issue #1454). A copy whose probe restore failed on a host
+        (`copy_failed` with code `incompatible`: another egress CA, instance type or VMM) is never
+        listed to that host again, and the host is never the build's move target nor issued its
+        worker token. After a host fix (the egress CA shared, a kernel or firmware change) this
+        clears the mark: the host's copy assignment is dropped, so the next wanted pass assigns the
+        copy afresh (the disk rule judged again) while the host does not hold the build, and lists
+        it in `copy`; the agent copies and probes it again. The host becomes a move target (crash
+        takeover or drain) only once that probe passes and its inventory lists the build, never at
+        the clear itself. A `copy` provenance record (a new record kind) on the template's stream
+        names the admin, the build, the host and the failure cleared; audited `copy_cleared`. Any
+        admin, or the installer bearer. Needs SH_PROVENANCE_DIR.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - name: build
+          in: path
+          required: true
+          description: a host-managed build's id (`sha256:...`) or handle (`b-...`)
+          schema: { type: string }
+        - name: host
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$' }
+      responses:
+        '200':
+          description: the mark cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [templateId, buildId, host, cleared, record]
+                properties:
+                  templateId: { type: string }
+                  buildId: { type: string }
+                  host: { type: string }
+                  cleared:
+                    type: object
+                    additionalProperties: false
+                    required: [code, reason, at]
+                    properties:
+                      code: { const: incompatible }
+                      reason: { type: string, description: the probe's reason, as reported }
+                      at: { type: integer, description: when the copy last failed }
+                  record: { type: string, description: "the `copy` provenance record's digest" }
+        '400':
+          description: '`invalid_request`: `host` not a host id, or no template store'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: |
+            `template_not_found`; `unknown_build`: no host-managed build of the template has that
+            id or handle; `not_found` with `reason: unknown_host`: a host neither configured, nor
+            heard, nor ever assigned the copy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`copy_refused`, with its `reason`'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/CopyRefusal' }
   /v1/templates/{id}/builds/{build}/reject:
     post:
       operationId: rejectTemplateBuild
@@ -4174,7 +4696,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a live sandbox runs on the build, or an active session is pinned to it'
+          description: |
+            `build_in_use`: a live sandbox runs on the build, or an active session is pinned to it;
+            or (1.68.0) a declared worker's migration still works on it, with `reason`:
+            `migration_open` (its worker's migration is open or not yet acknowledged by its host, or
+            it is an open migration's target) or `migration_not_done` (its worker's migration
+            failed or was undone: migrate it again first)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4281,7 +4808,10 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`build_in_use`: a live sandbox runs on one of its builds, or an active session is pinned to one'
+          description: |
+            `build_in_use`: a live sandbox runs on one of its builds, or an active session is
+            pinned to one; or (1.68.0) a declared worker's migration still works on one, with
+            `reason` `migration_open` or `migration_not_done`, as for one build
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4780,7 +5310,9 @@ paths:
             activation is taken until an admin clears it; `host_unavailable` (1.65.0), with
             Retry-After, as the token mint: the build is orphaned on a lost host, waiting for a
             takeover, or (1.67.0, `draining`) drained off its host, and no lease is taken (it
-            would point placement at a host that cannot run it)
+            would point placement at a host that cannot run it); or (1.68.0, `migrating`) its
+            worker is being migrated (a declared template's build included), or it is a
+            migration's target
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -4922,6 +5454,453 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: '`redis_unavailable`: the ownership or fence records could not be read'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/migrations:
+    post:
+      operationId: startMigration
+      summary: Migrate a declared worker's sandboxes to a store build (an admin)
+      description: |
+        1.68.0 (host failover §10 item 6, plan 5 D8). Starts the migration of a declared
+        template's worker (an imported build's, or SH_SANDBOX_TEMPLATES') to a host-managed build
+        on the same host: by default the kept-active replica of the old worker's template, else of
+        `default` (a per-host default template such as `default-w2` folds into it), whose
+        ownership record names that host. Stored `draining` in the template store
+        (`migrations.json`, so a restart keeps it), with a `migration` record on the old
+        template's provenance stream, and audited `migration_started`. From then every mint,
+        create and activation on the old worker answers `503 host_unavailable` with `migrating`,
+        and so does a create on the target; the host's wanted answer lists `migrate`; its agent
+        drains, stops and disables the old worker, moves each workspace into the target's shared
+        root and reports `migrated` with the keys. Only then is each record that names the old
+        worker (live and retained) rewritten to the target's template, worker and build, one
+        conditional step per record (and each Moca Pi session on the old build repinned, those
+        made before the build index, or with no build but the old template, included);
+        then `done`, after which a create that names the old build (its tag, `@build`, or a
+        folded per-host template) goes to the target's replica set (`409 template_unavailable` if
+        the target is no longer registered). Any failure before that is the
+        agent's rollback
+        (`failed`: the old worker serves again). One migration per host at a time. A `failed` or
+        `undone` migration is replaced by a new start. Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [worker]
+              properties:
+                worker: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_]*$' }
+                to:
+                  type: string
+                  description: the target build's id or handle; absent, the replica described above
+                host:
+                  type: string
+                  pattern: '^[a-z0-9][a-z0-9-]{0,30}$'
+                  description: the old worker's host, for one that is stopped (no host runs it)
+                graceSeconds: { type: integer, minimum: 0, maximum: 3600, default: 60 }
+      responses:
+        '200':
+          description: the migration as stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [migration, record]
+                properties:
+                  migration: { $ref: '#/components/schemas/Migration' }
+                  record:
+                    type: [string, 'null']
+                    description: "the `migration` provenance record's digest"
+        '400':
+          description: |
+            `invalid_request`: a malformed body (an unknown key, `worker` not a worker id,
+            `graceSeconds` not a whole number from 0 to 3600), or no template store
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`migration_refused`, with `reason` (MigrationRefusal)'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/MigrationRefusal' }
+        '503':
+          description: '`redis_unavailable`: the ownership records could not be read'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      operationId: listMigrations
+      summary: Every migration, with its state (an admin)
+      description: 1.68.0. Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the migrations, by old worker
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [migrations]
+                properties:
+                  migrations:
+                    type: array
+                    items: { $ref: '#/components/schemas/Migration' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/migrations/{worker}/undo:
+    parameters:
+      - name: worker
+        in: path
+        required: true
+        description: the old, declared worker
+        schema: { type: string }
+    post:
+      operationId: undoMigration
+      summary: Move a done migration's sandboxes back to the old worker (an admin)
+      description: |
+        1.68.0 (plan 5 D10), until the old build is retired. Sets `undoing` (its since now, the
+        target's ownership epoch now) and the host's wanted answer lists `migrate` with `undo:
+        true` and the migration's `keys`: the agent drains the target's worker, moves exactly
+        those keys back, starts the old worker again and the target's, and reports `migrated` with
+        `undo: true`. Then the records of those keys that name the target are rewritten back to
+        the old template, worker and build, and the migration is `undone`; a sandbox created on
+        the target since is not touched. The old build is the migration's `from.buildId`, the
+        imported build's id: a record that had no build (one from before builds) gets that id
+        back, which names the same worker. Meanwhile every sandbox on the target answers `503
+        host_unavailable` with `migrating` (its worker is drained), as does a create on it. Tag `default` back first when the old build was the tagged one. Audited
+        `migration_undo_started`, `migration_undone`. Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the migration as stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [migration, record]
+                properties:
+                  migration: { $ref: '#/components/schemas/Migration' }
+                  record: { type: [string, 'null'] }
+        '400':
+          description: '`invalid_request`: no template store'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: no migration of that worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `migration_refused`, with `reason`: `not_done`, `retired` (the old build is retired:
+            past the point of no return), `stale` (the target's record names another host),
+            `target_too_old` (the target's worker is not attached, or does not advertise
+            `sbx:moved-marks-v1`), `draining` (a move of the target is asked: cancel it first), or
+            a host check (`host_silent`, `agent_too_old`, `not_shared`, `draining`, `host_busy`),
+            or `worker_tokens_off`
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/MigrationRefusal' }
+        '503':
+          description: '`redis_unavailable`: the ownership record could not be read'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/admin/migrations/{worker}/cancel:
+    parameters:
+      - name: worker
+        in: path
+        required: true
+        description: the old, declared worker
+        schema: { type: string }
+    post:
+      operationId: cancelMigration
+      summary: Cancel a migration, or an undo, before its files are reported moved (an admin)
+      description: |
+        1.68.0 (Task 8 review S2). Only while `draining` (a migration: then `failed`) or
+        `undoing` (an undo: then `done` again), with reason `cancelled`, audited
+        `migration_cancelled`. Its entry leaves the host's wanted answer (an undo's comes back as
+        `done`), so the agent rolls back what it moved, and its 503 ends at once. Once `moved`,
+        `409 migration_refused moved` (the records follow the files: undo it once done); in any
+        other state, `not_open`. Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: the migration as stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [migration]
+                properties:
+                  migration: { $ref: '#/components/schemas/Migration' }
+        '400':
+          description: '`invalid_request`: no template store'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: no migration of that worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`migration_refused`, with `reason` `moved` or `not_open`'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/MigrationRefusal' }
+  /v1/admin/migrations/{worker}/abandon:
+    parameters:
+      - name: worker
+        in: path
+        required: true
+        description: the old, declared worker
+        schema: { type: string }
+    post:
+      operationId: abandonMigration
+      summary: End a migration, or an undo, whose host was lost for good (an admin)
+      description: |
+        1.68.0 (final review I4). Only once the migration's host has sent no inventory for longer
+        than 60 s (HOST_SILENT_S), and not in the first 60 s of this control plane's run for a host
+        it has not heard yet; and only while `draining`, `undoing` (before its keys were
+        reported back) or `done` with `undoEnded` and not yet acknowledged: the states that wait on
+        the host's agent. It ends the migration without the agent and releases its `503 migrating`:
+        a migration is `failed` (reason `abandoned`); an undo is `done` with `undoEnded`
+        (`abandoned`) and acknowledged, as is an undo already ended early. The records are left as
+        they are (a migration's name the old worker, an undo's the target). `movedBack` (an undo
+        only: some of the migration's `keys`) records the keys the admin found moved back, by their
+        `.moved-<key>` mark in the target's shared root, now on the lost host. Should the host come
+        back, its agent finds no entry and rolls back what it moved (a migration) or forward (an
+        undo). Audited `migration_abandoned`. Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                movedBack:
+                  type: array
+                  items: { type: string }
+                  description: an undo's keys found moved back (distinct, of the migration's keys)
+      responses:
+        '200':
+          description: the migration as stored, and what is left to check
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [migration, check, note]
+                properties:
+                  migration: { $ref: '#/components/schemas/Migration' }
+                  check:
+                    type: [array, 'null']
+                    items: { type: string }
+                    description: |
+                      an undo abandoned without `movedBack`: every moved key, for the operator to
+                      look for its `.moved-<key>` mark in the target's shared root (a key with one
+                      went back to the lost host); empty with `movedBack`; null for a migration
+                      (its moved keys are not known: no record names them)
+                  note: { type: string, description: what was left where, in words }
+        '400':
+          description: '`invalid_request`: no template store, or a bad `movedBack`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: no migration of that worker'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `migration_refused`, with `reason`: `host_heard` (its host was heard within 60 s:
+            cancel instead), `moved` (its files are reported moved: the rewrite needs no host), or
+            `not_open` (nothing waits on its host)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      reason: { $ref: '#/components/schemas/MigrationRefusal' }
+  /v1/admin/builds/{build}/move:
+    parameters:
+      - name: build
+        in: path
+        required: true
+        description: a registered build's id (`sha256:...`) or handle (`b-...`)
+        schema: { type: string }
+    put:
+      operationId: putBuildMove
+      summary: Move one build to another host, as a drain of its worker (an admin)
+      description: |
+        1.68.0 (host failover §6.5, plan 5 D7). Moves a host-managed build off its owner, which
+        does not drain: the owner's wanted answer lists its worker in `drain`, the agent drains and
+        stops it, and its `released` report moves the ownership record to `to` when that is still
+        a move target then, else to the best target (fewest of the build's replica siblings, then
+        fewest workers running, then the host id). Every build the worker carries moves with it, to
+        one target, or none does. Each of a drain's holds applies; one that applies now refuses the
+        request (`409 move_refused` with the hold as `reason`), one that arises later holds the
+        build where it runs (shown in GET /v1/admin/failover `moves`). The request is kept in the
+        template store (`hosts.json`) across restarts, for the owner and ownership epoch it was
+        asked of: once the record names another (the move done, a drain's release, a crash
+        takeover), it is spent and dropped, audited `build_move_cleared`. A host drained after the
+        request decides the build by its drain. Audited `build_move_set`; the move itself
+        `build_moved` with `cause: move`. The same request again writes nothing and answers
+        `record: null`, and asked again for the same ownership it keeps its `since`, unless the
+        agent reported `drain_failed` for the worker: then the request, identical or not, is
+        written again with a fresh `since` (with every other request on the worker), and the
+        failure is cleared, so the agent tries the drain again. A plain build may share its worker
+        with another; the worker moves as one unit to one target, so a second request on it must
+        name the same `to` (else `to_conflict`), and the earliest request's grace and since apply.
+        Restores a replica set's spread (`coLocated`). Any admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                to:
+                  type: string
+                  pattern: '^[a-z0-9][a-z0-9-]{0,30}$'
+                  description: a move target of the build's worker now; absent, the best one
+                graceSeconds: { type: integer, minimum: 0, maximum: 3600, default: 60 }
+      responses:
+        '200':
+          description: the request as stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [move, record]
+                properties:
+                  move: { $ref: '#/components/schemas/BuildMove' }
+                  record:
+                    type: [string, 'null']
+                    description: "the `host` provenance record's digest; null when nothing changed"
+        '400':
+          description: |
+            `invalid_request`: a malformed body (an unknown key, `graceSeconds` not a whole number
+            from 0 to 3600, `to` not a host id), or no template store (SH_PROVENANCE_DIR unset)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: '`not_found`: no registered build has that id or handle'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `move_refused`, with `reason`: `not_host_managed` (an imported build), `no_owner` (no
+            ownership record, or its owner does not hold it), `draining` (its owner drains: the
+            drain moves it), `host_silent` (this control plane has heard no inventory from its owner
+            within the last 60 s, or none since it started: a silent owner's builds are left to the
+            crash path), `to_not_target` (`to` is not a move target of its worker now),
+            `to_conflict` (another request on the same worker names another `to`),
+            `migration_open` (1.68.0: the build is an open migration's target), or a drain hold
+            (`failover_off`, `worker_tokens_off`, `static_worker`, `relay_unchecked`, `not_shared`,
+            `agent_too_old`, `shared_root_not_ok`, `no_failover_target`,
+            `target_shared_root_not_ok`, `worker_shared`, `no_common_target`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`redis_unavailable`: the ownership or fence records could not be read'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteBuildMove
+      summary: Cancel a build's move (an admin)
+      description: |
+        1.68.0. The request goes: the owner's next wanted answer lists the worker in `run` again,
+        and the agent undoes its drain (or starts it again), as for an undrain; its `503 draining`
+        ends at once. A build already released has moved, and its request went with the move: the
+        cancel then answers `record: null`. Audited `build_move_cleared` (`cause: cancelled`). Any
+        admin, or the installer bearer.
+      security: [{ sessionToken: [] }, { installerToken: [] }]
+      responses:
+        '200':
+          description: no request left
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [move, record]
+                properties:
+                  move: { type: 'null' }
+                  record:
+                    type: [string, 'null']
+                    description: "the `host` provenance record's digest; null when there was none"
+        '400':
+          description: '`invalid_request`: no template store (SH_PROVENANCE_DIR unset)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`not_enrolled`, or `forbidden`: not an admin'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5659,6 +6638,15 @@ paths:
                         reports `released` or `drain_failed`); absent (an older agent) or anything
                         but `true` reads false, and a drain of the host holds every build it owns
                         running (`agent_too_old`)
+                    migrate:
+                      type: boolean
+                      default: false
+                      description: |
+                        1.68.0 (host failover plan 5 D8): the agent handles the wanted answer's
+                        `migrate` list (it drains a declared worker, stops it, moves its
+                        workspaces into a store build's shared root and reports `migrated`);
+                        absent (an older agent) or anything but `true` reads false, and a migration
+                        on the host is refused `agent_too_old`
                 memory:
                   type: object
                   description: what the host agent reads of its memory (template lifecycle spec §6.2)
@@ -6151,8 +7139,95 @@ paths:
                       follow the crash path). The agent drains the worker over its control
                       socket, stops it, checks it is gone (a clean exit, its cgroups empty; for a
                       worker not running, its cgroups empty and the shared root's gate open) and
-                      reports `released` with `ownerEpoch`, or `drain_failed` with why. Absent when
-                      empty
+                      reports `released` with `ownerEpoch`, or `drain_failed` with why. (1.68.0)
+                      Of a host that does not drain, the workers of the builds an admin moves off
+                      it (PUT /v1/admin/builds/{build}/move, for its ownership now), each judged
+                      the same way, with every build that worker carries, and the move's grace and
+                      since. Absent when empty
+                  migrate:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        [
+                          worker,
+                          toWorker,
+                          toBuild,
+                          ownerEpoch,
+                          graceSeconds,
+                          since,
+                          attempt,
+                          state,
+                          undo,
+                        ]
+                      properties:
+                        worker: { type: string, description: 'the old, declared worker' }
+                        toWorker: { type: string, description: the target build's worker }
+                        toBuild: { type: string, description: the target build's id }
+                        ownerEpoch:
+                          type: integer
+                          minimum: 0
+                          description: |
+                            the target's ownership epoch the migration (or its undo) was asked at;
+                            the `migrated` report is judged by it
+                        graceSeconds: { type: integer, minimum: 0, maximum: 3600 }
+                        since: { type: integer, description: 'when it was asked, epoch seconds' }
+                        attempt:
+                          type: integer
+                          minimum: 1
+                          description: the attempt every report on this entry must name
+                        state:
+                          type: string
+                          enum: [draining, moved, undoing, done, undone]
+                          description: |
+                            the migration's state: `draining` or `undoing`, move; `moved`, send
+                            `migrated` again until it is answered; `done` or `undone`, keep the
+                            files where they now are and acknowledge with `migrate_ack`
+                        undo:
+                          type: boolean
+                          description: |
+                            true: an undo (D10); drain the target's worker, move `keys` back, start
+                            the old worker again
+                        keys:
+                          type: array
+                          items: { type: string }
+                          description: |
+                            while `undoing`, the workspace keys to move back, and no others; with
+                            `outcome: undo_ended`, the keys to put back into the target's root
+                        outcome:
+                          type: string
+                          enum: [undo_ended]
+                          description: |
+                            on a `done` entry with `undo: true`: the undo ended before its keys were
+                            all moved back (cancelled, failed or refused). Roll it forward: put
+                            back into the target's root those of `keys` that went back (their
+                            `.moved-<key>` mark still in that root), keep the old unit stopped,
+                            then send `migrate_ack`
+                        toOwner:
+                          type: [object, 'null']
+                          required: [host, epoch]
+                          properties:
+                            host: { type: string }
+                            epoch: { type: integer, minimum: 0 }
+                          description: |
+                            on an `undoing` entry only: the target build's ownership record as this
+                            answer read it, null when there is none, absent when it could not be
+                            read. The agent moves keys out of the target's root only while it names
+                            this host at `ownerEpoch` (final review I3): another host's (a crash
+                            takeover) or another epoch, it moves nothing and reports
+                            `migrate_failed {undo: true, reason: stale}`; absent, it waits
+                    description: |
+                      1.68.0 (host failover plan 5 D8, D10): the declared worker this host
+                      migrates, at most one open: while `draining` (drain, stop and disable it,
+                      attest the stop, move each workspace and its lease state into the target's
+                      shared root, report `migrated`), `moved` (its `migrated` was taken and its
+                      records are being rewritten: send it again until answered), `undoing`, and
+                      `done` or `undone` until the agent acknowledges that attempt
+                      (`migrate_ack`). The old worker is in no other list. An entry leaves the
+                      answer before its outcome only when the attempt failed or an admin
+                      cancelled it before `moved`: the agent's cue to roll back. Once it has sent
+                      `migrated`, the agent never rolls back for an entry that left: it sends the
+                      report again and follows the answer. Absent when empty
         '400':
           description: '`invalid_request`: this deployment stores no templates'
           content:
@@ -6162,7 +7237,7 @@ paths:
   /v1/hosts/{host}/workers/report:
     post:
       operationId: hostWorkerReport
-      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed (provenance; `active` is the relay's)
+      summary: A host agent reports a worker attached, refused, installed, install_failed, detached, removed, preempt_refused, released, drain_failed, migrate_drained, migrated or migrate_failed (provenance; `active` is the relay's)
       description: |
         Template lifecycle spec §6.3. For a registered build this host holds: `attached` (its
         worker unit started) and `refused` (not started, with why: not installed, or the start
@@ -6220,7 +7295,8 @@ paths:
         `ownerEpoch` (and `idle: true` when the worker was not running): the worker drained, its
         unit stopped cleanly and its cgroups are empty, so nothing of the build runs on the host.
         The control plane checks everything again on the report: the build's ownership record
-        names this host at `ownerEpoch`; the host drains and has sent an inventory within 60 s; the
+        names this host at `ownerEpoch`; the host drains (1.68.0: or an admin's move of the build's
+        worker is asked of it, `cause: move` on the audit line) and has sent an inventory within 60 s; the
         `drain` list's conditions hold; and no relay holds a live marker for the build. Then, in
         one epoch-checked step, the record moves to the target at `ownerEpoch + 1` (no fence wait:
         the host attested the stop): answered `{moved, ownerEpoch}`, audited `build_moved` with
@@ -6239,6 +7315,32 @@ paths:
         build in memory, its reason cut to 200 characters, for the hold and the operator view; a
         repeat moves its time. A control-plane restart forgets it, and the build is listed in
         `drain` again.
+
+        Migration (1.68.0, host failover plan 5 D8, D10), from an agent that reports
+        `limits.migrate: true`, for the declared worker its wanted answer's `migrate` lists, named
+        by `worker` (no `buildId`) with the entry's `attempt` (required); `404 not_found` for a
+        worker no migration of this host names. A report of another attempt changes nothing:
+        `migrated` is refused `superseded` (do nothing for it), the others answer `recorded:
+        null`. `migrate_ack`: the agent has a `done` or `undone` entry's outcome, and the entry
+        leaves the answer. The answers to `migrated`: 200, `503` (send it again) and `409 moved`
+        mean keep the files; only `409` with `stale`, `host_silent` or `not_open` means move them
+        back (an undo's: move the keys forward again). The state change under the store's lock
+        decides: a `migrated` that a cancel overtook is answered `not_open`, and an undo's is
+        answered 200 only once its rewrite back ran. Two `migrated` of one attempt both answer 200.
+        `migrate_drained` (with `undo` for an undo): the worker drained and stopped, kept once as
+        `drainedAt`. `migrated` with `keys` (every workspace key moved; `openLeases`, how many
+        moved lease states were open): taken while the migration is `draining`, the host has sent
+        an inventory within 60 s, and the target's ownership record still names this host at the
+        entry's `ownerEpoch`; then `moved`, every record that names the old worker (live and
+        retained) rewritten to the target, `done`, audited `migration_done`. Otherwise `409
+        migration_refused` with `reason` (`stale`, `host_silent`: the migration is then `failed`,
+        and the agent moves the files back; `not_open`). A repeat once `done` is answered
+        `recorded: null`; one while `moved` (a rewrite cut short, `503 redis_unavailable`)
+        finishes it. `migrated` with `undo: true`: the same for an undo, the records of the moved
+        keys rewritten back, `undone`. `migrate_failed` with a required `reason` (the agent's:
+        `worker_too_old`, `image_too_large`, `idle_shorter`, `vmm_differs`, `no_root`, …; kept cut
+        to 200 characters): the agent rolled back, the migration is `failed` (an undo's: `done`
+        again) and its 503 ends at once; refused `moved` once the records are being rewritten.
       security: [{ hostToken: [] }]
       parameters:
         - { name: host, in: path, required: true, schema: { type: string } }
@@ -6248,9 +7350,11 @@ paths:
           application/json:
             schema:
               type: object
-              required: [buildId, event]
+              required: [event]
               properties:
-                buildId: { type: string }
+                buildId:
+                  type: string
+                  description: required on every event but a migration's (1.68.0), which names `worker`
                 event:
                   type: string
                   enum:
@@ -6264,11 +7368,38 @@ paths:
                       preempt_refused,
                       released,
                       drain_failed,
+                      migrate_drained,
+                      migrated,
+                      migrate_failed,
+                      migrate_ack,
                     ]
                   description: |
                     `preempt_refused` 1.48.0: a worker the wanted answer's `preempt` lists did not
                     drain, and was not stopped. `released` and `drain_failed` 1.67.0: a worker the
-                    wanted answer's `drain` lists drained and is gone, or was not drained
+                    wanted answer's `drain` lists drained and is gone, or was not drained.
+                    `migrate_drained`, `migrated` and `migrate_failed` 1.68.0: a migration's steps
+                worker:
+                  type: string
+                  description: "1.68.0, required on a migration's event: the old, declared worker"
+                keys:
+                  type: array
+                  items: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' }
+                  maxItems: 100000
+                  uniqueItems: true
+                  description: |
+                    1.68.0, on `migrated` (but an undo's), required: every workspace key moved
+                    into the target's root
+                openLeases:
+                  type: integer
+                  minimum: 0
+                  description: '1.68.0, on `migrated`: how many moved lease states were open'
+                undo:
+                  type: boolean
+                  description: "1.68.0, on a migration's event: it is for an undo"
+                attempt:
+                  type: integer
+                  minimum: 1
+                  description: "1.68.0, required on a migration's event: the wanted entry's attempt"
                 ownerEpoch:
                   type: integer
                   minimum: 0
@@ -6284,8 +7415,8 @@ paths:
                   type: string
                   maxLength: 1024
                   description: |
-                    why; required (non-empty) on `install_failed` and (1.67.0) `drain_failed`,
-                    whose reason is kept cut to its first 200 characters. On `detached`,
+                    why; required (non-empty) on `install_failed`, (1.67.0) `drain_failed` and
+                    (1.68.0) `migrate_failed`, whose reason is kept cut to its first 200 characters. On `detached`,
                     `preempted` (1.48.0) says the worker was stopped for preemption
                 code:
                   type: string
@@ -6350,7 +7481,9 @@ paths:
             another build of its worker), `stale` (the record names another host or epoch: the
             release happened, with another build of its worker included, or the crash path moved
             it) or `missing` (no record). A worker's builds are released together, to one target,
-            or none is.
+            or none is. `migration_refused` (1.68.0): a migration's report not taken, with its
+            `reason` (MigrationRefusal: `stale`, `host_silent`, `not_open`, `moved`); after a
+            `migrated` refused so, the agent moves the files back and starts the old worker again.
           content:
             application/json:
               schema:
@@ -6755,6 +7888,13 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: '`not_found`: the host is not in SH_TEMPLATE_HOSTS'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            1.68.0, `migration_refused` with `reason: migration_open`: a migration of the host is
+            open (its target is owned there); wait for it, or cancel it
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -7260,7 +8400,8 @@ paths:
             flight on this replica (`SH_SANDBOX_MAX_CONCURRENT_CREATES`, default 16), or
             `host_unavailable` (1.65.0) with Retry-After, as the token mint: the build is
             orphaned on a lost host, waiting for a takeover, or (1.67.0, `draining`) drained off
-            its host; no lease is taken
+            its host; no lease is taken; or (1.68.0,
+            `migrating`) its worker is being migrated, or it is a migration's target
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -7510,7 +8651,11 @@ paths:
             `until`: the build's host is being drained for maintenance and the build moves to
             another host by `until`, Retry-After 5, answered from the control plane's memory
             before any read (so before `redis_unavailable`); past `until` with no release,
-            `stuck: drain_overdue` too and Retry-After 30
+            `stuck: drain_overdue` too and Retry-After 30. (1.68.0) With `migrating: true` and
+            `until`, on every mint (activity or not), whatever SH_FAILOVER says: the sandbox's
+            worker, a declared template's, is being migrated to a store build, or an undo moves
+            its workspace back; Retry-After 5, from memory before any read; past `until`,
+            `stuck: migration_overdue` too and Retry-After 30
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -7924,6 +9069,15 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: |
+            1.68.0, `host_unavailable` with `migrating: true`, `until` and Retry-After 5 (host
+            failover plan 5 D8): the session's template's worker is being migrated, or an undo moves
+            its workspace back; answered from memory before the credential is resolved. Retryable.
+            Also `redis_unavailable` when the session record cannot be read
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /internal/turn-credentials:
     post:
       operationId: exchangeTurnCredential
@@ -8143,7 +9297,12 @@ paths:
         '503':
           description: |
             `redis_unavailable` when the record cannot be read, or `credential_unavailable` when the
-            credential store cannot be reached. Retryable, unlike the 404.
+            credential store cannot be reached. Retryable, unlike the 404. (1.68.0) Also
+            `host_unavailable` with `migrating: true`, `until` and Retry-After 5 (host failover plan 5
+            D8): the session's template's worker is being migrated to a store build (a session pinned
+            to the old build, or of its template with no manifest-hash pin), or an undo moves the
+            session's workspace back or drains the target it is pinned to; answered from memory
+            before the credential is resolved, and the turn stays pending
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

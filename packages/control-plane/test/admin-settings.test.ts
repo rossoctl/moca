@@ -110,6 +110,15 @@ const inventory = (d: TestDeps, host: string, limits: Record<string, unknown> = 
   );
 
 describe('GET /v1/admin/settings (effective settings spec)', () => {
+  it('leaves a retired declared template out of sandbox.templates (plan 5 Task 12, review N5)', async () => {
+    const d = setup();
+    d.config.sandbox!.templates = [
+      ...d.config.sandbox!.templates,
+      { id: 'default-w2', worker: 'sbx_default_w2', description: '', tools: [], retired: true },
+    ];
+    expect(entry(await read(d), 'sandbox.templates')?.value).toEqual(['default', 'node22']);
+  });
+
   it('answers an admin the settings, each with its source and writer', async () => {
     const d = setup();
     const b = await read(d);

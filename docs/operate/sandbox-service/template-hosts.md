@@ -643,7 +643,8 @@ A copy is retried 600 s after its first failure, and the wait doubles with each 
 to at most a day (1200 s after the second, 2400 s after the third), so a fault on the host that
 fails every copy does not re-read the whole snapshot from the shared filesystem every 10 minutes.
 The count starts again once the host holds the build. An `incompatible` build stays barred on that
-host; a rebuild is a new build, with new assignments.
+host until an admin clears it ([Clearing a sticky `incompatible`](#clearing-a-sticky-incompatible)),
+or a rebuild makes a new build, with new assignments.
 
 Before any bytes move (and again on the copied record), the agent applies what its own install
 would check for the build. A build that `SBX_AGENT_INSTALL_ONLY`, `SBX_AGENT_EGRESS=0` or
@@ -697,6 +698,27 @@ ended `incompatible` is not waited for, nor is one silent longer (gone, or renam
   included. The assignments and their failures are the control plane's own records, on no read
   route.
 
+### Clearing a sticky `incompatible`
+
+Once you have fixed the cause on the host (its egress CA, its kernel, firmware or instance type),
+clear its mark for the build, rather than rebuild it (#1454):
+
+```bash
+mocactl sbx admin clear-copy default --build <build> --host kvm-b         # a preview
+mocactl sbx admin clear-copy default --build <build> --host kvm-b --yes   # any admin
+```
+
+`DELETE /v1/templates/{id}/builds/{build}/copies/{host}/failure` (an admin, or the installer
+bearer) drops that host's whole copy assignment. The next wanted pass assigns the copy again (the
+disk rule judged afresh) and lists it, and the host copies and probes it as a new copy. It is no
+crash or drain target, and gets no token for the build, until its probe passes and its inventory
+lists the build. A `copy` provenance record on the template's stream; audited `copy_cleared`.
+Refused `409 copy_refused`: `not_incompatible` (no such mark: the builder, a mark already cleared,
+another failure), `build_retired` (retired or rejected), `held` (the host's inventory already lists
+the build, so no copy would be assigned: remove that snapshot first). A store verified offline
+needs `verify-provenance.py` of this release: an older one refuses the `copy` and `migration`
+record kinds.
+
 ## Crash takeover
 
 With distribution copies in place, a build can move off a host that is lost (host failover design
@@ -709,9 +731,18 @@ its worker: its token's epoch is below the record's. A host whose agent keeps re
 its shared root is `stale` or `unreachable` counts as lost too: it can no longer write
 ([Shared-root recovery](#shared-root-recovery)).
 
-Only a store build on a host with `SBX_SHARED` moves. A declared template's or the default
-template's worker (a static relay token) stays on its host. A worker that crashes on a healthy host
-is restarted there by systemd: its agent keeps reporting, so the build is never orphaned.
+Only a store build on a host with `SBX_SHARED` moves. A declared template's worker that is not
+migrated (a static relay token) stays on its host; the default template moves once it runs as
+[replica builds](#the-default-template-as-replica-builds) and its old workers are
+[migrated](#migrating-the-default-template). A worker that crashes on a healthy host is restarted
+there by systemd: its agent keeps reporting, so the build is never orphaned.
+
+**A moved egress build keeps its egress credentials** (API 1.68.0). The credential lookup admits a
+store build's sandbox from the host its ownership record names, whichever host that is after a
+crash takeover, a drain or a move; the host it moved from, the one that built it included, is
+refused, and so is a host that only holds a copy. Before 1.68.0 only the building host was
+admitted, so an egress sandbox that moved lost its credentials. It still needs one egress CA
+across the hosts (item 2 below).
 
 ### Before you turn it on
 
@@ -884,9 +915,11 @@ heartbeat fresh`, or a FAIL that says why
    or its instance type or egress CA is not the host's:
    [Distribution copies](#distribution-copies-publish-and-copy)) is never retried there. That host
    is no target for that build, so a build whose other hosts are all `incompatible` waits at
-   `no_failover_target` until it is rebuilt. The rebuild is the way out: it is a new build, with new
-   copy assignments, so each host copies and probes it afresh. There is no route to clear one
-   host's assignment.
+   `no_failover_target`. Once the cause is fixed on a host, clear its mark
+   (`mocactl sbx admin clear-copy ID --build BUILD --host HOST --yes`,
+   [Clearing a sticky `incompatible`](#clearing-a-sticky-incompatible)): the host copies and probes
+   the build afresh, and is a target once the probe passes. A rebuild also clears it, as a new
+   build with new assignments.
 
 **A host that keeps CephFS but loses both the relay and the control plane** is the partition the
 earlier release warned about. Two ways it could write after the move are now closed:
@@ -959,7 +992,11 @@ instead of its own flush, so it changes no number at any allowed setting.
 Once `orphanAt` plus `T_fence` has passed, the build moves to a host other than the owner that has
 reported in the last 60 s, reports `limits.shared` with a `fence` block and its `sharedRoot` `ok`,
 holds the build, and built it or was assigned its copy (never one that found it `incompatible`):
-fewest running workers first, then the host id. The move lands only if the record still has the same epoch and the same
+the fewest of the build's sibling replicas owned first
+([Moves keep replicas apart](#moves-keep-replicas-apart-when-they-can)), then the fewest running
+workers, then the host id. Builds that share a worker move together and are ranked alike, and the
+builds of one sweep tick are decided in turn, each counting the moves decided before it, so two
+replicas lost together go to two hosts when two qualify. The move lands only if the record still has the same epoch and the same
 `orphanAt`, and no fresh live marker: a worker that came back meanwhile cancels it.
 
 A build that cannot move stays orphaned, with a reason:
@@ -1286,7 +1323,7 @@ The host table:
 | `FENCE`    | `ok` (its fence block has every term), `missing <terms>` (`stopWatchS` for a host without the stopped-worker watch), `none reported` (a shared host that sends no fence block: every term missing), `malformed` (its stored record does not parse), `-` (not shared, no block) |
 | `DRAIN`    | `draining`, or `draining (agent too old)` when its agent does not say `limits.drain`                                                                                                                                                                                           |
 | `OWNED`    | the builds whose ownership record names it                                                                                                                                                                                                                                     |
-| `STATIC`   | workers running there with no ownership record (static-token workers): a drain leaves them                                                                                                                                                                                     |
+| `STATIC`   | workers its agent reports running that are no store build's (declared templates' static-token workers, not migrated): a drain leaves them. 0 once they are all migrated                                                                                                        |
 
 Each draining host gets a line, `<host>: draining since <time> by <admin>, grace <n> s: <reason>`
 (`by` is the last admin to set or edit it; `since` when it began), and, when this replica decides
@@ -1313,6 +1350,19 @@ moved stays held until its next attach is epoch-checked by a relay), and the mal
 reasons) and its fence `terms`; per build also `worker`, `liveAt`, `liveAgeS`, `relayCurrent`,
 `orphanAt`, `next` (`mark`, `clear` or `move`), `to`, `stuck`, `overdue`, `hold`, `holdDetail` and
 `drainFailed` (`{reason, at}`).
+
+Then, when there are any (API 1.68.0):
+
+- **`REPLICA SET`**: each replica set with its members (`<index> <owner>`) and `COLOCATED` (`yes`
+  when two share an owner), and a note that `mocactl sbx admin move` restores the spread: nothing
+  does it by itself ([Moves keep replicas apart](#moves-keep-replicas-apart-when-they-can)).
+- **`MOVE`**: each admin's move request, its owner and epoch, the `to` asked (`best` without
+  one), its state (`asked`, `drain` when the owner drains, `spent`), the decided `TO`
+  (`(provisional)`) and why (its hold, in words).
+- **`MIGRATION`**: each open migration, and an ended one for an hour after it ended: the old
+  worker, its host, the target, the state (`done (undo ended)` for an undo the agent is rolling
+  forward), the attempt, the age, the due time (`(overdue)` past it), the keys moved and the
+  reason ([Migrating the default template](#migrating-the-default-template)).
 
 The `FENCE` column is the quickest way to find the host that holds every move at `incomplete`.
 
@@ -1342,10 +1392,10 @@ The `FENCE` column is the quickest way to find the host that holds every move at
 
 ### What comes later
 
-The default template becomes copied builds, so a drain and a takeover move its sandboxes too.
 Recorded for later: a host draining itself (for an OS-upgrade script), a drain that copies a build
-no other host holds yet before it releases it, and `mocactl` retrying at `until` rather than 30 s
-after it.
+no other host holds yet before it releases it, `mocactl` retrying at `until` rather than 30 s
+after it, and an automatic rebalance of a co-located replica set (an admin's
+[move](#moves-keep-replicas-apart-when-they-can) restores it now).
 
 ## Maintenance drain
 
@@ -1426,9 +1476,16 @@ rather than a drained answer.
 **A grace, once given, stays.** A worker keeps the grace of its first ask: an edited `--grace`
 reaches only workers not asked yet, though the 503's due time follows the new grace.
 
-**Default-template and declared-template sandboxes stay.** Their workers attach with a static relay
-token and have no ownership record; the drain leaves them running, and the operator view counts
-them (`STATIC`). Stop them yourself before the host goes down; their sandboxes come back with it.
+**Sandboxes of a declared template that is not migrated stay.** Their workers attach with a static
+relay token and have no ownership record; the drain leaves them running, and the operator view
+counts them (`STATIC`). Stop them yourself before the host goes down; their sandboxes come back with
+it. The default template's sandboxes move like any store build's once they are
+[migrated](#migrating-the-default-template); before that, its per-host workers are static too.
+
+**A drain moves a replica onto the other host if it must.** On two hosts, a drain of one moves its
+replica of the default onto the other, which then owns both (a preference keeps replicas apart,
+never a hold). After the undrain, move one back with `mocactl sbx admin move`
+([Moves keep replicas apart](#moves-keep-replicas-apart-when-they-can)).
 
 **A host that goes silent while it drains** gets no drain answer: nothing more is released, and its
 builds follow the crash path with the full `T_fence`. A host that reports its shared root `stale` or
@@ -1542,7 +1599,445 @@ The control plane's lines are under [Reading the logs](#reading-the-logs).
    for the host).
 2. Stop the static-token workers yourself, if any (`STATIC`).
 3. Reboot. The host's shared workers come back behind the gate once its shared root probes `ok`.
-4. Undrain it (a settings admin): it takes new builds again. Nothing moves back on its own.
+4. Undrain it (a settings admin): it takes new builds again. Nothing moves back on its own: move a
+   co-located replica back with `mocactl sbx admin move <build> --to <host> --yes`.
+
+## The default template as replica builds
+
+A deployment that spreads its default template over hosts declares one template per host today,
+each with one operator-installed worker on a static relay token (`default` → `sbx_default` on
+`kvm-a`, `default-w2` → `sbx_default_w2` on `kvm-b`). Users pick the host by the template id, a
+bare `default` always lands on the first host, and neither worker fails over: a drain or a crash
+leaves their sandboxes on the host. From API 1.68.0 the default can instead be N ordinary store
+builds of the one template `default`, a **replica set**, each with its own worker, ownership
+record, copies, crash takeover and drain (host failover design §5). The sandboxes already on the
+old workers move to it by a [migration](#migrating-the-default-template).
+
+### The replica set
+
+```bash
+mocactl sbx templates build default --spec default.json --replicas 2 --hosts kvm-a,kvm-b
+mocactl sbx templates show default      # REPLICA and, for an admin, OWNER columns
+```
+
+`--replicas N` (`replicas: {n, hosts?}` on `POST /v1/templates/default/builds`) queues N builds of
+the same spec, indexes 0 to N-1, each with a worker id of its own: an admin, N from 1 to 8, one
+`--spec`, no `--dry-run`. It needs worker tokens (`SH_WORKER_TOKENS=1`, `400 invalid_request`
+otherwise: without them the N would share one worker) and a built-in or system-wide template.
+`--hosts` names the template host to build each on, in index order: each must have been heard by
+this control plane installing workers itself on the shared filesystem (`limits.agentInstall` and
+`limits.shared`), else `400`. Without `--hosts`, the build hosts are the configured template hosts
+heard within 60 s with both, fewest of the template's builds first, then by id. Take N as the
+number of per-host default workers you run, so that each migration is a move on one host; N = 1
+gives a one-host deployment an always-on default that can fail over.
+
+- **Each replica is built, and so owned, on its own host.** A queued replica goes only to its
+  build host while that host is heard within 60 s; then to a heard, shared host that installs
+  workers and owns no replica of the set; then to any host that installs workers. The builder owns
+  what it built, and placement keeps a build on its owner, so the spread is made at the build.
+- **A larger N adds replicas.** Each index is reused while its build is registered and held, so
+  running the same command with `--replicas 3` queues only index 2. Lowering N is retiring a
+  replica (`mocactl sbx templates retire default --build <replica>`): its sandboxes keep its worker
+  until they end, and creates stop choosing it at once.
+- **The disk:** every replica is copied to every shared host, so each host holds N snapshots, N
+  times the default's size ([Distribution copies](#distribution-copies-publish-and-copy)).
+- **A replica whose host dies mid-build stays `building`**, as any build: nothing reclaims a claim
+  that was never reported. Withdraw it (`mocactl sbx templates cancel default --build <replica>`)
+  and run the same `--replicas N` command again, which queues that index anew.
+
+### Kept running
+
+A set that a tag names, or one no tag has moved past (a **staged** set, from its create until a tag
+names a newer set), is always wanted: each replica runs on its owner with no activation lease, as
+the old default workers always ran, so a create never waits for an activation. It is never
+displaced by the idle grace and never preempted, and charges nobody's active quota. Its cost is the
+host's active limit and memory, as for any running worker:
+
+- **Raise `SBX_HOST_ACTIVE_LIMIT` by N on each host** (`SBX_ACTIVE_LIMIT` in `host-agent.env`): a
+  drain or a crash can put every replica on one host.
+- **Staging a new set beside the live one runs 2N workers** until the tag moves: a rebuild of the
+  default (a new spec, a new image) is a new set, staged and running from its create, counted
+  against the same limit. Once a tag names the newer set, the older one is no longer wanted: a
+  replica still serving a sandbox keeps running until it is idle, the others stop.
+- **Any extra tag on an old set keeps that set wanted.** Remove it (`mocactl sbx templates untag
+default <tag>`) or retire the old set.
+- A set made again after its builds were retired is new, so staged again.
+
+### How a create chooses
+
+A bare `default` (or any tag that names a replica) resolves, at each create, to one member of the
+set: the members a create would refuse are dropped (a takeover's or a drain's wait, a host
+draining or silent for over 60 s, a member that cannot start, an open migration's target), active
+ones are preferred, and the member is picked by a hash of the new sandbox's id. With every member
+refused, the most waitable one answers, as a single build would (a drain's `503` before a
+takeover's, before `unavailable`), so `mocactl` waits rather than gives up. `default@<build>`
+names one replica. A sandbox stays on the member it was created on.
+
+- **After a control-plane restart, a replica whose host has not reported yet, or has been silent
+  for over 60 s, gets no new creates until it reports.** Existing sandboxes are unaffected; the
+  other members take the creates.
+- **Right after a control-plane restart, a create with `--hosts` is refused** (`400`, "host ...
+  has not been heard installing workers itself"): the check reads what this process has heard
+  since it started. Wait for the hosts' next inventory and run it again.
+- `mocactl sbx create` and `up` send the bare `default`: nothing changes for users.
+
+### Moves keep replicas apart, when they can
+
+A crash takeover's and a drain's target ranks the hosts by how many of the build's sibling replicas
+they own, then by their running workers, then by id ([How the control plane decides](#how-the-control-plane-decides)).
+It is a preference, never a hold: on two hosts, a drain of one moves its replica onto the other,
+which then owns both. The operator view shows the set **co-located** (`COLOCATED yes`), and nothing
+moves it back by itself.
+
+**Restoring the spread: `admin move`.** Once the host is back (undrained, or reporting again), move
+one replica to it:
+
+```bash
+mocactl sbx admin failover                                  # REPLICA SET: which host owns each
+mocactl sbx admin move <build> --to kvm-b                   # a preview: what it would do
+mocactl sbx admin move <build> --to kvm-b --grace 60 --yes  # any admin
+mocactl sbx admin move <build> --cancel --yes               # before it lands
+```
+
+A move (`PUT /v1/admin/builds/{build}/move`, `DELETE` to cancel) is a
+[maintenance drain](#maintenance-drain) of that one worker on a host that does not drain: the
+worker gets the grace (0 to 3600 s, default 60) for its commands in flight, its leases end
+`host_drained` after their syncs, its sandboxes answer `503 host_unavailable` with `draining: true`
+meanwhile, and the agent's attested stop moves the ownership record. Every
+[drain hold](#held-builds-and-what-to-do) applies. It needs failover on (`failover_off`
+otherwise).
+
+- **`--to` is provisional**: the release decides again from the records, as a drain's does, and
+  takes `--to` only while it is still a target, else the best one. With more replicas of one set on
+  a host than free targets, which replica lands where can follow the order of the agent's reports;
+  how many go to each host does not.
+- **Refusals** (`409 move_refused`, with its reason in words): `not_host_managed` (an imported
+  build), `no_owner`, `draining` (the owner drains: the drain decides, with its own grace),
+  `host_silent`, `to_not_target`, `to_conflict` (another move of the same worker asks another
+  `--to`), `migration_open` (the build is an open migration's target), or a hold that applies now.
+- **The request is kept** in the template store's `hosts.json`, bound to the owner and the
+  ownership epoch it was asked of: a restart keeps it, and once the record names another host or
+  epoch (the move, a drain, a crash takeover), it is spent and dropped (`build_move_cleared`).
+- **A held move request never expires.** It stays, shown in the view's `MOVE` table with its hold,
+  until you cancel it or it is spent. A request stored before failover was turned off holds
+  `failover_off` and **fires once failover is turned on**: cancel the ones you no longer want
+  before you turn it on.
+- **After a `drain_failed`**, run the same `admin move ... --yes` again: it is renewed with a fresh
+  start, so the drain is tried again.
+
+## Migrating the default template
+
+A migration moves one old static worker's sandboxes, workspaces and lease state onto a replica
+on the same host, then rewrites their records to name the replica (host failover design §10 item
+6). One old worker at a time, side by side with the workers not migrated yet, with an undo until
+you retire the old builds. Users keep their sandboxes, files and template name; a worker's
+sandboxes answer `503` for its drain's grace and the move.
+
+### Before you start
+
+1. **Plans 1 to 4c deployed and failover's setup in place on every host that runs a default
+   worker** ([Before you turn it on](#before-you-turn-it-on)): `SBX_SHARED` on its own directory of
+   the shared storage, one egress CA across the hosts (the default asks for egress: a copy on a host
+   with another CA is `incompatible`), `SBX_AGENT_INSTALL=1` (each replica is named by its handle),
+   and `SH_WORKER_TOKENS=1`. Failover itself (`SH_FAILOVER`) is not needed for the migration, only
+   for the drains and moves that follow.
+2. **This release's `microvm-worker` (`SBX_WORKER_BIN`) on every host that runs a default
+   worker, before the replica set is built,** and the old static workers restarted on it, never
+   reinstalled: `sudo systemctl restart sbx-worker@<old id>`. It serves `POST /drain` without a
+   shared root, and it refuses a key an undo moved out of its root while a stale token may still
+   reach it (it says so in its Hello, `sbx:moved-marks-v1`). The worker binary is the operator's,
+   not the agent bundle's: an older one (plan 4c's) under a replica lets a stale token make an
+   empty workspace after an undo, so the control plane refuses an undo onto a replica whose worker
+   does not say it (`target_too_old`). A reinstall with `SBX_SHARED` set is refused (below), and
+   the old worker must keep its own, unshared root for the move.
+3. **This release's host bundle on every host** (it installs `sbx-migrate-workspaces.sh`, and its
+   agent says `limits.migrate` only while that script is there), **then this release's control plane** (the relay does not
+   change). A control plane upgraded first refuses each migration `agent_too_old`; an agent upgraded
+   first is never asked to migrate.
+4. **The replica set built, copied and staged**, N = the number of old workers, each replica on
+   the host of the old worker it takes over ([The replica set](#the-replica-set)). Wait until
+   `mocactl sbx templates show default` lists each replica registered and active, and
+   `mocactl sbx admin failover` shows each owned by its own host: a migration needs its target to
+   have attached once through a relay of this release (`relay_unchecked` otherwise), which a
+   running staged replica does by itself. Creates still go to the old `default` build until the
+   flip.
+5. **The prechecks hold** for each old worker and its replica, or the migration fails before any
+   file moves: the same VMM (`SH_VMM`), the replica's `SH_WORKSPACE_IDLE` at least the old
+   worker's, and on Firecracker the replica snapshot's workspace drive at least the old worker's
+   `SH_WORKSPACE_IMAGE_MB` and its largest `workspace.img`.
+6. **Room for a copy, if the old root and the shared root are on two filesystems**: the keys'
+   allocated size plus `SBX_MIGRATE_RESERVE_KB` (default 1 GiB) free on the shared root. On one
+   mount every key is a rename and needs no room. CephFS reports a sparse image's full size, so
+   the check asks for more than the copy needs there; it fails safe (`no_space`).
+
+`install-host.sh` now refuses a worker bundle (a static `SANDBOX_TOKEN`) with `SBX_SHARED` set:
+such a worker never gets an epoch-checked welcome, so it would never serve. Install it without
+`SBX_SHARED`, or make it a store build.
+
+### The order
+
+With `default` → `sbx_default` on `kvm-a` and `default-w2` → `sbx_default_w2` on `kvm-b`, replicas
+0 on `kvm-a` and 1 on `kvm-b`. The admin writes preview without `--yes` and change nothing:
+
+```bash
+# 1. The worker the default tag does not name first. Each migrates to the kept-running replica
+#    its host owns (--to BUILD to choose); a per-host template is folded into default.
+mocactl sbx admin migrate sbx_default_w2                     # the preview
+mocactl sbx admin migrate sbx_default_w2 --grace 60 --yes --wait
+# 2. Then the tagged one.
+mocactl sbx admin migrate sbx_default --grace 60 --yes --wait
+mocactl sbx admin migrations                                 # both done
+# 3. The flip: a bare default now spreads over the set.
+mocactl sbx templates tag default default --build <replica 0>
+# 4. Retire the old builds: the point of no return (below).
+mocactl sbx templates retire default --build imported:<id>  # the old default build
+mocactl sbx templates retire default-w2
+```
+
+`--wait` follows the migration to `done` (exit 0) or `failed` (exit 1: the old worker serves
+again), up to `--timeout` (default 2400 s; exit 5, and it goes on). `--host HOST` names the host of
+a worker that is stopped. The start (`POST /v1/admin/migrations`) is refused `409
+migration_refused` with a reason, in words: the worker is not declared, not running on exactly one
+heard host, its host silent, draining, unshared or with an older agent, another migration of the
+host open (one at a time per host), no target, or a target the host does not own, hold, or has
+not attached through a relay of this release.
+
+**Why this order.** Creates of `default` wait only during the tagged worker's own migration. The
+replicas can serve sandboxes before the flip all the same: a create that names a migrated worker's
+old build (`default` before the flip, `default@imported:<id>`, `default-w2`) goes to the replica
+set, and so does a `default@<replica>` pin. So no step of a migration restarts or stops a replica
+that may serve: the moved keys arrive beside its own, a moved lease left open is ended by the
+replica's worker at that key's first command (`worker_restart`), and an undo drains the replica
+through the maintenance drain before any key leaves it.
+
+### What happens
+
+1. **The control plane records it** (`migrations.json` in the template store, each change a
+   `migration` provenance record) and from then answers every mint, create and activation on the
+   old worker, and every create on the target, `503 host_unavailable` with `migrating: true` and
+   its due time (the grace plus 180 s), Retry-After 5. A drain of the host is refused
+   `migration_open`, and so is a move of the target.
+2. **The agent drains the old worker** over its control socket (commands in flight get the grace;
+   each lease ends `host_drained` after its syncs), stops and disables it, and checks the stop as a
+   drain's: inactive, a clean exit, empty cgroups.
+3. **In its `--once` run** (a copy can outlast the wanted unit's 5 minutes; before that run's
+   builds, so no build holds the migration's 503), it checks the stop
+   again, the prechecks and the shared root's gate, lists the old root's keys, and moves each
+   workspace and its `.lease-state/<key>.json` into the replica's shared root: a rename on one
+   mount, else a copy verified by every entry's size, mode, mtime and sha256 before the source is
+   removed. Each step is journaled in `/srv/sbx/migrate/<old id>`, so a killed run resumes. A run
+   moves for at most `SBX_AGENT_MIGRATE_BUDGET_S` (default 1800 s) and leaves the rest to the next.
+   The budget only stops a run between keys: a key it began is finished, up to the agent unit's
+   own bound (about 1 h 55 min of a 2 h run). A key killed there mid-copy is copied again from the
+   start on the next run, so a single workspace that takes longer than that to copy across mounts
+   never finishes moving: move it by hand, or keep the workspace and target on one mount (a rename).
+4. **It reports `migrated`** with the keys and how many moved leases were left open. The replica
+   is not restarted: its worker ends each such lease `worker_restart` at the key's first command.
+5. **The control plane checks** the target still owned by that host at the epoch the migration
+   began with, the host heard, then rewrites each sandbox record that names the old worker, live
+   and retained, to the replica's template, worker and build, and repins the sessions (and points
+   each one's affinity at the replica's worker, so its next turn goes there, with no reset). Each
+   sandbox's 503 ends as its record is rewritten. Then `done`, and the agent acknowledges it.
+
+Any failure before the report moves the files back, enables and starts the old worker, and ends
+the migration `failed`: the old worker serves again at once. Start it again once you have fixed
+the cause; a failed migration is replaced.
+
+**What users see.** An Exec in flight finishes within the grace or fails naming the drain; one sent
+after the drain began is refused before it starts and sent again after a fresh mint, which waits
+on the 503 (`mocactl` says the template is being migrated, and until when). A lease whose syncs
+returned ends `host_drained` ("Every file is kept"); one left open (its worker stopped outside a
+drain) ends `worker_restart` at the key's first command on the replica. A token minted before the migration gets `no live worker` once after the old
+worker stops. Sandboxes of a folded `default-w2` now read template `default`, and
+`mocactl sbx up --template default-w2` no longer reuses them. Afterwards a drain and a crash
+takeover move default sandboxes too.
+
+**`MIGRATE_CLOSE_S` shows overdue during a long copy.** The due time is the grace plus 180 s. A
+copy across filesystems of many large images can take longer (a 2 GiB sparse image took about 20 s
+on CephFS: the copy and its verify read every byte): the view's `DUE` then says `(overdue)`, and the
+503 says `migration_overdue` with Retry-After 30. That is not a failure: the copy goes on, and the
+agent's journal lines (below) show it moving.
+
+**Keep the side-by-side window short.** Until its migration, an old worker is static: neither gated
+nor watched by the shared-root recovery. Where a host's old worker tree is on the same mount as
+`SBX_SHARED` (one network filesystem for both), a [shared-root cut](#shared-root-recovery) of that
+mount takes the old workers' files away too, and they need a restart after the recovery:
+`sudo systemctl restart sbx-worker@<old id>`.
+
+**A combined-profile session on a migrating worker waits too:** its interactive turns get the 503
+with its Retry-After, and a queued turn's claim is handed back without spending an attempt, for up
+to 2 hours. A queued turn resumes up to about 90 s after the migration ends. The hold is wider than
+the migrating worker's own sessions: the control plane does not know which worker a session lives
+on, so while a worker of template `default` migrates, every `default` session not pinned to a
+manifest-hash build waits (one pinned to the migrating worker's `imported:` build, or with no
+build), those on the replicas included. It is a short wait, and it fails safe.
+
+### Failed migrations
+
+`mocactl sbx admin migrations` (or `admin failover`'s `MIGRATION` table) shows the reason:
+
+| Reason                             | Means                                                                                             | What to do                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `worker_too_old`                   | the old worker has no `/drain` (older than plan 4c): nothing stopped, nothing moved               | restart it on the current worker binary ([Before you start](#before-you-start), item 2), then start it again |
+| `no_root`                          | an env file or a workspace root of the old worker or the replica is missing                       | check `/etc/sbx/workers/<id>.env`'s `SH_WORKSPACE_ROOT` on the host                                          |
+| `vmm_differs`                      | the two workers run different VMMs                                                                | a replica built for the old worker's VMM                                                                     |
+| `idle_shorter`                     | the replica's `SH_WORKSPACE_IDLE` is shorter than the old worker's, or unreadable                 | raise it in `worker-defaults.env` (the agent reinstalls the replica), then start again                       |
+| `image_too_large`                  | the old worker's images can be larger than the replica snapshot's workspace drive                 | a replica built with a workspace drive at least as large                                                     |
+| `move_failed: no_space`            | not enough room on the shared root for the copy                                                   | free room, or put the old root on the shared mount (a rename)                                                |
+| `move_failed: verify`              | a copy did not match its source: it was removed, the source kept                                  | check the storage, then start again                                                                          |
+| `move_failed: conflict`            | a key is on both sides with no journal to say which is whole: nothing was guessed                 | compare the two by hand, keep the right one, then start again                                                |
+| `move_failed: io`                  | a step of the move failed with the gate open                                                      | the agent's journal says which; start again                                                                  |
+| `unit_failed: ...`                 | the old worker did not stop cleanly, or ran again since its stop                                  | as for a [failed drain](#failed-drains)                                                                      |
+| `entry_left`                       | the migration ended (a cancel, a failure) before the agent reported                               | none: the files are back                                                                                     |
+| `stale`, `host_silent`, `not_open` | the control plane refused the report: the target moved, the host went silent, or it was cancelled | none: the files are back; start again                                                                        |
+| `migrated_refused`                 | the report was refused as malformed five times                                                    | a bug: the agent's and control plane's journals                                                              |
+
+A closed gate or a spent budget is no failure: the move stops and resumes at the next run.
+
+### A host lost mid-migration or mid-undo
+
+A migration waits on its host's agent until its files are reported moved, and an undo until its
+keys are back or, once ended early, until the agent has put them back and acknowledged it. If the
+host is lost for good in one of those states, nothing ends it: a cancel needs the agent to roll
+back, and the moved keys answer `503 migrating` until the agent acknowledges. Abandon it:
+
+```bash
+mocactl sbx admin migrate sbx_default --abandon                                # the preview
+mocactl sbx admin migrate sbx_default --abandon --moved-back sbx-k1,sbx-k2 --yes
+```
+
+The control plane refuses it (`host_heard`) unless the host has sent nothing for 60 s, and for the
+first 60 s after a control-plane restart, before any host has reported: while the host lives,
+cancel instead, and its agent rolls back. It ends the migration without the agent
+(`failed`, reason `abandoned`; an undo `done`, its undo ended, acknowledged), its sandboxes no
+longer wait, and it is audited `migration_abandoned`. The records are left as they are:
+
+- **Mid-migration:** they still name the old worker, whose files are on the lost host. Keys its
+  agent had already moved into the replica's shared root are named by no record: look in that
+  root for them, and recover them by hand if needed. The old worker's sandboxes are gone with the
+  host (a static worker has no crash takeover).
+- **Mid-undo:** they still name the replica. A key the agent had moved back has a `.moved-<key>`
+  mark in the replica's shared root (`ls <replica root>/.moved-*` on a host that mounts it; the
+  preview lists every moved key): its files are on the lost host. Name those with
+  `--moved-back`, which records them on the migration (`abandoned.movedBack`); without it, the
+  answer lists every moved key as `check`. The replica's worker refuses a marked key for 3720 s,
+  then starts it empty: tell its users.
+
+Should the host come back after all, its agent finds no entry: it moves back what a migration
+moved and starts the old worker (the records name it), or puts back into the replica's root what
+an undo moved out (the records name the replica).
+
+### Undo, rollback and the point of no return
+
+Until you retire the old build, a done migration can be undone:
+
+```bash
+mocactl sbx templates tag default default --build imported:<id>  # after the flip, for the tagged worker
+mocactl sbx admin migrate sbx_default --undo                       # the preview
+mocactl sbx admin migrate sbx_default --undo --yes --wait
+```
+
+The control plane answers the 503 for the replica's sandboxes; the agent drains the replica's
+worker, moves exactly the keys the migration moved back to the old root, and on the control
+plane's answer starts the old unit again; the records it rewrote are rewritten back, and the
+sessions it repinned are pinned back, their affinity with them. Sandboxes
+created on the replica since stay there. The undo is refused `target_too_old` unless the
+replica's worker is attached and runs this release's binary (see
+[Before you start](#before-you-start), item 2), and `draining` while a move of the replica is asked
+(cancel the move first). A key leaves the replica's root only while the
+replica's ownership record names the undo's host at the epoch the undo began with: if a crash
+takeover moved the replica to another host meanwhile, that host's worker serves the root, so the
+agent moves nothing more, and the undo ends `stale` with the keys where the records point. An undo
+that ended early (cancelled, failed, stale) shows `done (undo ended)`: the agent puts back into
+the replica's root each key that went back (its `.moved-<key>` mark is still there, so the
+replica's worker refuses it until it is in place), never stopping the replica, and acknowledges it;
+those sandboxes answer the 503 until it has. `--cancel --yes` stops a migration or an undo before
+its files are reported moved.
+
+- **Undo of the set itself = move the tag back, then retire the newer set.** To give up on the
+  replica set: undo each migration (the tagged worker's after tagging `default` back), then retire
+  each replica (`mocactl sbx templates retire default --build <replica>`). A set made after the
+  tagged build stays staged, so running, until it is retired. A replica still serving a sandbox
+  made on it since is refused (`build_in_use`) until that sandbox ends.
+- **A control-plane rollback** to the plan 4c image is safe only once every migration is done and
+  acknowledged, the flip made, and the per-host templates retired; otherwise undo the migrations
+  first. A plan 4c control plane neither answers the `migrating` 503 nor rewrites records, nor
+  sends a done migration's old build to the replica set: a bare `default` before the flip, or
+  `default-w2`, would resolve to the stopped, disabled old worker, and creates would make
+  sandboxes nothing serves. An agent whose `migrated` it then refuses (`400`) rolls back files the
+  records may already follow.
+- **After an undo, the replica's root keeps a `.moved-<key>` mark** for each key it gave back (the
+  time, in seconds). Its worker refuses an Exec or a lease-mode change for that key, retryably
+  (`worker_stopping: workspace moved: ...`), for 3720 s (a token's longest life,
+  `SH_SANDBOX_TOKEN_TTL_SECONDS` at most 3600, and a leeway): a token minted on the replica before
+  the undo still routes there, and must not make an empty workspace. The client mints again and
+  reaches the old worker. A forward move removes the mark once the key is in place; the worker's
+  start and the agent's `--once` runs drop expired ones (`{"agent":"moved_marks_dropped",...}`).
+  Leave them.
+
+**The point of no return is the retire.** Once the old build is retired, a start or an undo of its
+migration is refused `retired`, and a create that names it is `410 template_retired` ("template
+'default-w2' is retired: its worker was migrated to template 'default'; create with 'default'").
+The way back after it is a forward fix.
+
+### Retiring the old workers
+
+1. **Retire the old builds** in the control plane, as in [The order](#the-order), step 4. The retire
+   is refused `409 build_in_use` with `migration_open` while the worker's migration is open or its
+   `done` is not yet acknowledged by its host (or the build is an open migration's target), and
+   with `migration_not_done` once the migration failed or was undone: that worker serves its
+   sandboxes again, so migrate it again first.
+2. **Mark the declared entry retired and revoke its relay token**, per old worker:
+
+   ```bash
+   deploy/sbx/template-onboarding/template-register.sh --env-file sbx.env --retire-migrated sbx_default_w2 --apply
+   ```
+
+   It marks the worker's entry in `SBX_TEMPLATES_FILE` `"retired": true` and drops the worker from
+   `SBX_WORKERS` and `SBX_EGRESS_HOSTS` (one plain line), after reading the cluster: the
+   migration done and acknowledged, the build retired, and no live sandbox on the worker. Offline
+   it says what to check, and refuses `--apply`. `--apply` runs `setup.sh`, which revokes the
+   worker's attach token; the entry stays, so its worker stays declared and the control plane never
+   issues a worker token for it. A host left with no egress worker is named, with the
+   `SBX_TEMPLATE_HOSTS` hint.
+
+3. **Uninstall the old unit** on its host: `sudo deploy/sbx/install-host.sh --uninstall
+sbx_default_w2`. Its root on local disk is empty by now.
+
+Things to know:
+
+- **Revocation refuses new attaches only.** The revoked key reaches the relay's token directory at
+  the kubelet's Secret sync (up to a minute or two). An existing attach is not cut; the old unit is
+  already stopped and disabled by the migration.
+- **On the combined profile, a retired worker id may still be admitted by `SH_RELAY_TOKEN`** unless
+  `SH_WORKER_TOKENS=1`, under which a template worker's id never falls back to it. Keep worker
+  tokens on.
+- **Retiring the last declared template is refused**: `setup.sh` needs at least one entry served
+  ("... serves no template"). On a deployment whose only declared templates are the default's,
+  leave the last one's entry as it is (its worker stays in `SBX_WORKERS`, so its token stays) and
+  uninstall its unit, or declare another template first.
+- A `retired: true` entry needs the template store (`SBX_TEMPLATE_STORE=1`), and a control plane
+  that still finds its build registered warns at start, naming the `templates retire` to run. The
+  template `default` stays offered while its replicas are registered.
+- `--retire-migrated` reads the cluster through `kubectl` (the control plane's Deployment and the
+  Redis StatefulSet of this repo's manifests); the control plane's own `build_in_use` check, at
+  step 1, stays the authority.
+
+### The agent's lines
+
+`journalctl -u sbx-host-agent -u sbx-host-agent-wanted -o cat`, each with `"worker"` (the old one):
+
+- `{"agent":"draining",...,"why":"migration"}`, then `migrate_stopped`: drained, stopped, disabled;
+- `migrate_waiting` (the shared root's gate is not `ok`), `migrate_resume` (the gate closed or the
+  budget spent: the next run goes on), `migrate_moved` (every key in the replica's root);
+- `migrated` (the records follow the files), `migrate_acked`;
+- `migrate_failed` with its reason, `migrate_rolled_back` (the keys back, the old worker started),
+  `restored`, `migrate_refused` (the control plane's answer to the report);
+- for an undo, `migrate_undone`, and `migrate_rolled_forward` for an undo that ended early;
+- `migrate_adopted`: a newer attempt took the files over.
+
+`/srv/sbx/migrate/<old id>` (the journal), `<old id>.keys` and `<old id>.state` stay until the
+outcome is acknowledged.
 
 ## Installing a registered build's worker by hand
 

@@ -132,3 +132,137 @@ jq -e 'length == 2' "$TMP/real/templates.json" >/dev/null || fail 'the templates
 [[ -z "$(find "$TMP" "$TMP/real" -maxdepth 1 \( -name 'sbx.env.??????' -o -name 'templates.json.??????' \) -print)" ]] || fail 'a temporary file was left behind'
 pass 'a symlinked env or templates file is written through to its target, keeping the target'"'"'s mode; the links stay'
 rm -f "$TMP/sbx.env" "$TMP/templates.json"
+
+# 8. --retire-migrated W (host failover plan 5 Task 12, D9 step 7): after W's migration to a store
+# build and its build's retirement in the control plane, the entry is marked "retired": true, W
+# leaves SBX_WORKERS (the next setup.sh revokes its attach token) and SBX_EGRESS_HOSTS. Read from the
+# cluster first, by kubectl (a mock here): the migration in the control plane's migrations.json must
+# be done and acknowledged, the catalog must hold W's build retired, and no live sandbox in Redis may
+# name W. Offline it says what to check, and refuses --apply.
+cat >"$TMP/kubectl" <<'MOCK'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >>"$TMP_LOG.kubectl"
+[[ -z "${MOCK_OFFLINE:-}" ]] || { echo 'Unable to connect to the server: dial tcp: i/o timeout' >&2; exit 1; }
+case "$*" in
+*redis-cli*)
+  # redis-cli --raw EVAL LUA 1 KEY NOW WORKER, evaluated over the fake store: KEY must be sbx:live
+  # (the ids in $MOCK_CP/live), and each id's record is read at the key the Lua names
+  # ($MOCK_CP/redis/<that key>, holding its worker), as the control plane writes it.
+  lua="${*: -5:1}" key="${*: -3:1}" w="${*: -1}"
+  [[ "$key" == sbx:live ]] || { echo "mock redis: KEYS[1] is $key, not sbx:live" >&2; exit 1; }
+  prefix="$(printf '%s\n' "$lua" | sed -n 's/.*"HGET", "\([^"]*\)" \.\. id.*/\1/p')"
+  [[ -n "$prefix" ]] || { echo 'mock redis: the Lua reads no record key' >&2; exit 1; }
+  for id in $(cat "$MOCK_CP/live" 2>/dev/null); do
+    f="$MOCK_CP/redis/$prefix$id"
+    [[ -f "$f" && "$(cat "$f")" == "$w" ]] && echo "$id"
+  done
+  exit 0 ;;
+*deploy/moca-control-plane*) f="$MOCK_CP/${*: -1}"; [[ ! -f "$f" ]] || cat "$f" ;;
+*) echo "mock kubectl: unhandled: $*" >&2; exit 1 ;;
+esac
+MOCK
+chmod +x "$TMP/kubectl"
+mkdir -p "$TMP/cp/catalog" "$TMP/cp/redis"
+export PATH="$TMP:$PATH" MOCK_CP="$TMP/cp"
+OLD2=sbx_default_w2
+reset_w2() {
+  reset
+  cat >"$TMP/sbx.env" <<EOF
+SBX_NAMESPACE=moca-sbx-example
+SBX_WORKERS="sbx_default $OLD2"
+SBX_TEMPLATES_FILE=$TMP/templates.json
+SBX_TEMPLATE_STORE=1
+SBX_EGRESS_CREDENTIALS=1
+SBX_EGRESS_HOSTS="kvm-a=sbx_default;kvm-b=$OLD2,sbx_py"
+EOF
+  jq -c --arg w "$OLD2" '. + [{id: "default-w2", worker: $w, description: "on host 2", tools: ["bash"]}]' \
+    "$TMP/templates.json" >"$TMP/t" && mv "$TMP/t" "$TMP/templates.json"
+  # Migrated, acknowledged; its imported build retired; no live sandbox names it.
+  jq -n --arg w "$OLD2" '{migrations: {($w): {worker: $w, state: "done", attempt: 1, acked: 1}}}' >"$MOCK_CP/migrations.json"
+  jq -n --arg w "$OLD2" '{id: "default-w2", builds: [{buildId: "imported:0123456789ab", worker: $w, status: "retired"}]}' \
+    >"$MOCK_CP/catalog/default-w2.json"
+  # One live sandbox, on another worker: what the Lua reads must filter it out.
+  printf '%s\n' sbx-9 >"$MOCK_CP/live"
+  rm -f "$MOCK_CP/redis/"*
+  printf 'sbx_default' >"$MOCK_CP/redis/sbx:sandbox:sbx-9"
+  : >"$TMP_LOG.kubectl"
+  unset MOCK_OFFLINE
+}
+egress_line() { grep '^SBX_EGRESS_HOSTS=' "$TMP/sbx.env"; }
+
+reset_w2
+cp "$TMP/sbx.env" "$TMP/env.before"
+run --retire-migrated "$OLD2" || fail 'a retire-migrated failed'
+[[ "$(workers)" == sbx_default ]] || fail "SBX_WORKERS is '$(workers)'"
+jq -e --arg w "$OLD2" 'length == 2 and .[1] == {id: "default-w2", worker: $w, description: "on host 2", tools: ["bash"], retired: true}
+  and (.[0] | has("retired") | not)' "$TMP/templates.json" >/dev/null || fail "the entry is not marked retired: $(cat "$TMP/templates.json")"
+[[ "$(egress_line)" == 'SBX_EGRESS_HOSTS="kvm-a=sbx_default;kvm-b=sbx_py"' ]] || fail "SBX_EGRESS_HOSTS is $(egress_line)"
+[[ "$(diff "$TMP/env.before" "$TMP/sbx.env" | grep -c '^[<>]')" == 4 ]] || fail 'more than SBX_WORKERS and SBX_EGRESS_HOSTS changed'
+grep -q "the next setup.sh revokes its attach token" "$TMP/out" && grep -q "install-host.sh --uninstall $OLD2" "$TMP/out" ||
+  fail 'the retire-migrated does not say what follows'
+grep -q -- "-n moca-sbx-example deploy/moca-control-plane -c control-plane" "$TMP_LOG.kubectl" &&
+  grep -q -- "-n moca-sbx-example statefulset/redis -c redis -- redis-cli" "$TMP_LOG.kubectl" ||
+  fail "the reads did not go to the namespace's control plane and Redis: $(cat "$TMP_LOG.kubectl")"
+run --retire-migrated "$OLD2" || fail 'a second retire-migrated failed'
+grep -q 'nothing to change' "$TMP/out" || fail 'a second retire-migrated was not a no-op'
+pass 'retire-migrated marks the entry retired, drops the worker from SBX_WORKERS and SBX_EGRESS_HOSTS, and is a no-op twice'
+
+# A host left with no worker in SBX_EGRESS_HOSTS (review N4): kept as kvm-b=, with the hint that
+# setup.sh accepts that only for a template host.
+reset_w2
+grep -v '^SBX_EGRESS_HOSTS=' "$TMP/sbx.env" >"$TMP/e" && cat "$TMP/e" >"$TMP/sbx.env"
+printf 'SBX_EGRESS_HOSTS="kvm-a=sbx_default;kvm-b=%s"\n' "$OLD2" >>"$TMP/sbx.env"
+run --retire-migrated "$OLD2" || fail 'a retire-migrated leaving a host with no worker failed'
+[[ "$(egress_line)" == 'SBX_EGRESS_HOSTS="kvm-a=sbx_default;kvm-b="' ]] || fail "SBX_EGRESS_HOSTS is $(egress_line)"
+grep -q "host kvm-b is left with no worker in SBX_EGRESS_HOSTS: setup.sh accepts that only for a host in SBX_TEMPLATE_HOSTS" "$TMP/out" ||
+  fail 'no SBX_TEMPLATE_HOSTS hint for a host left with no worker'
+grep -q 'kvm-a is left' "$TMP/out" && fail 'a host keeping its workers got the hint'
+pass 'a host left with no worker is kept empty, with the SBX_TEMPLATE_HOSTS hint'
+
+# Each refusal changes nothing and names why.
+refused_w2() { # refused_w2 WANT: after reset_w2 and a change, refused naming WANT
+  local want="$1" rc=0
+  cp "$TMP/sbx.env" "$TMP/env.before"; cp "$TMP/templates.json" "$TMP/tpl.before"
+  run --retire-migrated "${RM_WORKER:-$OLD2}" ${RM_APPLY:+--apply} || rc=$?
+  [[ "$rc" == 1 ]] && grep -q -- "$want" "$TMP/out" || fail "not refused with '$want' (rc $rc)"
+  cmp -s "$TMP/sbx.env" "$TMP/env.before" && cmp -s "$TMP/templates.json" "$TMP/tpl.before" || fail "a refusal ($want) changed a file"
+  [[ ! -s "$TMP_LOG" ]] || fail "a refusal ($want) ran setup.sh"
+}
+migration() { jq "$1" "$MOCK_CP/migrations.json" >"$TMP/m" && mv "$TMP/m" "$MOCK_CP/migrations.json"; }
+reset_w2; migration '.migrations[].state = "moved"'
+refused_w2 "$OLD2's migration is moved, not done"
+reset_w2; migration '.migrations[].acked = 0'
+refused_w2 "its host has not acknowledged it"
+reset_w2; migration '.migrations[].state = "undone"'
+refused_w2 "$OLD2's migration is undone, not done"
+reset_w2; rm "$MOCK_CP/migrations.json"
+refused_w2 "$OLD2 was never migrated"
+reset_w2; jq '.builds[0].status = "registered"' "$MOCK_CP/catalog/default-w2.json" >"$TMP/c" && mv "$TMP/c" "$MOCK_CP/catalog/default-w2.json"
+refused_w2 "retire it in the control plane first: mocactl sbx templates retire default-w2 --build imported:0123456789ab"
+reset_w2; printf '%s\n' sbx-1 sbx-2 >>"$MOCK_CP/live"
+printf '%s' "$OLD2" >"$MOCK_CP/redis/sbx:sandbox:sbx-1"; printf '%s' "$OLD2" >"$MOCK_CP/redis/sbx:sandbox:sbx-2"
+refused_w2 "2 live sandboxes still name $OLD2 (sbx-1 sbx-2)"
+reset_w2; grep -v '^SBX_TEMPLATE_STORE=' "$TMP/sbx.env" >"$TMP/e" && cat "$TMP/e" >"$TMP/sbx.env"
+refused_w2 'needs the template store (SBX_TEMPLATE_STORE=1'
+reset_w2; RM_WORKER=sbx_nobody refused_w2 'no template in'
+reset_w2; printf 'SBX_EGRESS_HOSTS=other\n' >>"$TMP/sbx.env"
+refused_w2 'must assign SBX_EGRESS_HOSTS on exactly one line'
+reset_w2; MOCK_OFFLINE=1 RM_APPLY=1 refused_w2 'could not read the cluster'
+pass 'retire-migrated refuses a migration not done or not acknowledged, never migrated, a build not retired, live sandboxes, no store, an unknown worker, an SBX_EGRESS_HOSTS it cannot rewrite, and --apply offline'
+
+# Offline without --apply: the files are written, with what to check before setup.sh.
+reset_w2
+MOCK_OFFLINE=1 run --retire-migrated "$OLD2" || fail 'an offline retire-migrated without --apply failed'
+[[ "$(workers)" == sbx_default ]] || fail 'the offline retire-migrated did not drop the worker'
+grep -q "WARNING: could not read the cluster.*check before running setup.sh" "$TMP/out" || fail 'offline, it does not say to check'
+# --apply online runs setup.sh once; the other actions leave a retired entry alone.
+reset_w2
+run --retire-migrated "$OLD2" --apply || fail 'retire-migrated --apply failed'
+[[ "$(cat "$TMP_LOG")" == "setup.sh --env-file $TMP/sbx.env" ]] || fail "--apply did not run setup.sh once: $(cat "$TMP_LOG")"
+grep -v '^SBX_EGRESS' "$TMP/sbx.env" >"$TMP/e" && cat "$TMP/e" >"$TMP/sbx.env"
+run --retire "$OLD2" || fail "--retire of a retired entry's worker was refused"
+grep -q 'nothing to change' "$TMP/out" || fail "--retire of a retired entry's worker changed something"
+record "$TMP/w2.json" sbx_default_w2_new s '.id = "default-w2"'
+rc=0; run "$TMP/w2.json" || rc=$?
+[[ "$rc" == 1 ]] && grep -q "template default-w2 is retired" "$TMP/out" || fail 'a record for a retired template was not refused'
+pass 'offline it writes and says what to check; --apply runs setup.sh; --retire and a record leave a retired entry alone'

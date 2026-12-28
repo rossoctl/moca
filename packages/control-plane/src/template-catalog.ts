@@ -71,6 +71,23 @@ export interface TemplateBuild {
   /** Epoch milliseconds it was queued: the claim order (createdAt is whole seconds). */
   queuedAtMs?: number;
   /**
+   * Its index in a replica set (host failover plan 5, D2): one of N builds of the same inputs an
+   * admin made together for a built-in or system-wide template, part of its reuse key. Absent for
+   * any other build.
+   */
+  replica?: number;
+  /**
+   * The host a replica is to be built on (plan 5, D2, D3), chosen at its create. Internal: never
+   * on the wire.
+   */
+  claimHost?: string;
+  /**
+   * The replica build whose T.unique clash at registration queued this one once more, with a new
+   * handle for the same index and build host (plan 5, D2). Such a build is queued again no more.
+   * Internal: never on the wire.
+   */
+  requeueOf?: string;
+  /**
    * The host that claimed it, and when (epoch seconds). `held`: for a rebuild (rebuildOf), that
    * host's last inventory already held the snapshot of the build it rebuilds when it claimed it
    * (the "already built" short cut), so its report is not a rebuild and supersedes nothing.
@@ -234,7 +251,8 @@ export function docFromDeclared(
     builds: [
       {
         buildId,
-        status: 'registered',
+        // Retired after its worker's migration (plan 5 Task 12): imported as it ended, never served.
+        status: t.retired ? 'retired' : 'registered',
         profile: 'imported',
         worker: t.worker,
         spec: { tools: [...t.tools] },
@@ -322,6 +340,18 @@ export class FileTemplateCatalog implements TemplateCatalog {
           'SH_SANDBOX_TEMPLATES differs from the template catalog, which holds the templates now ' +
             '(it was imported once, into an empty catalog); the env list is ignored',
         );
+      }
+      // An entry marked retired after its worker's migration (plan 5 Task 12) whose build the
+      // catalog still serves: a warning, not a refusal (review S5); the catalog decides.
+      for (const t of this.declared) {
+        if (!t.retired) continue;
+        const b = have
+          .find((d) => d.id === t.id)
+          ?.builds.find((x) => x.worker === t.worker && x.status === 'registered');
+        if (b)
+          this.warn(
+            `SH_SANDBOX_TEMPLATES marks template '${t.id}' retired, but its build ${b.buildId} is still registered in the template catalog: retire it there (mocactl sbx templates retire ${t.id} --build ${b.buildId}); it is served until then`,
+          );
       }
       return;
     }
@@ -455,6 +485,8 @@ export interface PresenceRecord {
   sandboxId: string;
   labels: Record<string, string>;
   capacityMax: number;
+  /** The worker's Hello.capabilities, as the relay mirrors them; absent from an older record. */
+  capabilities?: string[];
 }
 
 export interface PresenceReader {
@@ -484,6 +516,9 @@ export function redisPresenceReader(client: PresenceRedisLike): PresenceReader {
               sandboxId: r.sandboxId,
               labels: r.labels && typeof r.labels === 'object' ? r.labels : {},
               capacityMax: typeof r.capacityMax === 'number' ? r.capacityMax : 0,
+              ...(Array.isArray(r.capabilities)
+                ? { capabilities: r.capabilities.filter((c): c is string => typeof c === 'string') }
+                : {}),
             });
           }
         } catch {

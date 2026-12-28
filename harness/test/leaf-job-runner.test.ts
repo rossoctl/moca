@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { processOne, type ClaimedTurn, type LeafJobDeps } from '../src/leaf-job-runner.js';
+import {
+  ClaimWaitError,
+  processOne,
+  type ClaimedTurn,
+  type LeafJobDeps,
+} from '../src/leaf-job-runner.js';
 import type { ClaimedEntry, WorkQueue } from '@moca/work-queue';
 import type { LeafEnvelope, LeafResult } from '../src/run-leaf.js';
 import type { TurnConfig } from '../src/run-turn.js';
@@ -596,5 +601,66 @@ describe('processOne', () => {
       expect(timers).toHaveLength(2);
       expect(clearTimer).toHaveBeenCalledTimes(2);
     });
+  });
+});
+
+// A claim the control plane refuses with a wait (503 host_unavailable while the session's worker is
+// migrated or its build drained, host failover plan 5 Task 8 re-review): the turn waits it out
+// rather than spend its attempts, so a migration up to the copy bound does not dead-letter it.
+describe('a claim refused with a wait (ClaimWaitError)', () => {
+  beforeEach(() => {
+    queue = new FakeQueue();
+    store = new Map();
+    finalized = [];
+    deadLettered = [];
+    timers = [];
+  });
+
+  it('hands the entry back with its attempt refunded: not run, not acked, not dead-lettered', async () => {
+    const fresh = `${Date.now()}-0`;
+    queue.next = entry({ entryId: fresh, deliveryCount: 3 });
+    const runLeaf = vi.fn();
+    const out = await processOne(
+      deps({
+        claimTurn: async () => {
+          throw new ClaimWaitError('migrating', 5);
+        },
+        runLeaf,
+      }),
+    );
+    expect(out).toEqual({ kind: 'deferred', turnId: 't-1', reclaimed: false });
+    expect(queue.deferred).toEqual([[fresh, 'moca-host-w0', 2]]);
+    expect(queue.acked).toEqual([]);
+    expect(runLeaf).not.toHaveBeenCalled();
+    expect(deadLettered).toEqual([]);
+  });
+
+  it('past the ceiling it is charged as any failed claim: rethrown, the entry left pending', async () => {
+    queue.next = entry(); // '1-0': enqueued at the epoch, older than any ceiling
+    await expect(
+      processOne(
+        deps({
+          claimTurn: async () => {
+            throw new ClaimWaitError('migrating', 5);
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ClaimWaitError);
+    expect(queue.deferred).toEqual([]);
+    expect(queue.acked).toEqual([]);
+  });
+
+  it('another claim failure is still charged: rethrown, no hand-back', async () => {
+    queue.next = entry({ entryId: `${Date.now()}-0` });
+    await expect(
+      processOne(
+        deps({
+          claimTurn: async () => {
+            throw new Error('control plane unreachable');
+          },
+        }),
+      ),
+    ).rejects.toThrow('unreachable');
+    expect(queue.deferred).toEqual([]);
   });
 });

@@ -1,6 +1,8 @@
 package vmpool
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -111,5 +113,50 @@ func TestUnsharedStartOnAnotherHostEndsHostMoved(t *testing.T) {
 	p := leasePoolOnHost(t, root, clk, "host-b", false)
 	if ev := p.LeaseStatus("k").Pending; ev == nil || ev.Reason != LeaseEndHostMoved {
 		t.Fatalf("pending after an unshared start on another host = %+v, want end host_moved", ev)
+	}
+}
+
+// Host failover plan 5 (final review I1): a migration moves a stopped worker's workspace and
+// its state file into a running target's root. An open record that came with it is a lease the
+// stopped worker left open; the target ends it worker_restart at the key's first Exec, once,
+// as its own restart would, and a lease the Exec starts does not hide that end.
+func TestOpenLeaseMovedIntoARunningPoolEndsAtTheKeysFirstExec(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exec Exec
+	}{
+		{name: "a lease Exec", exec: leaseExec("two", 1)},
+		{name: "a per-Exec Exec", exec: Exec{Command: "two", TimeoutS: 30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			root, from := t.TempDir(), t.TempDir()
+			clk := newFakeClock()
+			p := leasePoolOnHost(t, root, clk, "host-a", false)
+			openLeaseOnHost(t, from, clk, "host-a")
+			if err := os.MkdirAll(filepath.Join(root, leaseStateDir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, rel := range []string{"k", filepath.Join(leaseStateDir, "k.json")} {
+				if err := os.Rename(filepath.Join(from, rel), filepath.Join(root, rel)); err != nil {
+					t.Fatalf("the move of %s: %v", rel, err)
+				}
+			}
+			mustExec(t, p, "k", tc.exec)
+			ev := p.LeaseStatus("k").Pending
+			if ev == nil || ev.State != "end" || ev.Reason != LeaseEndWorkerRestart || ev.Mode != ModeLease {
+				t.Fatalf("pending after the first Exec = %+v, want end worker_restart in mode lease", ev)
+			}
+			if s := loadLeaseState(root, "k"); s.Pending == nil || s.Pending.Reason != LeaseEndWorkerRestart {
+				t.Fatalf("file after the first Exec = %+v, want the end pending", s)
+			}
+			mustExec(t, p, "k", tc.exec)
+			if n := p.Stats().LeaseEnds[LeaseEndWorkerRestart]; n != 1 {
+				t.Fatalf("LeaseEnds[worker_restart] = %d, want 1 (once, at the first Exec)", n)
+			}
+			if n := strings.Count(logs.String(), "reason=worker_restart"); n != 1 {
+				t.Fatalf("worker_restart audit lines = %d, want 1 in:\n%s", n, logs.String())
+			}
+		})
 	}
 }

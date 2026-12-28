@@ -2752,3 +2752,53 @@ refuse_each reset_state '' \
   'export SBX_CP_MEMORY_MI=1024 SBX_CP_HEAP_MI=128 => SBX_CP_HEAP_MI must be at least 256' \
   'export SBX_CP_MEMORY_MI=2048 SBX_CP_HEAP_MI=1537 => SBX_CP_HEAP_MI must be at least 256 and at most three quarters of SBX_CP_MEMORY_MI \(2048\), 1536 MiB.*got .1537.'
 pass 'SBX_CP_MEMORY_MI renders the limit, half as the request and NODE_OPTIONS (3/4 by default), moves no settings hash, keeps the CPU values and the env; unset renders the base; a heap up to 3/4 of the limit is kept, above it (512/511, 2048/1537) refused with the bundle left byte for byte; bad values are refused before anything is applied'
+
+# A retired declared template (host failover plan 5 Task 12, D9 step 7): with the template store, an
+# entry may carry "retired": true once its worker was migrated to a store build and the control
+# plane retired its build. Its worker leaves SBX_WORKERS, so its static attach token is revoked (an
+# explicit null patch) and its bundle deleted, and no SBX_EGRESS_HOSTS entry may list it; the entry
+# stays in SH_SANDBOX_TEMPLATES, so the catalog's "differs" check counts it. Without the store the
+# list is the catalog, and a retired entry is refused.
+reset_state
+jq '. + [{"id":"default-w2","worker":"sbx_default_w2","description":"on host 2","tools":["bash"]}]' \
+  "$TMP/templates.json" >"$TMP/w2-live.json"
+jq '.[2].retired = true' "$TMP/w2-live.json" >"$TMP/w2-retired.json"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_WORKERS='sbx_default sbx_py312 sbx_default_w2' \
+  SBX_TEMPLATES_FILE="$TMP/w2-live.json" || fail "the run before the retirement failed: $(tail -2 "$TMP/out")"
+[[ -n "$(secret_val moca-relay-sandbox-tokens sbx_default_w2)" && -d "$GEN/workers/sbx_default_w2" ]] ||
+  fail 'sbx_default_w2 had no token or bundle before its retirement'
+w2_tok="$(secret_val moca-relay-sandbox-tokens sbx_default_w2)"
+: >"$MOCK_LOG"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATES_FILE="$TMP/w2-retired.json" ||
+  fail "the retirement run failed: $(tail -2 "$TMP/out")"
+! has_key moca-relay-sandbox-tokens sbx_default_w2 || fail "the retired worker's attach token was kept"
+grep -qE 'kubectl patch secret moca-relay-sandbox-tokens' "$MOCK_LOG" || fail 'the revocation was not an explicit null patch'
+grep -q 'revoking the attach token of worker(s) no longer listed: sbx_default_w2' "$TMP/out" || fail 'the revocation is not named'
+[[ -n "$(secret_val moca-relay-sandbox-tokens sbx_default)" && -n "$(secret_val moca-relay-sandbox-tokens sbx_py312)" ]] ||
+  fail 'a served worker lost its token'
+[[ ! -d "$GEN/workers/sbx_default_w2" ]] || fail "the retired worker's bundle was kept"
+cm sbx-settings SH_SANDBOX_TEMPLATES | jq -e 'length == 3 and .[2] == {"id":"default-w2","worker":"sbx_default_w2",
+  "description":"on host 2","tools":["bash"],"retired":true}' >/dev/null || fail "SH_SANDBOX_TEMPLATES lost the retired entry: $(cm sbx-settings SH_SANDBOX_TEMPLATES)"
+! grep -qF "$w2_tok" "$MOCK_LOG" "$TMP/out" || fail 'the revoked token reached argv or the log'
+# A re-run keeps it revoked, and patches nothing more.
+: >"$MOCK_LOG"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATES_FILE="$TMP/w2-retired.json" || fail 'the re-run failed'
+! has_key moca-relay-sandbox-tokens sbx_default_w2 || fail 'a re-run gave the retired worker a token again'
+! grep -q 'kubectl patch secret moca-relay-sandbox-tokens' "$MOCK_LOG" || fail 'a re-run revoked again'
+# With egress credentials: an SBX_EGRESS_HOSTS that no longer lists it passes; one that does is refused.
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATES_FILE="$TMP/w2-retired.json" SBX_EGRESS_CREDENTIALS=1 \
+  SBX_EGRESS_HOSTS='kvm-a=sbx_default,sbx_py312;kvm-b=' SBX_TEMPLATE_HOSTS='kvm-b' ||
+  fail "an egress run without the retired worker failed: $(tail -2 "$TMP/out")"
+jq '.[1].retired = true' "$TMP/w2-retired.json" >"$TMP/all-but-one.json"
+jq 'map(.retired = true)' "$TMP/w2-retired.json" >"$TMP/all-retired.json"
+jq '.[2].retired = "yes"' "$TMP/w2-live.json" >"$TMP/retired-string.json"
+refuse_each reset_state 'export SBX_TEMPLATE_STORE=1 SBX_TEMPLATES_FILE=$TMP/w2-retired.json; ' \
+  "export SBX_TEMPLATE_STORE=0 => template 'default-w2' is retired, which needs the template store \\(SBX_TEMPLATE_STORE=1\\)" \
+  "unset SBX_TEMPLATE_STORE => template 'default-w2' is retired, which needs the template store" \
+  "export SBX_WORKERS='sbx_default sbx_py312 sbx_default_w2' => template 'default-w2' is retired: its worker 'sbx_default_w2' must leave SBX_WORKERS, so its attach token is revoked" \
+  "export SBX_EGRESS_CREDENTIALS=1 SBX_EGRESS_HOSTS='kvm-a=sbx_default,sbx_py312;kvm-b=sbx_default_w2' => worker 'sbx_default_w2' is retired \\(template default-w2\\): drop it from SBX_EGRESS_HOSTS" \
+  "export SBX_TEMPLATES_FILE=$TMP/all-retired.json SBX_WORKERS=sbx_nt => serves no template: at least one entry must not be retired" \
+  "export SBX_TEMPLATES_FILE=$TMP/retired-string.json SBX_WORKERS='sbx_default sbx_py312 sbx_default_w2' => is not a non-empty list of \\{id, worker, description, tools\\[, retired\\]\\}"
+run_setup export SBX_TEMPLATE_STORE=1 SBX_TEMPLATES_FILE="$TMP/all-but-one.json" SBX_WORKERS=sbx_default ||
+  fail "two retired entries beside one served failed: $(tail -2 "$TMP/out")"
+pass 'a retired entry (with the store) leaves SBX_WORKERS: its token revoked by a null patch, its bundle gone, the entry kept; refused without the store, in SBX_WORKERS or SBX_EGRESS_HOSTS, or as the only kind'

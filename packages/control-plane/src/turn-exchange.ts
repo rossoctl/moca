@@ -1,6 +1,7 @@
 import { defaultAuditLog } from './audit-log.js';
 import { touchBundle } from './bundle-budget.js';
 import { CpError } from './errors.js';
+import { sessionMigrationRefusal } from './migrations.js';
 import { grantsForTurn } from './grant-exchange.js';
 import { turnExp } from './grant.js';
 import {
@@ -110,6 +111,10 @@ export async function exchangeTurnCredential(
   // here than on the interactive path: the queue entries survive the delete, so without this a
   // cascade-deleted session's fan-out would drain anyway, each leaf spending the owner's credential.
   if (rec.tombstone) throw new CpError('session_not_found', undefined, turn.sessionId);
+  // Its template's worker being migrated, or its key moved back (plan 5, Task 8 review M1): a
+  // retryable 503 migrating, which leaves the turn pending, before any credential is touched.
+  const migrating = sessionMigrationRefusal(deps.migrations, rec, Math.floor(deps.now() / 1000));
+  if (migrating) throw migrating;
 
   // The TURN's own cfg, not the session's current one: a session that changed bundles after
   // submission must not move an already-queued turn onto the new one. '' when it names none.

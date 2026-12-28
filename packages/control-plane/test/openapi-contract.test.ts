@@ -1,6 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { ROUTES } from '../src/routes.js';
@@ -27,6 +28,10 @@ import {
 } from '../src/host-fence.js';
 import { MemoryBuildOwners } from '../src/build-owner.js';
 import { DRAIN_FAILED_MAX } from '../src/host-handlers.js';
+import { MIGRATION_REFUSALS } from '../src/migration-handlers.js';
+import { MigrationStore, MIGRATION_OVERDUE, MIGRATION_STATES } from '../src/migrations.js';
+import { ProvenanceStore } from '../src/provenance.js';
+import { COPY_REFUSALS } from '../src/distribution.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const doc = () => parse(readFileSync(resolve(REPO_ROOT, 'docs/api/openapi.yaml'), 'utf8'));
@@ -366,7 +371,10 @@ describe('§9.3 test 3 — contract drift', () => {
     const d = doc();
     const sorted = [...HOST_UNAVAILABLE_STUCK].sort();
     expect(sorted).toEqual([...FAILOVER_REFUSALS, 'drain_overdue'].sort());
-    expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(sorted);
+    // The error body's also has a migration's (1.68.0), which no build's takeover ever reads.
+    expect([...d.components.schemas.Error.properties.stuck.enum].sort()).toEqual(
+      [...HOST_UNAVAILABLE_STUCK, MIGRATION_OVERDUE].sort(),
+    );
     expect([...d.components.schemas.TemplateBuild.properties.takeoverStuck.enum].sort()).toEqual(
       sorted,
     );
@@ -428,6 +436,67 @@ describe('§9.3 test 3 — contract drift', () => {
     expect(Object.keys(ok).sort()).toEqual(['moved', 'ownerEpoch', 'recorded']);
   });
 
+  it("documents a migration's routes, wanted entry, reports, 503 `migrating` and EXACTLY its refusals (1.68.0)", () => {
+    const d = doc();
+    expect(d.components.schemas.Error.properties.migrating).toMatchObject({ type: 'boolean' });
+    expect(d.components.schemas.Error.properties.migrating.description).toMatch(/^1\.68\.0/);
+    const inv =
+      d.paths['/v1/hosts/{host}/inventory'].post.requestBody.content['application/json'].schema;
+    expect(inv.properties.limits.properties.migrate.type).toBe('boolean');
+    const wanted =
+      d.paths['/v1/hosts/{host}/wanted'].get.responses['200'].content['application/json'].schema;
+    expect(wanted.properties.migrate.items.required.sort()).toEqual(
+      [
+        'attempt',
+        'graceSeconds',
+        'ownerEpoch',
+        'since',
+        'state',
+        'toBuild',
+        'toWorker',
+        'undo',
+        'worker',
+      ].sort(),
+    );
+    const report = d.paths['/v1/hosts/{host}/workers/report'].post;
+    const body = report.requestBody.content['application/json'].schema;
+    expect(body.properties.event.enum).toEqual(
+      expect.arrayContaining(['migrate_drained', 'migrated', 'migrate_failed', 'migrate_ack']),
+    );
+    expect(body.properties.keys.type).toBe('array');
+    expect(body.properties.worker.type).toBe('string');
+    expect(body.properties.attempt.type).toBe('integer');
+    const m = d.components.schemas.Migration;
+    expect([...m.properties.state.enum].sort()).toEqual([...MIGRATION_STATES].sort());
+    expect([...d.components.schemas.MigrationRefusal.enum].sort()).toEqual(
+      [...MIGRATION_REFUSALS].sort(),
+    );
+    for (const [path, method] of [
+      ['/v1/admin/migrations', 'post'],
+      ['/v1/admin/migrations/{worker}/undo', 'post'],
+      ['/v1/admin/migrations/{worker}/cancel', 'post'],
+      ['/v1/admin/migrations/{worker}/abandon', 'post'],
+    ] as const)
+      expect(
+        d.paths[path][method].responses['409'].content['application/json'].schema.allOf[1]
+          .properties.reason.$ref,
+      ).toBe('#/components/schemas/MigrationRefusal');
+    expect(MIGRATION_OVERDUE).toBe('migration_overdue');
+  });
+
+  it('documents the clear of a sticky incompatible copy and EXACTLY its refusals (1.68.0, #1454)', () => {
+    const d = doc();
+    const op = d.paths['/v1/templates/{id}/builds/{build}/copies/{host}/failure'].delete;
+    expect(op.operationId).toBe('clearCopyFailure');
+    expect([...d.components.schemas.CopyRefusal.enum].sort()).toEqual([...COPY_REFUSALS].sort());
+    expect(
+      op.responses['409'].content['application/json'].schema.allOf[1].properties.reason.$ref,
+    ).toBe('#/components/schemas/CopyRefusal');
+    expect(Object.keys(op.responses)).toEqual(
+      expect.arrayContaining(['200', '400', '401', '403', '404', '409']),
+    );
+  });
+
   it('documents EXACTLY the error codes the taxonomy can emit -- no more, no fewer', () => {
     // Set equality against the code's own list, not a transcribed subset, and against the machine-
     // readable `enum` rather than the file's raw text. Both halves matter:
@@ -480,6 +549,43 @@ describe('the operator view (GET /v1/admin/failover, 1.67.0)', () => {
     );
     const body = r.body as { hosts: object[]; builds: object[] } & Record<string, unknown>;
     const s = d.components.schemas;
+    // A migration as the view lists it: every field, as documented.
+    const dir = mkdtempSync(join(tmpdir(), 'cp-contract-mig-'));
+    const migrations = new MigrationStore({ dir, provenance: new ProvenanceStore({ dir }) });
+    await migrations.change(
+      'sbx_old',
+      () => ({
+        worker: 'sbx_old',
+        host: 'host-a',
+        from: { template: 'default', buildId: 'imported:000000000000' },
+        to: {
+          template: 'default',
+          buildId: `sha256:${'a'.repeat(64)}`,
+          worker: 'sbx_n',
+          ownerEpoch: 0,
+        },
+        graceSeconds: 60,
+        since: 1,
+        by: 'github:1',
+        state: 'draining',
+        attempt: 1,
+      }),
+      'github:1',
+    );
+    const withMig = await HANDLERS.getFailoverView!(
+      ctx({ principal: admin }),
+      makeDeps({
+        buildOwners: owners,
+        hostFence: fence,
+        failover: new FailoverMemory(),
+        migrations,
+      }),
+    );
+    const mig = (withMig.body as { migrations: object[] }).migrations[0]!;
+    expect(Object.keys(mig).sort()).toEqual([...s.FailoverMigration.required].sort());
+    expect(Object.keys(s.FailoverMigration.properties).sort()).toEqual(
+      [...s.FailoverMigration.required].sort(),
+    );
     expect(Object.keys(body).sort()).toEqual([...s.FailoverView.required].sort());
     expect(Object.keys(s.FailoverView.properties).sort()).toEqual(
       [...s.FailoverView.required].sort(),

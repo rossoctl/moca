@@ -17,7 +17,8 @@ export interface TemplateHost {
   token: string;
 }
 
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+/** A template host's id (SH_TEMPLATE_HOSTS), and the one rule every route's `{host}` is checked by. */
+export const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 
 /** 'kvm-1' -> 'SH_HOST_TOKEN_KVM_1'. */

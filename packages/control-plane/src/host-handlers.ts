@@ -1,6 +1,13 @@
 import { CpError } from './errors.js';
-import { DEFAULT_WORKER_TOKEN_TTL_S } from './host-config.js';
-import { asRecord, auditBestEffort, membershipNow, seconds } from './handler-util.js';
+import { DEFAULT_WORKER_TOKEN_TTL_S, HOST_ID_RE } from './host-config.js';
+import {
+  asRecord,
+  auditBestEffort,
+  isAdmin,
+  membershipNow,
+  requireEnrolledPrincipal,
+  seconds,
+} from './handler-util.js';
 import type { BuildOwner, BuildOwners } from './build-owner.js';
 import {
   inventorySharedRoot,
@@ -12,14 +19,28 @@ import {
   DEFAULT_OWNER_LIVE_S,
   drainDecisions,
   drainReleasesFor,
+  clearMove,
+  liveMoves,
   HOST_SILENT_S,
   hostLives,
   type DrainDecision,
   type ReleaseRefusal,
 } from './failover.js';
 import type { CpDeps, Handler, RequestCtx } from './handlers.js';
-import { buildRecordOf, canonicalJson, recordDigest, sha256Hex } from './provenance.js';
-import { limitsOf, narrowLimits, type HostDrainRecord, type HostLimits } from './host-limits.js';
+import {
+  buildRecordOf,
+  canonicalJson,
+  recordDigest,
+  sha256Hex,
+  type ProvenanceStore,
+} from './provenance.js';
+import {
+  limitsOf,
+  narrowLimits,
+  type BuildMoveRecord,
+  type HostDrainRecord,
+  type HostLimits,
+} from './host-limits.js';
 import {
   buildById,
   buildByRef,
@@ -28,6 +49,8 @@ import {
   type TemplateDoc,
 } from './template-catalog.js';
 import { activationLock } from './activation-lock.js';
+import { migrateEntries, migrationReport } from './migration-handlers.js';
+import { setOwners, templateWorkers, workerIdOf, workerOwnHandle } from './replica-set.js';
 import {
   copiesFor,
   copyRelisted,
@@ -37,7 +60,9 @@ import {
   publishFor,
   SNAPSHOT_NAME_RE,
   unpublishFor,
+  type CopyAssignment,
   type CopyEntry,
+  type CopyRefusal,
   type CopyFailure,
 } from './distribution.js';
 import {
@@ -50,6 +75,7 @@ import {
 import {
   hostManaged,
   INSTALL_RETRY_S,
+  keptActive,
   liveLeases,
   place,
   rejectedByAdmin,
@@ -254,6 +280,13 @@ export interface HostState {
      * nothing (an older agent, whose builds a drain holds `agent_too_old`) or anything but `true`.
      */
     drain?: boolean;
+    /**
+     * The agent handles the wanted answer's `migrate` list (host failover plan 5 D8): it drains a
+     * declared worker, stops it, moves its workspaces into a store build's shared root and reports
+     * `migrated`. Sent as `limits.migrate: true`; false when the inventory says nothing (an older
+     * agent, whose host a migration refuses `agent_too_old`) or anything but `true`.
+     */
+    migrate?: boolean;
   };
   /**
    * The inventory's `memory` (memory-aware placement), as far as it is well-formed; absent from an
@@ -331,15 +364,50 @@ export class HostRegistry {
    * `startedAtS`: when this control plane started (epoch s), from which an unseen host may be
    * copying for HOST_STALE_S (mayBeCopying); absent, the first mayBeCopying call's time, which is no
    * earlier, so the window only grows. `drains`: the hosts store's drains, so a draining host is
-   * one before its first inventory.
+   * one before its first inventory. `moves`: the hosts store's move requests (plan 5 D7), so a
+   * restart forgets none.
    */
   constructor(
     narrowings: Iterable<[string, HostLimits]> = [],
     private startedAtS?: number,
     drains: Iterable<[string, HostDrainRecord]> = [],
+    moves: Iterable<[string, BuildMoveRecord]> = [],
   ) {
     for (const [id, n] of narrowings) this.narrowed.set(id, limitsOf(n));
     for (const [id, dr] of drains) this.drained.set(id, { ...dr });
+    for (const [id, m] of moves) this.moveReqs.set(id, { ...m });
+  }
+  /** buildId -> an admin's move request (plan 5 D7), as the hosts store holds it. */
+  private readonly moveReqs = new Map<string, BuildMoveRecord>();
+  /** Sets (or clears, undefined) a build's move request, as the hosts store now holds it. */
+  setMove(buildId: string, m: BuildMoveRecord | undefined): void {
+    if (m) this.moveReqs.set(buildId, { ...m });
+    else this.moveReqs.delete(buildId);
+  }
+  /** A build's move request, if any. */
+  move(buildId: string): BuildMoveRecord | undefined {
+    const m = this.moveReqs.get(buildId);
+    return m && { ...m };
+  }
+  /** Every move request, by build id; of those asked of `host` alone when given. */
+  moves(host?: string): Map<string, BuildMoveRecord> {
+    return new Map(
+      [...this.moveReqs]
+        .filter(([, m]) => host === undefined || m.host === host)
+        .map(([id, m]) => [id, { ...m }]),
+    );
+  }
+  /**
+   * Forgets the agent's drain failures of these builds on `host` (a move asked again or cancelled:
+   * the worker is tried afresh, as any change of a host's drain does for all of them).
+   */
+  forgetDrainFailed(host: string, buildIds: Iterable<string>): void {
+    const st = this.hosts.get(host);
+    if (!st?.drainFailed) return;
+    const f = { ...st.drainFailed };
+    for (const id of buildIds) delete f[id];
+    const { drainFailed: _f, ...rest } = st;
+    this.hosts.set(host, Object.keys(f).length ? { ...rest, drainFailed: f } : rest);
   }
   /**
    * buildId -> its worker, and until when (epoch s) a turn of a session pinned to it keeps that
@@ -359,9 +427,17 @@ export class HostRegistry {
    * never its integrity: the agent compares the dist copy's manifest after copying, and the probe
    * restore hashes every file.
    */
+  /**
+   * When this control plane started (epoch s): `startedAtS`, else the first call's time (no
+   * earlier, so a window measured from it only grows). A replica's build host unheard since is
+   * still its build host for HOST_SILENT_S from it (replicaClaimable).
+   */
+  startTime(nowS: number): number {
+    return (this.startedAtS ??= nowS);
+  }
   mayBeCopying(host: string, buildId: string, nowS: number): boolean {
     const st = this.hosts.get(host);
-    if (st === undefined) return nowS - (this.startedAtS ??= nowS) < HOST_STALE_S;
+    if (st === undefined) return nowS - this.startTime(nowS) < HOST_STALE_S;
     return nowS - st.at <= HOST_STALE_S && (st.copying ?? []).includes(buildId);
   }
   /**
@@ -784,10 +860,11 @@ const heldFreshElsewhere = (deps: CpDeps, buildId: string, host: string, pin?: s
     pin,
   ).length > 0;
 
-/** sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag (§3.3). */
-export function workerIdOf(templateId: string, handle: string): string {
-  return `sbx_${templateId.replace(/-/g, '_')}_${handle.slice('b-'.length, 'b-'.length + 12)}`;
-}
+/**
+ * sbx_<template id, - as _>_<first 12 hex after "b-">: a store build's worker with a build tag
+ * (§3.3). Defined in replica-set.ts beside the handle it is named from; exported here as before.
+ */
+export { workerIdOf };
 
 /** The workers of declared templates: imported builds (not hostManaged) and SH_SANDBOX_TEMPLATES. */
 export function declaredWorkers(deps: CpDeps, docs: TemplateDoc[]): Set<string> {
@@ -1064,7 +1141,10 @@ async function releaseOwnership(
   if (rec.host !== host || rec.epoch !== ownerEpoch)
     return refuse('stale', `its record names ${rec.host} at epoch ${rec.epoch}`);
   const st = deps.hosts!.get(host)!;
-  if (!st.drain) return refuse('not_draining', `host ${host} is not draining`);
+  // A host that does not drain releases only the workers of the builds an admin moves off it (plan
+  // 5 D7), decided below as a drain's (drainDecisions with liveMoves).
+  if (!st.drain && deps.hosts!.moves(host).size === 0)
+    return refuse('not_draining', `host ${host} is not draining, and no move off it is asked`);
   const nowMs = deps.now();
   const hosts = await fence.all();
   const lastS = Math.max(st.at, hosts.records.get(host)?.at ?? -Infinity);
@@ -1076,7 +1156,7 @@ async function releaseOwnership(
   const all = (await owners.all()).owners;
   const ds = drainDecisions({
     host,
-    drain: st.drain,
+    ...(st.drain ? { drain: st.drain } : { moves: liveMoves(deps, host, all) }),
     owners: all,
     hosts,
     docs,
@@ -1093,6 +1173,11 @@ async function releaseOwnership(
   // Not reached: the build is registered, its record names this host and the host holds it (an
   // inventory holds manifest hashes only, so it is host-managed), which is all drainDecisions lists
   // a build for. Refused rather than assumed.
+  if (!d && !st.drain)
+    return refuse(
+      'not_draining',
+      `host ${host} is not draining, and no move of this build is asked`,
+    );
   if (!d)
     return refuse('missing', 'no release decision for it: not a host-managed build held here');
   if (d.kind === 'hold') {
@@ -1154,11 +1239,13 @@ async function releaseOwnership(
     cur.running = cur.running.filter((y) => y !== id);
     if (cur.refused) delete cur.refused[id];
   }
+  // A host's drain, or an admin's move of the worker (plan 5 D7) when it does not drain.
+  const cause = st.drain ? 'drain' : 'move';
   for (const x of unit) {
     const id = x.buildId;
     const epoch = epochOf(id, x);
     console.error(
-      `drain: build ${id} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}${id === buildId ? '' : ` (with ${buildId}: one worker)`}`,
+      `${cause}: build ${id} released by ${host} and moved to ${d.to} at epoch ${epoch}${idle ? ' (idle)' : ''}${id === buildId ? '' : ` (with ${buildId}: one worker)`}`,
     );
     // The control plane's decision, as the sweep's crash move is; `cause` tells the two apart.
     await auditBestEffort(deps, 'failover', id, {
@@ -1168,7 +1255,7 @@ async function releaseOwnership(
       host: d.to,
       fromHost: host,
       ownerEpoch: epoch,
-      cause: 'drain',
+      cause,
     });
     const xd =
       id === buildId
@@ -1188,7 +1275,140 @@ async function releaseOwnership(
       },
     });
   }
+  // The unit's move requests are done (a host drain's release spends them too): dropped, best
+  // effort; one left by a failed write is spent (its record moved), and the sweep drops it.
+  for (const x of unit) {
+    if (!deps.hosts!.move(x.buildId)) continue;
+    try {
+      await clearMove(deps, x.buildId, 'moved', 'control-plane', {
+        host,
+        epoch: epochOf(x.buildId, x) - 1,
+      });
+    } catch (e) {
+      console.error(
+        `move: build ${x.buildId}'s move request not cleared: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
   return { status: 200, body: { moved: d.to, ownerEpoch: ownerEpoch + 1 } };
+}
+
+/**
+ * A handle for a replica queued once more after a T.unique clash (plan 5, D2), naming a worker no
+ * build of the template has, as the create draws one; none when every draw collides (logged), and
+ * the replica is then left rejected as any other build.
+ */
+function requeueHandle(deps: CpDeps, doc: TemplateDoc): string | undefined {
+  try {
+    return workerOwnHandle(() => deps.newId(), doc.id, templateWorkers(doc.id, doc, false));
+  } catch (e) {
+    console.error(
+      `replica of ${doc.id} not queued again: ${e instanceof Error ? e.message : String(e)}`,
+    );
+    return undefined;
+  }
+}
+
+/**
+ * The build a replica's T.unique clash queues once more (plan 5, D2): the same inputs, index and
+ * build host under a new handle, with `requeueOf` naming the rejected build, and its own `create`
+ * record by the policy (no person asked for it), which names that build too.
+ */
+async function requeuedBuild(
+  deps: CpDeps,
+  prov: ProvenanceStore,
+  stream: string,
+  y: TemplateBuild,
+  handle: string,
+): Promise<TemplateBuild> {
+  const req = y.request!;
+  const created = await prov.append({
+    stream,
+    kind: 'create',
+    subject: 'policy',
+    body: {
+      image: req.image,
+      spec: req.spec,
+      profile: y.profile,
+      handle,
+      replica: y.replica!,
+      requeueOf: y.handle!,
+      ...(req.gateRecordSha256 ? { gate_record_sha256: req.gateRecordSha256 } : {}),
+    },
+  });
+  return {
+    buildId: handle,
+    handle,
+    status: 'queued',
+    profile: y.profile,
+    worker: '',
+    spec: y.spec,
+    createdAt: seconds(deps),
+    queuedAtMs: deps.now(),
+    provenance: created.digest,
+    request: req,
+    ...(y.selfAttested ? { selfAttested: true } : {}),
+    ...(y.selfAttestProfile ? { selfAttestProfile: true } : {}),
+    ...(y.gateFloor ? { gateFloor: y.gateFloor } : {}),
+    ...(y.rebuildOf ? { rebuildOf: y.rebuildOf } : {}),
+    replica: y.replica!,
+    ...(y.claimHost !== undefined ? { claimHost: y.claimHost } : {}),
+    requeueOf: y.handle!,
+  };
+}
+
+/**
+ * Whether `host` may claim queued build `b` now (host failover plan 5, D3). A build with no replica
+ * index: any host, as before. A replica only to a host that installs workers itself
+ * (`agentInstall`: it names the snapshot by the handle, so a second replica of one image on the
+ * host is not found "already built"), and then:
+ *   - while its build host (`claimHost`) is heard, to that host alone. Heard: within HOST_SILENT_S
+ *     by the later of this process's inventory time and the host's fence record (`fence`, which
+ *     outlives a restart), as releaseOwnership judges a host; and installing workers itself, when
+ *     this process has its inventory. One this process has not heard since it started is its build
+ *     host for HOST_SILENT_S from the start, as mayBeCopying waits for an unseen host: after a
+ *     restart every host's state is empty until its next inventory, and the first host to ask
+ *     must not take every replica;
+ *   - else to a heard, shared host that owns no build of the set (setOwners);
+ *   - else, once no configured template host is such a host (nor, within HOST_SILENT_S of the
+ *     start, one not heard yet, which may be), to any of them.
+ * The builder becomes the owner at its first token (`ensure`) and placement pins the build to it,
+ * so replicas claimed by distinct hosts run on distinct hosts.
+ */
+function replicaClaimable(
+  deps: CpDeps,
+  doc: TemplateDoc,
+  b: TemplateBuild,
+  host: string,
+  pins: ReadonlyMap<string, string>,
+  fence: ReadonlyMap<string, { at: number }>,
+  nowS: number,
+): boolean {
+  if (b.replica === undefined) return true;
+  const stateOf = (h: string) => deps.hosts?.get(h);
+  if (stateOf(host)?.limits.agentInstall !== true) return false;
+  const builds = (h: string) => {
+    const st = stateOf(h);
+    return st !== undefined && nowS - st.at <= HOST_SILENT_S && st.limits.agentInstall;
+  };
+  // Within HOST_SILENT_S of this process's start, a host it has not heard yet may still report.
+  const starting = nowS - (deps.hosts?.startTime(nowS) ?? nowS) <= HOST_SILENT_S;
+  if (b.claimHost !== undefined) {
+    const st = stateOf(b.claimHost);
+    const lastS = Math.max(st?.at ?? -Infinity, fence.get(b.claimHost)?.at ?? -Infinity);
+    const bound =
+      st === undefined
+        ? nowS - lastS <= HOST_SILENT_S || starting
+        : nowS - lastS <= HOST_SILENT_S && st.limits.agentInstall;
+    if (bound) return host === b.claimHost;
+  }
+  const owners = setOwners(doc, b, pins);
+  const free = (h: string) => builds(h) && stateOf(h)!.limits.shared === true && !owners.has(h);
+  if (free(host)) return true;
+  // Any host, once no configured template host is free, nor (while starting) yet unheard.
+  return !(deps.config.templateHosts ?? []).some(
+    (h) => free(h.id) || (starting && stateOf(h.id) === undefined),
+  );
 }
 
 export const HOST_HANDLERS: Record<string, Handler> = {
@@ -1386,13 +1606,26 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       event !== 'removed' &&
       event !== 'preempt_refused' &&
       event !== 'released' &&
-      event !== 'drain_failed'
+      event !== 'drain_failed' &&
+      event !== 'migrate_drained' &&
+      event !== 'migrated' &&
+      event !== 'migrate_failed' &&
+      event !== 'migrate_ack'
     ) {
       throw new CpError(
         'invalid_request',
-        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released or drain_failed',
+        'event must be attached, refused, installed, install_failed, detached, removed, preempt_refused, released, drain_failed, migrate_drained, migrated, migrate_failed or migrate_ack',
       );
     }
+    // A migration's reports (plan 5 D8) name the old, declared worker, which no host holds as a
+    // build: judged by the migration asked of this host, not by a held build.
+    if (
+      event === 'migrate_drained' ||
+      event === 'migrated' ||
+      event === 'migrate_failed' ||
+      event === 'migrate_ack'
+    )
+      return migrationReport(deps, host, b);
     // A failed install says why (install-host.sh's last error line): the reason is what readiness
     // and the mint pass on, and what a repeat is judged by.
     if (event === 'install_failed' && (typeof b.reason !== 'string' || b.reason === ''))
@@ -1666,6 +1899,112 @@ export const HOST_HANDLERS: Record<string, Handler> = {
   }),
 
   /**
+   * An admin clears one host's sticky `incompatible` copy assignment of a build (#1454): the probe
+   * restore failed there once (another egress CA, instance type or VMM), which nothing retries, and
+   * a host fix (a shared CA, a kernel) makes it worth probing again. The assignment is dropped
+   * whole, not only its failure: the next wanted pass assigns the copy afresh (copiesFor, the disk
+   * rule judged again) only while the host does not hold the build, and lists it; the agent copies
+   * and probes it, and only a copy it then holds makes the host a move target (targetsOf) or gets
+   * its worker a token. So a cleared mark never makes a target of a host on its own, and a host
+   * listing the build meanwhile is assigned nothing. Refusals: an unknown template (404
+   * template_not_found) or build (404 unknown_build; a host-managed one, by handle or build id),
+   * an unknown host (404 not_found, `reason: unknown_host`: not configured, not heard, never
+   * assigned), and 409 copy_refused with `reason` `build_retired` (retired or rejected),
+   * `not_incompatible` (no assignment, or one with no or another failure) or `held` (the host's
+   * last inventory lists the build: it would get no fresh probe; remove its snapshot there).
+   * Under the activation lock, as the wanted pass's assignment and the host's copy_failed are, and
+   * checked again there; a `copy` record on the template's stream (the failure cleared) inside
+   * the update, so no clear lands without one; audited `copy_cleared`.
+   */
+  clearCopyFailure: withWake(async (ctx, deps) => {
+    const p = requireEnrolledPrincipal(ctx, deps.config);
+    if (!isAdmin(p))
+      throw new CpError('forbidden', 'clearing a copy failure requires the admin role');
+    const host = ctx.params.host ?? '';
+    if (!HOST_ID_RE.test(host))
+      throw new CpError('invalid_request', `host must match ${HOST_ID_RE}`);
+    const { cat, prov } = catalogOf(deps);
+    const id = ctx.params.id ?? '';
+    const ref = ctx.params.build ?? '';
+    const refuse = (reason: CopyRefusal, why: string): never => {
+      throw new CpError('copy_refused', why, undefined, { reason });
+    };
+    const check = (doc: TemplateDoc | null) => {
+      if (!doc) throw new CpError('template_not_found', 'no such template');
+      const b = buildByRef(doc.builds, ref);
+      if (!b || !hostManaged(b))
+        throw new CpError('unknown_build', `no host-managed build ${ref} of template ${id}`);
+      const a = b.copies && Object.hasOwn(b.copies, host) ? b.copies[host] : undefined;
+      const known =
+        a !== undefined ||
+        deps.hosts?.get(host) !== undefined ||
+        (deps.config.templateHosts ?? []).some((h) => h.id === host);
+      if (!known)
+        throw new CpError('not_found', `no template host ${host}`, undefined, {
+          reason: 'unknown_host',
+        });
+      if (b.status === 'retired' || b.status === 'rejected')
+        refuse('build_retired', `build ${b.buildId} is ${b.status}: its copies are not assigned`);
+      if (a?.failed?.code !== 'incompatible')
+        refuse(
+          'not_incompatible',
+          a === undefined
+            ? `host ${host} has no copy assignment of build ${b.buildId}`
+            : `host ${host}'s copy of build ${b.buildId} is not marked incompatible`,
+        );
+      if (deps.hosts?.get(host)?.holds[b.buildId] !== undefined)
+        refuse(
+          'held',
+          `host ${host} lists build ${b.buildId} in its inventory: a cleared mark would get it no ` +
+            'fresh probe; remove its snapshot there first',
+        );
+      return { b, failed: a!.failed! };
+    };
+    check(await cat.get(id));
+    let out: { b: TemplateBuild; failed: NonNullable<CopyAssignment['failed']> } | undefined;
+    let record = '';
+    await activationLock(cat).run('activation', () =>
+      cat.update(id, async (cur) => {
+        const c = check(cur);
+        const { [host]: _gone, ...copies } = c.b.copies!;
+        const rec = await prov.append({
+          stream: `template/${id}`,
+          kind: 'copy',
+          subject: p.sub,
+          body: { build: c.b.handle ?? c.b.buildId, buildId: c.b.buildId, host, cleared: c.failed },
+        });
+        out = c;
+        record = rec.digest;
+        return {
+          ...cur!,
+          builds: cur!.builds.map((x) => (x === c.b ? { ...x, copies } : x)),
+        };
+      }),
+    );
+    const { b, failed } = out!;
+    console.error(
+      `copy: build ${b.buildId}'s incompatible mark on host ${host} cleared by ${p.sub}; the next probe decides`,
+    );
+    await auditBestEffort(deps, 'clearCopyFailure', b.buildId, {
+      subject: p.sub,
+      decision: 'copy_cleared',
+      templateId: id,
+      buildId: b.buildId,
+      host,
+    });
+    return {
+      status: 200,
+      body: {
+        templateId: id,
+        buildId: b.buildId,
+        host,
+        cleared: { code: failed.code, reason: failed.reason, at: failed.at },
+        record,
+      },
+    };
+  }),
+
+  /**
    * A worker token (self-serve templates §3.2) for the worker of a registered, host-managed build,
    * issued only to the host that built it (`claim.host`, the control plane's own record, so listing
    * another host's build in an inventory gets nothing), while it still holds the snapshot: its last
@@ -1791,6 +2130,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       preempt: l.preempt === true,
       shared: l.shared === true,
       drain: l.drain === true,
+      migrate: l.migrate === true,
     };
     const memory = parseHostMemory(b.memory);
     const start = parseHostStart(l);
@@ -1810,8 +2150,12 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // refusal said (install-host.sh starts it itself, so the agent never reports it attached).
     const refused = { ...(deps.hosts?.get(host)?.refused ?? {}) };
     for (const id of running) delete refused[id];
-    // The agent's drain failures outlive its inventories while the host drains (the view reads them).
-    const drainFailed = deps.hosts?.drain(host) ? deps.hosts.get(host)?.drainFailed : undefined;
+    // The agent's drain failures outlive its inventories while the host drains, or while a build's
+    // move is asked of it (plan 5 D7): they hold the build, and the view reads them.
+    const drainFailed =
+      deps.hosts?.drain(host) || (deps.hosts?.moves(host).size ?? 0) > 0
+        ? deps.hosts!.get(host)?.drainFailed
+        : undefined;
     const at = seconds(deps);
     // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time and
     // `shared` in Redis, every inventory, so the orphan wait and T_fence survive a control-plane
@@ -1859,7 +2203,23 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     const want = Math.min(nonNeg(b.max) ?? 1, CLAIM_MAX);
     const now = seconds(deps);
     // Oldest first, one subject's at a time in turn (§6.1 step 2), so one batch holds no host.
-    const queued = (await cat.list())
+    const listed = await cat.list();
+    // The hosts' fence records, for a replica's build host (replicaClaimable): read once per claim,
+    // and only when a replica is queued. Unreadable: judged by this process's inventories alone.
+    let fence: ReadonlyMap<string, { at: number }> = new Map();
+    if (
+      deps.hostFence &&
+      listed.some((d) => d.builds.some((x) => x.status === 'queued' && x.replica !== undefined))
+    ) {
+      try {
+        fence = (await deps.hostFence.all({ quiet: true })).records;
+      } catch (e) {
+        console.error(
+          `host fence read failed: ${e instanceof Error ? e.message : String(e)}; replica build hosts judged by inventories`,
+        );
+      }
+    }
+    const queued = listed
       .flatMap((d) =>
         d.builds.filter((x) => x.status === 'queued' && x.request).map((x) => ({ d, x })),
       )
@@ -1886,20 +2246,27 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         const doc = cur!;
         const build = doc.builds.find((y) => y.handle === x.handle);
         if (!build || build.status !== 'queued') return doc; // another host took it
+        const of = build.rebuildOf
+          ? doc.builds.find((z) => (z.handle ?? z.buildId) === build.rebuildOf)
+          : undefined;
+        // Read only when a rule below needs them: a replica's siblings, a rebuild's old build.
+        const pins =
+          build.replica !== undefined || of !== undefined
+            ? await pinsOf(deps, [doc])
+            : new Map<string, string>();
+        // Judged on the build as it is now, in its template's update queue: two hosts claiming at
+        // once each see the other's claim of a sibling (D3).
+        if (!replicaClaimable(deps, doc, build, host, pins, fence, now)) return doc;
         got = true;
         // A rebuild claimed by a host that already holds the snapshot it rebuilds: the host will
         // find it already built, so this is no rebuild, and its report supersedes nothing. Held as
         // placement judges it (heldBy): by the old build's pin when it has one, so a host holding
         // only a copy of a build pinned elsewhere is no holder, and its report supersedes the
         // build and moves the pin to it, the host with the bytes.
-        const of = build.rebuildOf
-          ? doc.builds.find((z) => (z.handle ?? z.buildId) === build.rebuildOf)
-          : undefined;
         const holds = deps.hosts?.get(host)?.holds ?? {};
         const held =
           of !== undefined &&
-          heldBy([{ id: host, holds }], of.buildId, (await pinsOf(deps, [doc])).get(of.buildId))
-            .length > 0;
+          heldBy([{ id: host, holds }], of.buildId, pins.get(of.buildId)).length > 0;
         return {
           ...doc,
           builds: doc.builds.map((y) =>
@@ -2032,6 +2399,8 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // Set inside the update (a closure TypeScript's narrowing does not follow).
     const verdict: { failed?: { rule: string; message?: string } } = {};
     let retook = false;
+    // The replica build this report's T.unique clash queued once more (plan 5, D2), for the audit.
+    let requeued: string | undefined;
     // For W.declared: the declared templates' workers (read once, outside the update queue).
     const others = deps.config.workerTokens === true ? await cat.list() : [];
     // The status re-check, the registration check and both records happen inside the update, so
@@ -2040,6 +2409,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     await withBuild(async (y, c) => {
       // Reset per run: a re-run of the update must not keep an earlier run's move.
       retook = false;
+      requeued = undefined;
       const buildRec = await prov.append({
         stream,
         kind: 'build',
@@ -2141,6 +2511,18 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       );
       const failed = results.find((r) => !r.passed);
       verdict.failed = failed;
+      // A replica whose snapshot clashes with another build's manifest hash (T.unique, by `twin`)
+      // is queued once more with a new handle, so a new worker name and so a new manifest hash, for
+      // the same build host (plan 5, D2). Once: the build it queues carries `requeueOf`, and a
+      // clash of that one is left rejected (a snapshot build that is byte-reproducible would clash
+      // every time). Its reason names the build queued, so the rejection says what follows it.
+      const again =
+        failed?.rule === 'T.unique' &&
+        twin !== undefined &&
+        y.replica !== undefined &&
+        y.requeueOf === undefined
+          ? requeueHandle(deps, c)
+          : undefined;
       await prov.append({
         stream,
         kind: 'check',
@@ -2227,7 +2609,16 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       const next = failed
         ? patched(c, y, {
             status: 'rejected',
-            reason: { message: failed.message ?? failed.rule, rule: failed.rule },
+            reason: {
+              message: `${failed.message ?? failed.rule}${
+                again
+                  ? `; queued once more as build ${again}`
+                  : failed.rule === 'T.unique' && twin !== undefined && y.requeueOf !== undefined
+                    ? `; not queued again: it re-queues build ${y.requeueOf}`
+                    : ''
+              }`,
+              rule: failed.rule,
+            },
           })
         : {
             ...c,
@@ -2252,6 +2643,13 @@ export const HOST_HANDLERS: Record<string, Handler> = {
       // rejected, or none at all), so a bare id resolves again (#909): a `tag` record, as a retire's
       // move writes. A superseding rebuild keeps the twin's id, so its tags already follow; one by
       // the link has moved them above (`tags`).
+      if (failed && again) {
+        requeued = again;
+        return {
+          ...next,
+          builds: [await requeuedBuild(deps, prov, stream, y, again), ...next.builds],
+        };
+      }
       if (failed) return next;
       const def = Object.hasOwn(tags, 'default') ? tags.default : undefined;
       if (def === undefined) return { ...next, tags: { ...tags, default: manifestHash } };
@@ -2274,6 +2672,16 @@ export const HOST_HANDLERS: Record<string, Handler> = {
         tagsMeta: { ...(tagsMeta ?? {}), default: { at: seconds(deps), by: null } },
       };
     });
+    if (requeued)
+      // By the policy, as the `create` record of the build it queued: no person asked for it.
+      await auditBestEffort(deps, 'template_build_requeued', doc.id, {
+        subject: 'policy',
+        decision: 'template_build_requeued',
+        templateId: doc.id,
+        buildId: requeued,
+        requeueOf: build.handle!,
+        rules: 'T.unique',
+      });
     if (retook)
       await auditBestEffort(deps, 'template_tags_moved', doc.id, {
         subject: `host:${host}`,
@@ -2330,7 +2738,8 @@ export function wantedVersion(body: Record<string, unknown>): string {
   // places, which is not stable across reads, and a reordering is no change the agent acts on.
   const sorted = (v: unknown) =>
     Array.isArray(v) ? v.map((x) => canonicalJson(x)).sort() : (v ?? null);
-  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish, drain } = body;
+  const { run, stop, remove, preempt, starting, graced, publish, copy, unpublish, drain, migrate } =
+    body;
   // The distribution lists (host failover §5) only when present, so an answer without them keeps
   // the version it had before they existed.
   const extra = (name: string, v: unknown) => (v === undefined ? {} : { [name]: sorted(v) });
@@ -2345,6 +2754,7 @@ export function wantedVersion(body: Record<string, unknown>): string {
     ...extra('copy', copy),
     ...extra('unpublish', unpublish),
     ...extra('drain', drain),
+    ...extra('migrate', migrate),
   });
   return `w1:${sha256Hex(key).slice(0, 32)}`;
 }
@@ -2398,7 +2808,7 @@ export async function pinsOf(
  * pinsOf's pins, and the ownership records it read them from (with their epochs, for the wanted
  * answer's `drain`): undefined when it read none (worker tokens off, no store, a failed read).
  */
-async function pinsAndOwnersOf(
+export async function pinsAndOwnersOf(
   deps: CpDeps,
   docs: readonly TemplateDoc[],
 ): Promise<{ pins: Map<string, string>; owners: Map<string, BuildOwner> | undefined }> {
@@ -2452,7 +2862,9 @@ async function drainReleasesOf(
   const out = new Map<string, Extract<DrainDecision, { kind: 'release' }>>();
   const none = { releases: out, decided: true };
   const nowMs = deps.now();
-  if (!mine?.drain || !deps.hostFence || !deps.hosts) return none;
+  // A host that does not drain is asked only for the builds an admin moves off it (plan 5 D7).
+  if (!mine || !deps.hostFence || !deps.hosts) return none;
+  if (!mine.drain && deps.hosts.moves(host).size === 0) return none;
   const registry = deps.hosts;
   // Not decided: the last decided answer's releases, those still held here, registered and not
   // failed since, so the agent goes on with its drain rather than undo it (final review M4).
@@ -2570,6 +2982,8 @@ async function wantedAnswer(
   // The held builds this host built (claim.host): the only ones its poll heals a record for.
   const builtHere = new Set<string>();
   for (const d of docs) {
+    // Wanted with no lease (plan 5, D5): stopped here only as a leased build is.
+    const kept = keptActive(d);
     for (const b of d.builds) {
       if (!mine || mine.holds[b.buildId] === undefined || !hostManaged(b)) continue;
       if (b.claim?.host === host) builtHere.add(b.buildId);
@@ -2602,11 +3016,11 @@ async function wantedAnswer(
       }
       if (mine.refused) delete mine.refused[b.buildId];
       if (busy.has(b.worker)) continue;
-      // Stopped when no lease is left (a displaced graced worker re-checked below), or when it runs
-      // here while placement keeps it on another host (one worker id on two hosts): this host's copy
-      // stops. "Runs here" is the union placement reads: a held build marked running, or its worker
-      // in the memory report's runningWorkers.
-      if (liveLeases(b, nowS).length === 0) {
+      // Stopped when no lease is left and it is not kept active (a displaced graced worker
+      // re-checked below), or when it runs here while placement keeps it on another host (one
+      // worker id on two hosts): this host's copy stops. "Runs here" is the union placement reads:
+      // a held build marked running, or its worker in the memory report's runningWorkers.
+      if (!kept.has(b.buildId) && liveLeases(b, nowS).length === 0) {
         if (p.displaced.get(b.buildId) === host) displaced.push(entry);
         else stop.push(entry);
         continue;
@@ -2626,7 +3040,13 @@ async function wantedAnswer(
       for (const e of displaced) {
         const cur = await cat.get(e.template as string);
         const now = cur ? buildById(cur.builds, e.buildId as string) : undefined;
-        if (now && now.status === 'registered' && liveLeases(now, t).length === 0) stop.push(e);
+        if (
+          now &&
+          now.status === 'registered' &&
+          !keptActive(cur!).has(now.buildId) &&
+          liveLeases(now, t).length === 0
+        )
+          stop.push(e);
       }
     });
   }
@@ -2691,6 +3111,9 @@ async function wantedAnswer(
   const { publish, copy, unpublish } = mine
     ? await distributionOf(deps, cat, docs, host, mine, views, nowS)
     : { publish: [], copy: [], unpublish: [] };
+  // A declared worker this host migrates (plan 5 D8, D10), from the migrations store's memory: its
+  // worker is in no other list (a declared worker never is: not hostManaged).
+  const migrate = await migrateEntries(deps, host);
   return {
     status: 200,
     body: {
@@ -2704,6 +3127,7 @@ async function wantedAnswer(
       ...(copy.length > 0 ? { copy } : {}),
       ...(unpublish.length > 0 ? { unpublish } : {}),
       ...(drain.length > 0 ? { drain } : {}),
+      ...(migrate.length > 0 ? { migrate } : {}),
     },
   };
 }

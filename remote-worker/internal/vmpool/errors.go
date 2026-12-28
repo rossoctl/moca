@@ -167,6 +167,11 @@ const (
 	// worker_starting: <detail> on the wire, a fixed prefix the relay maps to a retryable
 	// status as it does worker_stopping: (host failover spec §6.2).
 	RefuseNotAttached RefusalReason = "not-attached"
+	// RefuseMoved is an Exec for a workspace_key a migration's undo moved out of this root within
+	// MovedMarkLife (moved.go): worker_stopping: workspace moved: <detail> on the wire, retryable,
+	// so a token minted before the undo never re-creates an empty workspace here (host failover
+	// plan 5).
+	RefuseMoved RefusalReason = "workspace-moved"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an

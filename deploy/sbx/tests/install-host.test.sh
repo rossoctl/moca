@@ -206,6 +206,24 @@ grep -qx 'SANDBOX_TEMPLATE=py312' "$B" || fail "$B: SANDBOX_TEMPLATE is not the 
 grep -qx "SH_VERIFY_CACHE_DIR=$SBX_SRV/verify-cache" "$B" || fail 'the verify cache is not under SBX_SRV'
 pass "two workers: 0600 env files, own slice, jail and workspace root, the bundle's idle, image size, idle ceiling, cache drop and page order, the template record and its id as SANDBOX_TEMPLATE when there is one"
 
+# A shared worker is an agent's install (--agent, a worker token file): a static-token worker
+# would never serve in shared mode (host failover plan 5, D12), and is refused (below). ash ID [ARGS]:
+# the agent's install of template worker ID (sbx_<template>_<12 hex>), from its own snapshot, record
+# and token file.
+SH_HB="$TMP/sh-hostagent"
+mkdir -p "$SH_HB"
+printf 'RELAY_ADDR=sbx-attach.apps.example.invalid:443\nRELAY_TLS=true\nSH_WORKSPACE_IDLE=216h\nSH_WORKSPACE_IMAGE_MB=2048\nSH_LEASE_IDLE_CEILING_S=1800\n' >"$SH_HB/worker-defaults.env"
+printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' >"$SH_HB/relay-ca.crt"
+ash() {
+  local id="$1" t n
+  shift
+  t="${id#sbx_}"; t="${t%_*}"; n="$t-${id##*_}"
+  [[ -d "$SBX_SRV/snapshots/$n" ]] || snap "$n"
+  mkdir -p "$SBX_SRV/templates" "$SBX_ENV_DIR/workers"
+  printf '{"schema":"moca-sbx-template/1","id":"%s","worker":"%s","snapshot":"%s","egress":true}\n' "$t" "$id" "$n" >"$SBX_SRV/templates/$n.json"
+  [[ -f "$SBX_ENV_DIR/workers/$id.token" ]] || { (umask 077 && printf 'aaa.bbb.ccc\n' >"$SBX_ENV_DIR/workers/$id.token"); }
+  bash "$INSTALL" --agent "$SH_HB" --token-file "$SBX_ENV_DIR/workers/$id.token" --snapshot "$n" "$@"
+}
 # SBX_SHARED (host failover spec §3): the workspace root moves to the shared directory and the worker
 # runs in shared mode; the jail and the snapshots stay under SBX_SRV. Unset (sbx_default above), the
 # env is as before: no SH_WORKSPACE_SHARED, the root under SBX_SRV.
@@ -223,46 +241,46 @@ printf '#!/usr/bin/env bash\nd=; last=; for a in "$@"; do [[ "$a" != %%d ]] || d
 chmod +x "$TMP/devshim/stat"
 # Without the shim, the shared directory is on SBX_SRV's device: refused, naming §3, before anything
 # is written.
-rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+rc=0; SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" != 0 ]] || fail 'installed with SBX_SHARED on the same filesystem as SBX_SRV'
 grep -q 'is on the same filesystem as SBX_SRV .*spec §3.*fails closed at its own same-device check' "$TMP/out" ||
   fail "the same-device refusal does not name spec §3 and why: $(cat "$TMP/out")"
-[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared.env" ]] || fail 'a same-device SBX_SHARED still wrote the worker env'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared_0123456789ab.env" ]] || fail 'a same-device SBX_SHARED still wrote the worker env'
 NOSHIM_PATH="$PATH" PATH="$TMP/devshim:$PATH"
 # No shared-root recovery on this host (the host agent's install puts sbx-shared-root.sh and its two
 # units there): refused before anything is written, naming what is missing and --host-agent (final
 # review I1). Each of the three missing is refused alike.
 RECOVERY=("$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$SBX_UNIT_DIR/sbx-shared-recover.path" "$SBX_UNIT_DIR/sbx-shared-recover.service")
 : >"$MOCK_LOG"
-rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+rc=0; SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" != 0 ]] || fail 'installed a shared worker on a host with no shared-root recovery'
 grep -q "no shared-root recovery (missing: ${RECOVERY[0]} ${RECOVERY[1]} ${RECOVERY[2]}).*install-host.sh --host-agent" "$TMP/out" ||
   fail "the no-recovery refusal does not name what is missing and --host-agent: $(cat "$TMP/out")"
-[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared.env" ]] && ! grep -q systemctl "$MOCK_LOG" || fail 'a refused no-recovery install wrote the worker env or touched systemd'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared_0123456789ab.env" ]] && ! grep -q systemctl "$MOCK_LOG" || fail 'a refused no-recovery install wrote the worker env or touched systemd'
 mkdir -p "$SBX_LIBEXEC_DIR" "$SBX_UNIT_DIR"
 for miss in "${RECOVERY[@]}"; do
   for f in "${RECOVERY[@]}"; do [[ "$f" == "$miss" ]] || : >"$f"; done
   rm -f "$miss"
-  rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+  rc=0; SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || rc=$?
   [[ "$rc" != 0 ]] && grep -qF "(missing: $miss)" "$TMP/out" || fail "installed a shared worker without $miss (rc $rc): $(cat "$TMP/out")"
 done
 for f in "${RECOVERY[@]}"; do : >"$f"; done
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_shared with SBX_SHARED: $(cat "$TMP/out")"
-S="$SBX_ENV_DIR/workers/sbx_shared.env"
-grep -qx "SH_WORKSPACE_ROOT=$TMP/shared/workspaces/sbx_shared" "$S" || fail "$S: SH_WORKSPACE_ROOT is not under SBX_SHARED"
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail "install sbx_shared_0123456789ab with SBX_SHARED: $(cat "$TMP/out")"
+S="$SBX_ENV_DIR/workers/sbx_shared_0123456789ab.env"
+grep -qx "SH_WORKSPACE_ROOT=$TMP/shared/workspaces/sbx_shared_0123456789ab" "$S" || fail "$S: SH_WORKSPACE_ROOT is not under SBX_SHARED"
 grep -qx 'SH_WORKSPACE_SHARED=1' "$S" || fail "$S: no SH_WORKSPACE_SHARED=1"
 [[ "$(grep -c '^SH_WORKSPACE_ROOT=' "$S")" == 1 ]] || fail "$S: SH_WORKSPACE_ROOT written twice"
-[[ -d "$TMP/shared/workspaces/sbx_shared" ]] || fail 'the shared workspace root was not created'
+[[ -d "$TMP/shared/workspaces/sbx_shared_0123456789ab" ]] || fail 'the shared workspace root was not created'
 grep -q "^SH_CHROOT_BASE=$SBX_SRV/jail/" "$S" || fail "$S: SH_CHROOT_BASE is not under SBX_SRV"
 grep -qx "SH_SNAPSHOT_DIR=$SBX_SRV/snapshots" "$S" || fail "$S: SH_SNAPSHOT_DIR is not under SBX_SRV"
 # The start gate (host failover §6.7, plan 4b D8). An unshared worker never gets one.
-GATE="$SBX_UNIT_DIR/sbx-worker@sbx_shared.service.d/shared.conf"
+GATE="$SBX_UNIT_DIR/sbx-worker@sbx_shared_0123456789ab.service.d/shared.conf"
 [[ ! -e "$SBX_UNIT_DIR/sbx-worker@sbx_default.service.d/shared.conf" ]] || fail 'an unshared worker got the start gate'
 # Exactly the drop-in, 0644, in the manifest. The gate closed (no ok in SBX_SHARED_STATE): systemd
 # skips the start, so the install does not wait for an attach, and says so.
 export SBX_SHARED_STATE="$TMP/shared-state"; mkdir -p "$SBX_SHARED_STATE"
 : >"$MOCK_LOG"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "install sbx_shared behind a closed gate: $(cat "$TMP/out")"
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail "install sbx_shared_0123456789ab behind a closed gate: $(cat "$TMP/out")"
 # ExecCondition, not ConditionPathExists: systemd re-runs it on its own auto-restart too (a unit
 # whose restart is queued counts as activating, and its Condition= lines are skipped, systemd v254+).
 [[ "$(cat "$GATE")" == $'[Service]\nExecCondition=/usr/bin/test -e /run/sbx/shared/ok\nRestartPreventExitStatus=76' ]] || fail "the start gate drop-in: $(cat "$GATE" 2>/dev/null)"
@@ -271,53 +289,53 @@ grep -q '^ExecCondition=' "$SBX_UNIT_DIR/sbx-worker@.service" && fail 'the templ
 
 [[ "$(stat -c %a "$GATE" 2>/dev/null || stat -f %Lp "$GATE")" == 644 ]] || fail 'the start gate drop-in is not 0644'
 grep -qxF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the start gate drop-in is not in the manifest'
-grep -q "sbx-worker@sbx_shared: the shared root's gate is closed (no $SBX_SHARED_STATE/ok)" "$TMP/out" && ! grep -q '^journalctl' "$MOCK_LOG" ||
+grep -q "sbx-worker@sbx_shared_0123456789ab: the shared root's gate is closed (no $SBX_SHARED_STATE/ok)" "$TMP/out" && ! grep -q '^journalctl' "$MOCK_LOG" ||
   fail "an install behind a closed gate waited for an attach, or did not say why it did not: $(cat "$TMP/out")"
 # The gate open: the install waits for the attach, as any.
 : >"$SBX_SHARED_STATE/ok"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_shared behind an open gate'
-grep -q 'sbx-worker@sbx_shared attached to the relay' "$TMP/out" || fail "an install behind an open gate did not wait for the attach: $(cat "$TMP/out")"
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 'install sbx_shared_0123456789ab behind an open gate'
+grep -q 'sbx-worker@sbx_shared_0123456789ab attached to the relay' "$TMP/out" || fail "an install behind an open gate did not wait for the attach: $(cat "$TMP/out")"
 # The script gone: a re-install is refused and leaves the drop-in and its line as they were.
 mv "$SBX_LIBEXEC_DIR/sbx-shared-root.sh" "$TMP/shared-root.away"
-! SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed sbx_shared with no script'
+! SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 're-installed sbx_shared_0123456789ab with no script'
 [[ -f "$GATE" ]] && grep -qxF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'a refused re-install with no script removed the start gate'
 mv "$TMP/shared-root.away" "$SBX_LIBEXEC_DIR/sbx-shared-root.sh"
 # Mixed builds (the upgrade order): another shared worker on this host whose MainPID runs another
 # build than SBX_WORKER_BIN is warned of, and nothing else is restarted; one on this build, an
 # unshared one, and a stopped one (MainPID 0) are not.
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_peer)" --snapshot default >"$TMP/out" 2>&1 || fail "install the shared peer sbx_peer: $(cat "$TMP/out")"
+SBX_SHARED="$TMP/shared" ash sbx_peer_0123456789ab >"$TMP/out" 2>&1 || fail "install the shared peer sbx_peer_0123456789ab: $(cat "$TMP/out")"
 ! grep -q "another build than" "$TMP/out" || fail "a shared install with no peer running warned: $(cat "$TMP/out")"
 export MOCK_MAINPID_DIR="$TMP/mainpid" SBX_PROC_DIR="$TMP/proc"
 mkdir -p "$MOCK_MAINPID_DIR" "$SBX_PROC_DIR/4242" "$SBX_PROC_DIR/4343"
-echo 4242 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_peer.service"
+echo 4242 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_peer_0123456789ab.service"
 echo 4343 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_default.service"
 : >"$TMP/old-build"
 ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4242/exe"
 ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4343/exe"
 : >"$MOCK_LOG"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail "re-install sbx_shared beside an older peer: $(cat "$TMP/out")"
-grep -q "WARNING: sbx-worker@sbx_peer on this host still run(s) another build than $SBX_WORKER_BIN.*Stop every shared worker on this host, then start them all" "$TMP/out" ||
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail "re-install sbx_shared_0123456789ab beside an older peer: $(cat "$TMP/out")"
+grep -q "WARNING: sbx-worker@sbx_peer_0123456789ab on this host still run(s) another build than $SBX_WORKER_BIN.*Stop every shared worker on this host, then start them all" "$TMP/out" ||
   fail "a shared install beside an older shared peer did not warn: $(cat "$TMP/out")"
 ! grep -q 'sbx_default' <(grep "another build than" "$TMP/out") || fail 'the mixed-build warning named an unshared worker'
-! grep -q 'restart sbx-worker@sbx_peer' "$MOCK_LOG" || fail 'the mixed-build warning restarted the peer'
+! grep -q 'restart sbx-worker@sbx_peer_0123456789ab' "$MOCK_LOG" || fail 'the mixed-build warning restarted the peer'
 ln -sf "$SBX_WORKER_BIN" "$SBX_PROC_DIR/4242/exe"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared beside a peer on this build'
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 're-install sbx_shared_0123456789ab beside a peer on this build'
 ! grep -q "another build than" "$TMP/out" || fail "a peer on this build was warned of: $(cat "$TMP/out")"
-ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4242/exe"; echo 0 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_peer.service"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared beside a stopped peer'
+ln -sf "$TMP/old-build" "$SBX_PROC_DIR/4242/exe"; echo 0 >"$MOCK_MAINPID_DIR/sbx-worker@sbx_peer_0123456789ab.service"
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 're-install sbx_shared_0123456789ab beside a stopped peer'
 ! grep -q "another build than" "$TMP/out" || fail "a stopped peer was warned of: $(cat "$TMP/out")"
 unset MOCK_MAINPID_DIR SBX_PROC_DIR
-SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_peer >"$TMP/out" 2>&1 || fail 'uninstall sbx_peer'
+SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_peer_0123456789ab >"$TMP/out" 2>&1 || fail 'uninstall sbx_peer_0123456789ab'
 # A re-install keeps the shared root's mode (other hosts' installs made it) and never writes there
 # before the worker attaches: the boot marker stays, for the worker's Adopt to write.
-SR="$TMP/shared/workspaces/sbx_shared"
+SR="$TMP/shared/workspaces/sbx_shared_0123456789ab"
 chmod 0750 "$SR" && mkdir -p "$SR/.lease-state" && echo marker >"$SR/.lease-state/.boot"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-install sbx_shared'
+SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 're-install sbx_shared_0123456789ab'
 [[ "$(stat -c %a "$SR" 2>/dev/null || stat -f %Lp "$SR")" == 750 ]] || fail 'a re-install changed the mode of an existing shared root'
 [[ "$(cat "$SR/.lease-state/.boot")" == marker ]] || fail 'the install touched the boot marker on the shared root'
 # Its open leases are counted on the shared root, and the refusal says another host may serve them.
 echo '{"mode":"lease","epoch":2,"known":true,"root_wrote":false,"open":{"vm_id":"vm-7","mode":"lease","started":"2026-11-30T00:00:00Z"}}' >"$SR/.lease-state/sbx-open.json"
-! SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed an active shared worker with an open lease'
+! SBX_SHARED="$TMP/shared" ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 're-installed an active shared worker with an open lease'
 grep -q "is busy: 0 VM cgroup(s) in use in .* and 1 open lease(s) in $SR/.lease-state" "$TMP/out" || fail "the shared open lease was not counted: $(cat "$TMP/out")"
 grep -q 'may be served by another host: --force restarts this worker regardless' "$TMP/out" || fail "the shared busy refusal does not say another host may serve the leases: $(cat "$TMP/out")"
 rm -f "$SR/.lease-state/sbx-open.json"
@@ -325,7 +343,7 @@ rm -f "$SR/.lease-state/sbx-open.json"
 # and the shared root, and leaves the worker env as it was: it would move the root to local storage.
 cp "$S" "$TMP/shared-env.before"
 for force in '' --force; do
-  rc=0; bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default $force >"$TMP/out" 2>&1 || rc=$?
+  rc=0; ash sbx_shared_0123456789ab $force >"$TMP/out" 2>&1 || rc=$?
   [[ "$rc" != 0 ]] || fail "re-installed a shared worker without SBX_SHARED (${force:-no --force})"
   grep -q "SBX_SHARED is unset" "$TMP/out" && grep -qF "SH_WORKSPACE_ROOT=$SR" "$TMP/out" && grep -q 'Re-run with SBX_SHARED set' "$TMP/out" ||
     fail "the shared re-install refusal does not name SBX_SHARED and the shared root: $(cat "$TMP/out")"
@@ -333,16 +351,16 @@ for force in '' --force; do
 done
 # Any value but empty or 0 is shared, as the janitor reads it.
 sed -i.bak 's/^SH_WORKSPACE_SHARED=1$/SH_WORKSPACE_SHARED=yes/' "$S" && rm -f "$S.bak"
-! bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default >"$TMP/out" 2>&1 || fail 're-installed a worker with SH_WORKSPACE_SHARED=yes without SBX_SHARED'
+! ash sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 're-installed a worker with SH_WORKSPACE_SHARED=yes without SBX_SHARED'
 grep -q "SBX_SHARED is unset" "$TMP/out" || fail "SH_WORKSPACE_SHARED=yes was not read as shared: $(cat "$TMP/out")"
 cp "$TMP/shared-env.before" "$S"
 # So is one with SBX_SHARED naming another directory than the one the root is under, --force or not:
 # the root would move beside the data.
 mkdir -p "$TMP/shared/other"
 for force in '' --force; do
-  rc=0; SBX_SHARED="$TMP/shared/other" bash "$INSTALL" "$(bundle sbx_shared)" --snapshot default $force >"$TMP/out" 2>&1 || rc=$?
+  rc=0; SBX_SHARED="$TMP/shared/other" ash sbx_shared_0123456789ab $force >"$TMP/out" 2>&1 || rc=$?
   [[ "$rc" != 0 ]] || fail "re-installed a shared worker with SBX_SHARED naming another directory (${force:-no --force})"
-  grep -qF "SH_WORKSPACE_ROOT=$SR" "$TMP/out" && grep -qF "would move it to $TMP/shared/other/workspaces/sbx_shared" "$TMP/out" ||
+  grep -qF "SH_WORKSPACE_ROOT=$SR" "$TMP/out" && grep -qF "would move it to $TMP/shared/other/workspaces/sbx_shared_0123456789ab" "$TMP/out" ||
     fail "the moved shared root refusal does not name both roots: $(cat "$TMP/out")"
   cmp -s "$S" "$TMP/shared-env.before" || fail "a refused shared re-install with another SBX_SHARED changed $S"
 done
@@ -350,30 +368,41 @@ done
 rmdir "$TMP/shared/other"
 # A missing directory is refused, naming SBX_SHARED, before anything is written.
 : >"$MOCK_LOG"
-rc=0; SBX_SHARED="$TMP/missing" bash "$INSTALL" "$(bundle sbx_shared2)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+rc=0; SBX_SHARED="$TMP/missing" ash sbx_shared2_0123456789ab >"$TMP/out" 2>&1 || rc=$?
 [[ "$rc" != 0 ]] || fail 'installed with SBX_SHARED naming a missing directory'
 grep -q 'SBX_SHARED' "$TMP/out" || fail "the missing SBX_SHARED refusal does not name it: $(cat "$TMP/out")"
-[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared2.env" ]] || fail 'a missing SBX_SHARED still wrote the worker env'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared2_0123456789ab.env" ]] || fail 'a missing SBX_SHARED still wrote the worker env'
 ! grep -q systemctl "$MOCK_LOG" || fail 'touched systemd before refusing a missing SBX_SHARED'
 # Not a plain path (a space, a trailing slash), or SBX_SRV itself, inside it or around it: refused.
 mkdir -p "$TMP/sh space" "$SBX_SRV/shared"
 for bad in "$TMP/sh space" "$TMP/shared/"; do
-  ! SBX_SHARED="$bad" bash "$INSTALL" "$(bundle sbx_shared2)" --snapshot default >"$TMP/out" 2>&1 || fail "installed with SBX_SHARED='$bad'"
+  ! SBX_SHARED="$bad" ash sbx_shared2_0123456789ab >"$TMP/out" 2>&1 || fail "installed with SBX_SHARED='$bad'"
   grep -q 'SBX_SHARED=.* an absolute path with no spaces and no trailing slash' "$TMP/out" || fail "the SBX_SHARED='$bad' refusal does not state the rule: $(cat "$TMP/out")"
 done
 for bad in "$SBX_SRV" "$SBX_SRV/shared" "$TMP"; do
-  ! SBX_SHARED="$bad" bash "$INSTALL" "$(bundle sbx_shared2)" --snapshot default >"$TMP/out" 2>&1 || fail "installed with SBX_SHARED='$bad'"
+  ! SBX_SHARED="$bad" ash sbx_shared2_0123456789ab >"$TMP/out" 2>&1 || fail "installed with SBX_SHARED='$bad'"
   grep -q 'SBX_SHARED=.* must not be SBX_SRV' "$TMP/out" || fail "the SBX_SHARED='$bad' refusal does not name SBX_SRV: $(cat "$TMP/out")"
 done
-[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared2.env" ]] || fail 'a refused SBX_SHARED still wrote the worker env'
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_shared2_0123456789ab.env" ]] || fail 'a refused SBX_SHARED still wrote the worker env'
 rmdir "$TMP/sh space" "$SBX_SRV/shared"
-SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_shared'
-grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared)" "$TMP/out" ||
+# A static-token worker (an operator's bundle, SANDBOX_TOKEN) in shared mode would never serve: a
+# shared worker serves only after an epoch-checked welcome, which a static token never gets (plan 5,
+# D12). Refused, naming SBX_SHARED and SANDBOX_TOKEN, before anything is written; without SBX_SHARED
+# the same bundle installs as before (sbx_default above).
+: >"$MOCK_LOG"
+rc=0; SBX_SHARED="$TMP/shared" bash "$INSTALL" "$(bundle sbx_static)" --snapshot default >"$TMP/out" 2>&1 || rc=$?
+[[ "$rc" != 0 ]] || fail 'installed a static-token worker in shared mode'
+grep -q 'SBX_SHARED is set and .*SANDBOX_TOKEN.*would never serve' "$TMP/out" && grep -q 'Install it without SBX_SHARED' "$TMP/out" ||
+  fail "the static-token refusal does not name SBX_SHARED, SANDBOX_TOKEN and the ways out: $(cat "$TMP/out")"
+[[ ! -e "$SBX_ENV_DIR/workers/sbx_static.env" && ! -e "$TMP/shared/workspaces/sbx_static" ]] && ! grep -q systemctl "$MOCK_LOG" ||
+  fail 'a refused static-token shared install wrote the worker env or the root, or touched systemd'
+SBX_SHARED="$TMP/shared" bash "$INSTALL" --uninstall sbx_shared_0123456789ab >"$TMP/out" 2>&1 || fail 'uninstall sbx_shared_0123456789ab'
+grep -qF "left in place: $SR (shared workspace data: do not remove it by hand while another host may serve worker sbx_shared_0123456789ab)" "$TMP/out" ||
   fail "the uninstall does not name the shared root: $(cat "$TMP/out")"
 [[ ! -e "$GATE" ]] && ! grep -qF "file $GATE" "$SBX_ENV_DIR/manifest" || fail 'the uninstall left the start gate or its manifest line'
 rm -f "${RECOVERY[@]}"; rm -rf "$SBX_SHARED_STATE"; unset SBX_SHARED_STATE
 MOCK_LOG="$MAIN_LOG" PATH="$NOSHIM_PATH"
-pass 'SBX_SHARED puts the workspace root on the shared directory, in shared mode, behind the start gate drop-in, and is refused on a host without the shared-root recovery (sbx-shared-root.sh and its two units); not waiting for an attach while the gate is closed; removed by the uninstall; a shared peer on another build is warned of, never restarted; the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
+pass 'SBX_SHARED puts an agent-installed worker'"'"'s workspace root on the shared directory, in shared mode, and a static-token worker is refused in it; behind the start gate drop-in, and is refused on a host without the shared-root recovery (sbx-shared-root.sh and its two units); not waiting for an attach while the gate is closed; removed by the uninstall; a shared peer on another build is warned of, never restarted; the jail and snapshots under SBX_SRV; a missing, non-plain, SBX_SRV-overlapping or same-device one is refused; open shared leases refuse a re-install; a shared worker is not re-installed without SBX_SHARED or with another one, even with --force; the shared root keeps its mode and marker; uninstall names it; unset, as before'
 
 # The jail is keyed by a short digest of the worker id, so the longest worker id SBX0 can have
 # (a 31-character template) still fits the VMs' API socket paths; too long a SBX_SRV is refused.

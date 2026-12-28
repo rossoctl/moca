@@ -157,7 +157,28 @@ export const PASSTHROUGH = new Set([
   'session_not_found',
   'token_invalid',
   'token_expired',
+  // A session whose worker is being migrated (host failover plan 5, Task 8 re-review): a retryable
+  // 503 with its wait (waitOf), not a credential failure.
+  'host_unavailable',
 ]);
+
+/** The wait fields of a `503 host_unavailable` a client branches on, and nothing else of its body. */
+const WAIT_FIELDS = ['readiness', 'reason', 'migrating', 'draining', 'until', 'stuck'] as const;
+
+/**
+ * A control plane's `503 host_unavailable` (its session's worker migrating, or its build drained):
+ * the body's wait fields and its Retry-After, for the turn's own 503 (host failover plan 5, Task 8
+ * re-review). Shared with the dequeue claim (turn-claim.ts).
+ */
+export function waitOf(
+  body: Record<string, unknown>,
+  headers: { get(name: string): string | null } | undefined,
+): { extra: Record<string, unknown>; retryAfterS?: number } {
+  const extra: Record<string, unknown> = {};
+  for (const k of WAIT_FIELDS) if (body[k] !== undefined) extra[k] = body[k];
+  const ra = Number(headers?.get('retry-after') ?? NaN);
+  return { extra, ...(Number.isSafeInteger(ra) && ra >= 0 ? { retryAfterS: ra } : {}) };
+}
 
 const optPositiveInt = (v: unknown) =>
   v === undefined || (Number.isInteger(v) && (v as number) > 0);
@@ -188,7 +209,11 @@ async function exchange(token: string, deps: TurnAuthDeps): Promise<ExchangeResp
     throw new CpError('credential_unavailable', 'no control plane configured');
   }
   const fetchImpl = deps.fetchImpl ?? fetch;
-  let res: { status: number; text(): Promise<string> };
+  let res: {
+    status: number;
+    headers?: { get(name: string): string | null };
+    text(): Promise<string>;
+  };
   try {
     res = (await fetchImpl(`${deps.controlPlaneUrl}/internal/credentials`, {
       method: 'POST',
@@ -197,7 +222,7 @@ async function exchange(token: string, deps: TurnAuthDeps): Promise<ExchangeResp
         ...(deps.exchangeToken ? { Authorization: `Bearer ${deps.exchangeToken}` } : {}),
       },
       body: JSON.stringify({ token }),
-    })) as unknown as { status: number; text(): Promise<string> };
+    })) as unknown as typeof res;
   } catch {
     // Control plane unreachable => THE TURN FAILS. It does not fall back to the environment. This is
     // the single most important behaviour in the design (spec §9.2).
@@ -214,6 +239,16 @@ async function exchange(token: string, deps: TurnAuthDeps): Promise<ExchangeResp
   const body = (parsed ?? {}) as Record<string, unknown>;
   if (res.status !== 200) {
     const code = typeof body.error === 'string' ? body.error : '';
+    if (code === 'host_unavailable') {
+      const w = waitOf(body, res.headers);
+      throw new CpError(
+        'host_unavailable',
+        typeof body.message === 'string' ? body.message : undefined,
+        undefined,
+        w.extra,
+        w.retryAfterS,
+      );
+    }
     if (PASSTHROUGH.has(code)) {
       throw new CpError(code as never, typeof body.message === 'string' ? body.message : undefined);
     }

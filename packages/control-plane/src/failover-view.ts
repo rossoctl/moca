@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { HOST_ID_RE } from './host-config.js';
 import { relayCurrent, type AllOwners } from './build-owner.js';
 import { CpError } from './errors.js';
 import {
@@ -26,6 +27,15 @@ import {
   type SharedRoot,
 } from './host-fence.js';
 import type { HostDrainRecord } from './host-limits.js';
+import { hostManaged } from './activation.js';
+import {
+  isOpen,
+  migrationUntil,
+  rollingForward,
+  type Migration,
+  type MigrationState,
+} from './migrations.js';
+import { inputsKey } from './replica-set.js';
 import type { TemplateDoc } from './template-catalog.js';
 
 /**
@@ -40,8 +50,6 @@ import type { TemplateDoc } from './template-catalog.js';
  * Times are epoch seconds: past ones (liveAt, orphanAt, reportedAt) rounded down, `until` rounded
  * up, as the 503's `until` is.
  */
-
-const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 /**
  * `undecided`: its owner has no readable fence record (none yet after a restart, or a malformed
@@ -98,7 +106,75 @@ export interface FailoverHostView {
   owned: number;
   orphaned: number;
   stuck: string[];
+  /**
+   * The declared templates' workers it runs (plan 5 Task 10): the worker ids its agent reports
+   * running (the inventory's `memory.runningWorkers`) that are no host-managed build's worker. A
+   * declared worker is never held, so it is in that report only, with a template record or not. A
+   * drain leaves them running; 0 once every one is migrated.
+   */
   staticWorkers: number;
+}
+
+/** How long the view lists a migration after it ended (done, failed or undone), seconds. */
+export const MIGRATION_VIEW_KEEP_S = 3600;
+
+/**
+ * A declared worker's migration (plan 5 D8, D10), as the view lists it: while open (or an ended
+ * undo rolling forward), and for MIGRATION_VIEW_KEEP_S after it ended; the store keeps it after.
+ * `ageS` counts from its since (the migration's start, or its undo's); `until` (open ones) is when
+ * it is due, as its 503's, past which it is `overdue`.
+ */
+export interface FailoverMigrationView {
+  worker: string;
+  host: string;
+  from: { template: string; buildId: string };
+  to: { template: string; buildId: string; worker: string };
+  state: MigrationState;
+  attempt: number;
+  since: number;
+  ageS: number;
+  until: number | null;
+  overdue: boolean;
+  endedAt: number | null;
+  keyCount: number;
+  reason: string | null;
+  undoEnded: boolean;
+}
+
+/**
+ * An admin's move of one build (plan 5 D7) as it stands: `asked`, the request names the build's
+ * ownership now and is decided as a drain's (released: `to` now; held: `hold`); `drain`, its owner
+ * drains, and the drain decides it (its own grace; the request is spent once the drain's release
+ * moves it); `spent`, the record moved since (the move done, a takeover): the sweep drops it.
+ */
+export interface FailoverMoveView {
+  buildId: string;
+  template: string | null;
+  worker: string | null;
+  /** The owner and epoch it was asked of. */
+  host: string;
+  epoch: number;
+  /** The host asked for; null: the best target. */
+  asked: string | null;
+  graceSeconds: number;
+  by: string;
+  since: number;
+  state: 'asked' | 'drain' | 'spent';
+  /** The target as decided now (provisional, as a drain's), when released. */
+  to: string | null;
+  hold: DrainHold | null;
+  holdDetail: string | null;
+}
+
+/**
+ * A replica set (plan 5 D2): a template's registered builds with an index and the same inputs, by
+ * index, each with its owner (null: no record). `coLocated`: two members have one owner, which a
+ * move restores (D7; never automatic).
+ */
+export interface ReplicaSetView {
+  template: string;
+  members: { buildId: string; replica: number; worker: string; owner: string | null }[];
+  coLocated: boolean;
 }
 
 export interface FailoverView {
@@ -112,6 +188,12 @@ export interface FailoverView {
     | { ok: false; reason: FenceRefusal };
   hosts: FailoverHostView[];
   builds: FailoverBuildView[];
+  /** The move requests (plan 5 D7), by build id. */
+  moves: FailoverMoveView[];
+  /** Every replica set, by template then its first member's id. */
+  replicaSets: ReplicaSetView[];
+  /** The declared workers' migrations (plan 5 D8), by old worker id. */
+  migrations: FailoverMigrationView[];
   malformed: { owners: string[]; hosts: string[] };
 }
 
@@ -263,17 +345,51 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
     ...[...all.owners.values()].map((o) => o.host),
     ...(deps.hosts?.draining() ?? []),
   ]);
+  // The workers a host-managed build names, in any state: a retired one's may still run (its
+  // stop is the agent's), and it is no declared worker.
+  const managed = new Set<string>();
+  for (const d of docs) for (const b of d.builds) if (hostManaged(b)) managed.add(b.worker);
   const hosts = [...ids].sort().map((id) =>
     hostView(deps, id, {
+      managed,
       configured: configured.has(id),
       rec: records.records.get(id),
       malformed: records.malformed.includes(id),
       live: live.get(id),
       builds: builds.filter((b) => b.owner === id),
-      owners: all,
       nowMs,
     }),
   );
+
+  const moves: FailoverMoveView[] = [...(deps.hosts?.moves() ?? [])]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([buildId, m]) => {
+      const o = all.owners.get(buildId);
+      const dr = drainOf.get(buildId);
+      const state =
+        o?.host !== m.host || o.epoch !== m.epoch
+          ? 'spent'
+          : deps.hosts?.drain(m.host)
+            ? 'drain'
+            : 'asked';
+      return {
+        buildId,
+        template: docOf.get(buildId)?.doc.id ?? null,
+        worker: docOf.get(buildId)?.worker ?? null,
+        host: m.host,
+        epoch: m.epoch,
+        asked: m.to ?? null,
+        graceSeconds: m.graceSeconds,
+        by: m.by,
+        since: m.since,
+        state,
+        to: state !== 'spent' && dr?.d.kind === 'release' ? dr.d.to : null,
+        hold: state !== 'spent' && dr?.d.kind === 'hold' ? dr.d.reason : null,
+        holdDetail: state !== 'spent' && dr?.d.kind === 'hold' ? (dr.d.detail ?? null) : null,
+      };
+    });
+  const replicaSets = replicaSetsOf(docs, all.owners);
+  const migrations = migrationsOf(deps.migrations?.all() ?? [], secs(nowMs));
 
   const startedAt = mem?.startedMs;
   return {
@@ -288,8 +404,86 @@ export async function failoverView(deps: CpDeps, host?: string): Promise<Failove
       : { ok: false, reason: fence.reason },
     hosts: host === undefined ? hosts : hosts.filter((h) => h.id === host),
     builds: host === undefined ? builds : builds.filter((b) => b.owner === host),
+    moves: host === undefined ? moves : moves.filter((m) => m.host === host),
+    replicaSets:
+      host === undefined
+        ? replicaSets
+        : replicaSets.filter((r) => r.members.some((x) => x.owner === host)),
+    migrations: host === undefined ? migrations : migrations.filter((m) => m.host === host),
     malformed: { owners: [...all.malformed].sort(), hosts: [...records.malformed].sort() },
   };
+}
+
+/** The migrations the view lists (FailoverMigrationView), from the store's memory. */
+function migrationsOf(all: readonly Migration[], nowS: number): FailoverMigrationView[] {
+  const out: FailoverMigrationView[] = [];
+  for (const m of all) {
+    // An ended undo rolling forward is listed as an open one is, its stored endedAt with it.
+    const open = isOpen(m) || rollingForward(m);
+    const endedAt = isOpen(m) ? null : (m.endedAt ?? null);
+    // An ended one written before endedAt was kept ages from its since.
+    if (!open && nowS - (endedAt ?? m.since) >= MIGRATION_VIEW_KEEP_S) continue;
+    const until = open ? migrationUntil(m) : null;
+    out.push({
+      worker: m.worker,
+      host: m.host,
+      from: { template: m.from.template, buildId: m.from.buildId },
+      to: { template: m.to.template, buildId: m.to.buildId, worker: m.to.worker },
+      state: m.state,
+      attempt: m.attempt,
+      since: m.since,
+      ageS: Math.max(0, nowS - m.since),
+      until,
+      overdue: until !== null && nowS > until,
+      endedAt,
+      keyCount: m.keys?.length ?? 0,
+      reason: m.reason ?? null,
+      undoEnded: m.undoEnded === true,
+    });
+  }
+  return out;
+}
+
+/** The replica sets (ReplicaSetView), from the catalog and the ownership records. */
+function replicaSetsOf(
+  docs: readonly TemplateDoc[],
+  owners: ReadonlyMap<string, { host: string }>,
+): ReplicaSetView[] {
+  const out: ReplicaSetView[] = [];
+  for (const d of docs) {
+    const sets = new Map<string, ReplicaSetView['members']>();
+    for (const b of d.builds) {
+      if (b.status !== 'registered' || b.replica === undefined) continue;
+      const k = inputsKey(b);
+      if (k === undefined) continue;
+      sets.set(k, [
+        ...(sets.get(k) ?? []),
+        {
+          buildId: b.buildId,
+          replica: b.replica,
+          worker: b.worker,
+          owner: owners.get(b.buildId)?.host ?? null,
+        },
+      ]);
+    }
+    for (const members of sets.values()) {
+      members.sort(
+        (a, b) =>
+          a.replica - b.replica || (a.buildId < b.buildId ? -1 : a.buildId > b.buildId ? 1 : 0),
+      );
+      const owned = members.flatMap((m) => (m.owner === null ? [] : [m.owner]));
+      out.push({ template: d.id, members, coLocated: new Set(owned).size < owned.length });
+    }
+  }
+  return out.sort((a, b) =>
+    a.template !== b.template
+      ? a.template < b.template
+        ? -1
+        : 1
+      : a.members[0]!.buildId < b.members[0]!.buildId
+        ? -1
+        : 1,
+  );
 }
 
 /** Each fence term's maximum over the counted hosts, as fenceOf reads them (called when ok). */
@@ -321,12 +515,13 @@ function hostView(
   deps: CpDeps,
   id: string,
   i: {
+    /** Every host-managed build's worker (failoverView's `managed`). */
+    managed: ReadonlySet<string>;
     configured: boolean;
     rec: HostRecord | undefined;
     malformed: boolean;
     live: HostLive | undefined;
     builds: FailoverBuildView[];
-    owners: AllOwners;
     nowMs: number;
   },
 ): FailoverHostView {
@@ -375,8 +570,8 @@ function hostView(
     owned: i.builds.length,
     orphaned: i.builds.filter((b) => b.state === 'orphaned').length,
     stuck,
-    // Workers it runs that have no ownership record (declared templates): a drain leaves them.
-    staticWorkers: (st?.running ?? []).filter((b) => !i.owners.owners.has(b)).length,
+    // The declared workers it runs (FailoverHostView.staticWorkers): a drain leaves them.
+    staticWorkers: (st?.memory?.running ?? []).filter((w) => !i.managed.has(w)).length,
   };
 }
 

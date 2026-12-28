@@ -1,6 +1,7 @@
 import type { BundleRedisLike } from '@moca/config-bundle';
 import type { BundleBudgetRedisLike } from '../../src/bundle-budget.js';
 import type { CpRedisLike } from '../../src/ownership.js';
+import { POINT_AFFINITY_LUA, REPIN_SESSION_LUA } from '../../src/ownership.js';
 import { CAS_STATE_LUA, RESERVE_RUNNING_LUA } from '../../src/turn-store.js';
 import { compareCursor } from '../../src/turn-record.js';
 import type { ResultRedisLike } from '../../src/turn-result.js';
@@ -169,6 +170,11 @@ export function fakeRedis() {
     // unrecognised one is a programming error rather than something to guess at. Each body mirrors
     // its script exactly -- CAS_STATE_LUA's ARGV is [allowedCount, ...allowedStates, ...field,
     // value], RESERVE_RUNNING_LUA's is [score, member, cap].
+    // One round, every match: a cursor of '0' ends the scan. Only the hash keys are scanned.
+    async scan(_cursor, { MATCH }) {
+      const prefix = MATCH.endsWith('*') ? MATCH.slice(0, -1) : MATCH;
+      return { cursor: '0', keys: [...hashes.keys()].filter((k) => k.startsWith(prefix)) };
+    },
     async eval(script, { keys, arguments: argv }) {
       if (script === RESERVE_RUNNING_LUA) {
         ops.push(`eval reserve-running ${keys[0]}`);
@@ -178,6 +184,49 @@ export function fakeRedis() {
         const n = z.length + 1;
         if (n > Number(argv[2])) zsets.set(key, z);
         return n;
+      }
+      if (script === REPIN_SESSION_LUA) {
+        // KEYS: session, old index, new index. ARGV: from build, from template, to build, to
+        // template, session id. Mirrors the script, the index moves included.
+        ops.push(`eval repin ${keys[0]}`);
+        const h = hashes.get(keys[0]!);
+        if (!h?.owner) return 0;
+        const b = h.sandboxBuildId ?? '';
+        const t = h.sandboxTemplate ?? '';
+        if (b !== argv[0] && !(b === '' && argv[1] !== '' && t === argv[1])) return 0;
+        hashes.set(keys[0]!, { ...h, sandboxBuildId: argv[2]!, sandboxTemplate: argv[3]! });
+        const add = zsets.get(keys[2]!) ?? [];
+        zsets.set(keys[2]!, [
+          ...add.filter((m) => m.value !== argv[4]),
+          { score: Number(h.createdAt) || 0, value: argv[4]! },
+        ]);
+        if (b !== '')
+          zsets.set(
+            keys[1]!,
+            (zsets.get(keys[1]!) ?? []).filter((m) => m.value !== argv[4]),
+          );
+        return 1;
+      }
+      if (script === POINT_AFFINITY_LUA) {
+        // KEYS: the affinity key. ARGV: from worker, to worker, TTL ms. Mirrors the script (a TTL
+        // is recorded only for a new entry, in seconds, as `expires` reads elsewhere).
+        ops.push(`eval affinity ${keys[0]}`);
+        const raw = strings.get(keys[0]!);
+        let d: { sandboxId?: unknown; tier?: unknown } | undefined;
+        try {
+          d = raw === undefined ? undefined : (JSON.parse(raw) as typeof d);
+        } catch {
+          d = undefined;
+        }
+        if (d && typeof d === 'object' && typeof d.sandboxId === 'string' && d.sandboxId !== '') {
+          if (d.sandboxId !== argv[0]) return 0;
+          const tier = typeof d.tier === 'string' ? d.tier : '';
+          strings.set(keys[0]!, JSON.stringify({ sandboxId: argv[1], tier }));
+          return 1;
+        }
+        strings.set(keys[0]!, JSON.stringify({ sandboxId: argv[1], tier: '' }));
+        expires.push({ key: keys[0]!, seconds: Number(argv[2]) / 1000 });
+        return 1;
       }
       if (script !== CAS_STATE_LUA) throw new Error(`this fake does not know this script`);
       ops.push(`eval cas ${keys[0]}`);

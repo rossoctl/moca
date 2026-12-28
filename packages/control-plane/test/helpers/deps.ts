@@ -46,6 +46,8 @@ export type TestDeps = CpDeps & {
   refreshAnonAudit: AuditFields[];
   /** Captured audit log lines; land here instead of stdout under tests. */
   logLines: Array<Record<string, unknown>>;
+  /** The fake's plain string keys (a session's data-plane affinity, a leaf result). */
+  kv: Map<string, string>;
 };
 
 /**
@@ -145,6 +147,7 @@ export function makeDeps(
     publicKeyBase64: signer.publicKeyBase64,
     verifyKeys: new Map([[signer.kid, publicKeyFromBase64(signer.publicKeyBase64)]]),
     streams: fake.streams,
+    kv: fake.strings,
     config,
     now: () => NOW_MS,
     newId: () => 'sid-fixed',

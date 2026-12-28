@@ -180,19 +180,26 @@ export function hostUnavailableText(
   err: ApiError,
   nowMs: number,
   subject = "the sandbox's host",
+  template?: string,
 ): string {
-  return takeoverText(err, nowMs, subject);
+  return takeoverText(err, nowMs, subject, template);
 }
 
 /** A host_unavailable given up on after the wait: its own line, not the server's "retry after". */
-export const gaveUp = (err: ApiError, nowMs: number, subject?: string, hint?: string): ApiError =>
+export const gaveUp = (
+  err: ApiError,
+  nowMs: number,
+  subject?: string,
+  hint?: string,
+  template?: string,
+): ApiError =>
   err.code !== 'host_unavailable'
     ? err
     : new ApiError(
         err.source,
         err.status,
         err.code,
-        hostUnavailableText(err, nowMs, subject) + (hint ? `; ${hint}` : ''),
+        hostUnavailableText(err, nowMs, subject, template) + (hint ? `; ${hint}` : ''),
         err.retryAfterS,
         err.causeCode,
         err.reason,
@@ -200,6 +207,7 @@ export const gaveUp = (err: ApiError, nowMs: number, subject?: string, hint?: st
           ...(err.until !== undefined ? { until: err.until } : {}),
           ...(err.stuck !== undefined ? { stuck: err.stuck } : {}),
           ...(err.draining ? { draining: true } : {}),
+          ...(err.migrating ? { migrating: true } : {}),
         },
       );
 

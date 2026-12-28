@@ -33,6 +33,7 @@ import {
   hostManaged,
   INSTALL_RETRY_S,
   isPersonal,
+  keptActive,
   lastLeaseEnd,
   liveLeases,
   place,
@@ -59,15 +60,31 @@ import {
   hostViewsOf,
   liveSnapshots,
   ownRegistryHashes,
+  pinsAndOwnersOf,
   pinsOf,
+  workerIdOf,
 } from './host-handlers.js';
+import {
+  buildReuseKey,
+  chooseReplica,
+  idHex,
+  inputsKey,
+  REPLICA_HANDLE_TRIES,
+  replicaKey,
+  reuseKey,
+  templateWorkers,
+  workerOwnHandle,
+} from './replica-set.js';
+export { chooseReplica } from './replica-set.js';
 import { planPreemption, type PreemptInputs } from './preemption.js';
 import {
   DEFAULT_FAILOVER_MARGIN_S,
   DRAIN_RETRY_S,
+  HOST_SILENT_S,
   isoOfMs,
   type FailoverState,
 } from './failover.js';
+import { isOpen, migratingError } from './migrations.js';
 import { MalformedOwnerRecord, OWNER_KEY, relayCurrent, type BuildOwner } from './build-owner.js';
 import { fenceOf, type Fence, type HostRecords } from './host-fence.js';
 import { SubjectQueue } from './subject-document.js';
@@ -154,10 +171,8 @@ import {
 
 /** `sbx-` plus 26 random lowercase hex characters (spec §5.1); also the workspace key. */
 export const SANDBOX_ID_RE = /^sbx-[0-9a-f]{26}$/;
-const ID_HEX = 26;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export { LABEL_KEY_RE };
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function service(deps: CpDeps): { cfg: SandboxConfig; store: SandboxStore } {
   // The sandbox profile always has both (configFromEnv, depsFromEnv); a harness one never mounts
@@ -168,21 +183,8 @@ function service(deps: CpDeps): { cfg: SandboxConfig; store: SandboxStore } {
   return { cfg: deps.config.sandbox, store: deps.sandboxes };
 }
 
-/**
- * The id, from `deps.newId()`: its first 26 RANDOM hex characters. In production newId is
- * randomUUID, whose version nibble is fixed and whose variant nibble is half fixed, so both are
- * dropped (30 random hex remain). Fewer than 26 would make ids collide, so that is refused.
- */
-function sandboxId(raw: string): string {
-  let hex = raw.toLowerCase();
-  if (UUID_RE.test(hex)) {
-    const h = hex.replace(/-/g, '');
-    hex = h.slice(0, 12) + h.slice(13, 16) + h.slice(17);
-  }
-  hex = hex.replace(/[^0-9a-f]/g, '');
-  if (hex.length < ID_HEX) throw new CpError('internal_error', 'id source is too short');
-  return `sbx-${hex.slice(0, ID_HEX)}`;
-}
+/** The id, from `deps.newId()`: `sbx-` and its first 26 RANDOM hex characters (idHex). */
+const sandboxId = (raw: string): string => `sbx-${idHex(raw)}`;
 
 const requireEnrolled = (ctx: RequestCtx, deps: CpDeps): TokenClaims =>
   requireEnrolledPrincipal(ctx, deps.config);
@@ -858,6 +860,11 @@ interface ReadinessFacts {
    * memory (deps.failover), never Redis; undefined with failover off.
    */
   orphan: (buildId: string) => FailoverState | undefined;
+  /**
+   * The ownership records the pins were read from (pinsAndOwnersOf), when any host agent has
+   * reported and they could be read; create's choice reads their `orphanAt` (plan 5, D6).
+   */
+  owners: Map<string, BuildOwner> | undefined;
 }
 
 /** The host views, or null on a deployment without host agents (no `heldBy` to report). */
@@ -874,7 +881,9 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
   // Every template, not only those the caller sees: sharing is judged across the catalog.
   const all = docs ?? (await catalog(deps).list());
   const shared = liveSnapshots(all);
-  const pins = hosts.length > 0 ? await pinsOf(deps, all) : undefined;
+  const read = hosts.length > 0 ? await pinsAndOwnersOf(deps, all) : undefined;
+  const pins = read?.pins;
+  const owners = read?.owners;
   const placement = hosts.length > 0 ? place(all, hosts, nowS, busy, pins) : null;
   const preempt = placement ? deps.hosts!.preemptInputs(nowS) : undefined;
   if (placement) planPreemption(all, hosts, placement, nowS, preempt!, pins);
@@ -918,6 +927,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
       trusted,
       buildWait,
       orphan,
+      owners,
     };
   }
   const inUse = new Map<string, number>();
@@ -944,6 +954,7 @@ async function readinessFacts(deps: CpDeps, docs?: TemplateDoc[]): Promise<Readi
     trusted,
     buildWait,
     orphan,
+    owners,
   };
 }
 
@@ -965,7 +976,13 @@ function lastUsedAt(
  * relay holds its worker's presence record; `unknown` when presence cannot be read; `retired` for
  * a retired build (§5.1); null for any other build that is not registered.
  */
-function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: boolean) {
+function buildBody(
+  d: TemplateDoc,
+  b: TemplateBuild,
+  f: ReadinessFacts,
+  full: boolean,
+  kept: ReadonlySet<string> = keptActive(d),
+) {
   const shared = (b.status === 'retired' || rejectedByAdmin(b)) && f.shared(b);
   // A registered build orphaned on a lost host, waiting for a takeover (host failover §6.4):
   // `unavailable` with reason `host_unavailable`, whatever placement and presence still say, as
@@ -978,7 +995,7 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
         ? null
         : orphan
           ? 'unavailable'
-          : readinessOf(b, f.nowS, f.placement, f.attached);
+          : readinessOf(b, f.nowS, f.placement, f.attached, kept.has(b.buildId));
   const readinessReason = readinessReasonOf(b, readiness, f.placement, f.preempt, orphan);
   // Waiting for a start slot on its host (§6.5): present only on an `activating` build.
   const line = readiness === 'activating' ? f.queue?.byBuild.get(b.buildId) : undefined;
@@ -1059,6 +1076,8 @@ function buildBody(d: TemplateDoc, b: TemplateBuild, f: ReadinessFacts, full: bo
     provenance: b.provenance ?? null,
     // The handle a create answered (§4); equal to buildId until the build is built.
     handle: b.handle ?? b.buildId,
+    // Its index in a replica set (plan 5, D2); absent for any other build.
+    ...(b.replica !== undefined ? { replica: b.replica } : {}),
     // On failed or rejected: why, and the step or the rule (§4).
     reason: b.reason ?? null,
     // Self-attestation: whether its gate record is trusted deployment-wide now, or only by its submitter.
@@ -1083,7 +1102,9 @@ function templateKind(d: TemplateDoc): 'built-in' | 'system' | 'personal' {
 /** One template on the wire (openapi Template): today's three fields first, then its builds. */
 function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
   const def = resolveBuild(d, {});
-  const defBody = def ? buildBody(d, def, f, false) : null;
+  // Kept active (plan 5, D5): read once for the template, not once per build.
+  const kept = keptActive(d);
+  const defBody = def ? buildBody(d, def, f, false, kept) : null;
   return {
     id: d.id,
     description: d.description,
@@ -1107,7 +1128,7 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
     readiness: defBody?.readiness ?? null,
     ...(defBody?.readinessReason ? { readinessReason: defBody.readinessReason } : {}),
     tags: { ...d.tags },
-    builds: d.builds.map((b) => buildBody(d, b, f, full)),
+    builds: d.builds.map((b) => buildBody(d, b, f, full, kept)),
   };
 }
 
@@ -1117,18 +1138,18 @@ function templateBody(d: TemplateDoc, f: ReadinessFacts, full: boolean) {
  * or build, one the caller cannot see, or a build not registered is `400 unknown_template`, as an
  * unknown id always was; a retired build, or a template whose every build is retired, is `410
  * template_retired` (§5.1). Whether the build is active is requireActive's question (§6.4).
+ *
+ * `key`, the new sandbox's id (a session's, for its create): a bare id or a tag that names a
+ * replica resolves to the member of its set chooseForUse picks for it (host failover plan 5, D6),
+ * with the readiness facts it read (`facts`), which the create hands to requireActive so it reads
+ * them once. Without it (no create), or with `id@build`, the build the reference names.
  */
 export async function resolveForUse(
   deps: CpDeps,
   p: TokenClaims,
   ref: string,
-): Promise<{
-  id: string;
-  worker: string;
-  buildId: string;
-  doc: TemplateDoc;
-  build: TemplateBuild;
-}> {
+  key?: string,
+): Promise<ForUse> {
   const at = ref.indexOf('@');
   const colon = at < 0 ? ref.indexOf(':') : -1;
   const id = at >= 0 ? ref.slice(0, at) : colon >= 0 ? ref.slice(0, colon) : ref;
@@ -1145,6 +1166,16 @@ export async function resolveForUse(
       (!b && d.builds.length > 0 && d.builds.every((x) => x.status === 'retired')))
   ) {
     const tag = 'build' in r ? undefined : (r.tag ?? 'default');
+    // A declared build retired after its worker's migration (plan 5 Task 12, ruling 2's fold):
+    // the answer says where its sandboxes went, so a user of `default-w2` learns to use `default`.
+    const moved = b ? deps.migrations?.doneFrom(b.buildId) : undefined;
+    if (moved) {
+      const whole = d.builds.every((x) => x.status === 'retired');
+      throw new CpError(
+        'template_retired',
+        `template '${d.id}'${whole ? '' : ` build ${b!.buildId}`} is retired: its worker was migrated to template '${moved.to.template}'; create with '${moved.to.template}'`,
+      );
+    }
     throw new CpError(
       'template_retired',
       b && tag !== undefined
@@ -1156,7 +1187,130 @@ export async function resolveForUse(
   if (!d || !b || b.status !== 'registered' || !b.worker) {
     throw new CpError('unknown_template', 'no such template (GET /v1/templates lists them)');
   }
-  return { id: d.id, worker: b.worker, buildId: b.buildId, doc: d, build: b };
+  const named: ForUse = {
+    id: d.id,
+    worker: b.worker,
+    buildId: b.buildId,
+    doc: d,
+    build: b,
+    ...('build' in r ? { pinned: true } : {}),
+  };
+  return key === undefined ? named : chooseForUse(deps, named, key);
+}
+
+/**
+ * A resolved reference (resolveForUse): the build and its worker; `pinned` for `id@build`, which
+ * no create's choice moves; `facts`, the readiness facts the choice read, for requireActive.
+ */
+export interface ForUse {
+  id: string;
+  worker: string;
+  buildId: string;
+  doc: TemplateDoc;
+  build: TemplateBuild;
+  pinned?: true;
+  facts?: ReadinessFacts;
+}
+
+/**
+ * The member of `t`'s replica set a create with id `key` goes to (plan 5, D6, chooseReplica): one
+ * replicaRefusal does not refuse, `active` first, by the id's hash; with every member refused, the
+ * one whose refusal is the most waitable (a drain's move before a takeover's wait, before a stuck
+ * one, before a build unavailable), the named build first among equals, so the create answers that
+ * member's 503 or 409 as a single build's. `t` itself for `id@build`, a build with no set, or a set
+ * of one. The readiness facts are read once and returned with the choice, for requireActive (one
+ * read per create, the sandbox store scans included); the refusals read the failover sweep's
+ * memory, the host registry and the ownership records those facts hold, and nothing more.
+ */
+export async function chooseForUse(deps: CpDeps, t0: ForUse, key: string): Promise<ForUse> {
+  const t = await migratedTarget(deps, t0);
+  if (t.pinned || t.build.replica === undefined) return t;
+  const members = replicaSet(t.doc, t.build);
+  if (members.length < 2) return t;
+  const facts = await readinessFacts(deps);
+  const kept = keptActive(t.doc);
+  const ready = new Map(
+    members.map((m) => [
+      m.buildId,
+      readinessOf(m, facts.nowS, facts.placement, facts.attached, kept.has(m.buildId)),
+    ]),
+  );
+  const c = chooseReplica(
+    members,
+    t.build,
+    key,
+    (m) => replicaRefusal(deps, m, ready.get(m.buildId)!, facts),
+    (m) => ready.get(m.buildId) === 'active',
+  );
+  return { ...t, worker: c.worker, buildId: c.buildId, build: c, facts };
+}
+
+/**
+ * A create that names a build whose worker a done migration moved (plan 5, Task 8 review S1): a
+ * bare `default` whose tag still names the imported build before the flip, a folded per-host
+ * template such as `default-w2`, or `id@<that build>`. Its old worker no longer serves, so the
+ * create goes to the migration's target instead, unpinned, and from there to the member of its
+ * replica set the choice picks (the template the target's, so a folded create reads `default`).
+ * `t` itself when no done migration moved its build; `409 template_unavailable` when its target is
+ * no longer registered (re-review F4), since the old worker does not serve either.
+ */
+async function migratedTarget(deps: CpDeps, t: ForUse): Promise<ForUse> {
+  const m = deps.migrations?.doneFrom(t.buildId);
+  if (!m) return t;
+  const doc = m.to.template === t.doc.id ? t.doc : await catalog(deps).get(m.to.template);
+  const b = doc?.builds.find((x) => x.buildId === m.to.buildId && x.status === 'registered');
+  // Its target gone (retired, rejected), the old worker does not serve either (re-review F4).
+  if (!doc || !b?.worker)
+    throw new CpError(
+      'template_unavailable',
+      `template '${t.doc.id}' build ${t.buildId}'s worker was migrated to ${m.to.template}'s build ${m.to.buildId}, which is no longer registered: undo the migration, or name another build`,
+      undefined,
+      { readiness: 'unavailable' },
+    );
+  return { id: doc.id, worker: b.worker, buildId: b.buildId, doc, build: b };
+}
+
+/**
+ * Whether, and how, a create on member `b` would be refused now, or soon, while another member may
+ * serve (plan 5, D6): 0 when not; else a rank, the more waitable the lower, which picks the member
+ * that answers when every member is refused (review S2: a client waits out a drain's move, and may
+ * give up on a 409):
+ * 1. its pin (its owner, else its builder) is draining, and nothing else refuses it: a held build
+ *    there keeps running and serving, so a create there is answered as a single build's;
+ * 2. the failover sweep's `drain` state (orphanRefusal's 503 draining), with failover on;
+ * 3. its `wait` state, or, with none yet, its ownership record's `orphanAt` (a restart's first
+ *    ticks, before the sweep has set a state: review S1), with failover on;
+ * 4. its `stuck` state, with failover on; or its pin not heard within HOST_SILENT_S (lost, though
+ *    its worker may still be listed; after a restart, a host not reported yet), and nothing else
+ *    refuses it: that host may be dead, so it never answers before a drain's move;
+ * 5. it reads `unavailable`: its worker won't start (goneOf's template_unavailable), its pin does
+ *    not hold it, or no room is left for it (template_not_active with no start coming).
+ * An open migration's target (draining, moved or undoing: not done) ranks 2, with a drain (plan 5
+ * Task 8, ruling N1): a create on it answers 503 migrating.
+ */
+function replicaRefusal(
+  deps: CpDeps,
+  b: TemplateBuild,
+  readiness: string,
+  facts: ReadinessFacts,
+): number {
+  // An open migration's target (plan 5 N1): its worker is taking an old worker's keys (or giving
+  // them back), and a create on it answers 503 migrating, as a drain's would: ranked with a drain.
+  if (deps.migrations?.isTarget(b.buildId) === true) return 2;
+  const failover = deps.config.failover === true;
+  const state = failover ? deps.failover?.state(b.buildId) : undefined;
+  if (state?.kind === 'drain') return 2;
+  if (state?.kind === 'wait') return 3;
+  if (state?.kind === 'stuck') return 4;
+  if (failover && facts.owners?.get(b.buildId)?.orphanAt !== undefined) return 3;
+  if (readiness === 'unavailable') return 5;
+  const pin = facts.pins?.get(b.buildId);
+  if (pin !== undefined) {
+    const host = facts.hosts.find((h) => h.id === pin);
+    if (!host || facts.nowS - (host.at ?? 0) > HOST_SILENT_S) return 4;
+    if (host.draining === true) return 1;
+  }
+  return 0;
 }
 
 /**
@@ -1214,9 +1368,6 @@ async function refuseInMaintenance(deps: CpDeps, what: string): Promise<void> {
     MAINTENANCE_RETRY_S,
   );
 }
-
-/** `b-` and the same 26 random hex characters a sandbox id takes (sandboxId: a UUID's fixed nibbles dropped). */
-const buildHandle = (raw: string): string => `b-${sandboxId(raw).slice('sbx-'.length)}`;
 
 /**
  * The quota counters for one subject (§6.2). `templates`: the templates it owns with a build
@@ -1302,6 +1453,18 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
   const p = requireEnrolled(ctx, deps);
   const { cat } = writable(deps);
   const b = asRecord(ctx.body);
+  // A replica set (host failover plan 5, D2) is an admin's: anyone else is refused before the body
+  // is judged further.
+  if (b.replicas !== undefined && !isAdmin(p))
+    throw new CpError('forbidden', 'replicas are made by an admin');
+  const replicas = b.replicas === undefined ? undefined : replicasAsk(deps, b.replicas);
+  // Without worker tokens a store build's worker is installed and named by its host from its image
+  // digest, so N replicas of one image would be one worker: refused, as the deployment is set.
+  if (replicas && deps.config.workerTokens !== true)
+    throw new CpError(
+      'invalid_request',
+      'replicas need worker tokens (SH_WORKER_TOKENS=1): without them the replicas of one image would share one worker',
+    );
   const id = existing ? (ctx.params.id ?? '') : typeof b.id === 'string' ? b.id.toLowerCase() : '';
   const spec = asRecord(b.spec);
   let gateRecordBytes: Buffer | undefined;
@@ -1323,7 +1486,7 @@ async function createBuild(ctx: RequestCtx, deps: CpDeps, existing: boolean) {
   const admit = async () => {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha);
+        return await admitBuild(deps, existing, p, b, id, spec, gateRecordBytes, gateSha, replicas);
       } catch (err) {
         if (err !== GATE_MOVED) throw err;
         if (attempt >= 3)
@@ -1347,6 +1510,7 @@ async function admitBuild(
   spec: Record<string, unknown>,
   gateRecordBytes: Buffer | undefined,
   gateSha: string | undefined,
+  replicas: ReplicasAsk | undefined,
 ) {
   const { cat, policy, prov } = writable(deps);
   const { policy: pol, record: policyRecord } = await policy.current();
@@ -1400,6 +1564,9 @@ async function admitBuild(
       'no_build_host',
       'this deployment has no host that builds templates, so a new template could never be built; ask your operator to add a template host',
     );
+  // Replicas are the deployment's own builds: of a built-in or system-wide template, never a
+  // personal one (a new id would be one). Judged again inside the write.
+  if (replicas && !replicable(stored)) throw notReplicable();
   // Self-attestation: the subject a self-attested record counts for is the template's owner (the
   // gate record's `scope` and X1.self.scope's key alike). An admin adding a build to another
   // subject's template attests for that owner; an imported template (owner null) has none, so a
@@ -1509,10 +1676,14 @@ async function admitBuild(
       'a self-attested template is private until an admin trusts its gate record (trustedGateRecords)',
     );
   const now = seconds(deps);
-  const handle = buildHandle(deps.newId());
   const built = normalizeSpec(asked);
   const want = reuseKey(image, built, result.profile, result.gateRecordSha256);
-  let reused: TemplateBuild | undefined;
+  // One slot per index asked; a create without replicas is one slot with no index.
+  const indexes: (number | undefined)[] = replicas
+    ? Array.from({ length: replicas.n }, (_, k) => k)
+    : [undefined];
+  // What the create answers, per slot in index order: the build reused, or the one queued.
+  let answered: { k: number | undefined; build: TemplateBuild; reused: boolean }[] = [];
   // The quota is the template's owner's: an admin adding a build to another's template uses the
   // owner's buildsQueued, not its own. The owner's lock is held around the check and the write
   // (quotaLock); a new id another subject takes meanwhile is refused inside, before any quota is
@@ -1557,22 +1728,34 @@ async function admitBuild(
               'self_attested',
               `template '${id}' changed owner during the create; send it again`,
             );
+          if (replicas && !replicable(cur)) throw notReplicable();
+          answered = [];
           // §3.2: the same inputs are the same build. One registered, or still on its way there,
           // is answered instead of a second build (two creates would otherwise queue two builds
           // that register under one manifest hash). A registered one counts only while a host
-          // holds its snapshot (stillHeld).
+          // holds its snapshot (stillHeld). A replica's index is part of its inputs (plan 5, D2):
+          // each index is reused or queued on its own, and never as a build without one.
           const pins = await pinsOf(deps, cur ? [cur] : []);
-          reused = cur?.builds.find(
-            (x) => REUSABLE.has(x.status) && buildReuseKey(x) === want && stillHeld(deps, x, pins),
-          );
-          if (reused) return cur!;
-          // The registered build of the same inputs that was skipped because no fresh host holds
-          // its snapshot: this build rebuilds it, and only such a rebuild may supersede it at
-          // registration (host-handlers.ts, rule T.unique).
-          const rebuilds = cur?.builds.find(
-            (x) =>
-              x.status === 'registered' && buildReuseKey(x) === want && !stillHeld(deps, x, pins),
-          );
+          const missing: { k: number | undefined; rebuilds: TemplateBuild | undefined }[] = [];
+          for (const k of indexes) {
+            const key = replicaKey(want, k);
+            const hit = cur?.builds.find(
+              (x) => REUSABLE.has(x.status) && buildReuseKey(x) === key && stillHeld(deps, x, pins),
+            );
+            if (hit) {
+              answered.push({ k, build: hit, reused: true });
+              continue;
+            }
+            // The registered build of the same inputs that was skipped because no fresh host holds
+            // its snapshot: this build rebuilds it, and only such a rebuild may supersede it at
+            // registration (host-handlers.ts, rule T.unique).
+            const rebuilds = cur?.builds.find(
+              (x) =>
+                x.status === 'registered' && buildReuseKey(x) === key && !stillHeld(deps, x, pins),
+            );
+            missing.push({ k, rebuilds });
+          }
+          if (missing.length === 0) return cur!;
           const u = await usage(cat, charged);
           // A template takes a slot when it holds none yet: a new id, or one whose builds all
           // failed, were cancelled or were retired (usage does not count it). Checking only new
@@ -1597,7 +1780,7 @@ async function admitBuild(
               { quota: 'owned' },
             );
           }
-          if (u.buildsQueued >= quota.buildsQueued) {
+          if (u.buildsQueued + missing.length > quota.buildsQueued) {
             throw new CpError(
               'quota_exceeded',
               `at most ${quota.buildsQueued} builds queued per subject`,
@@ -1605,68 +1788,94 @@ async function admitBuild(
               { quota: 'buildsQueued' },
             );
           }
+          // A new replica's handle names a worker no build of the template has, and a new build's
+          // none a replica has (plan 5, D2), so no replica shares a worker and each is its own
+          // crash and drain unit. Drawn before anything is written: running out of draws writes
+          // nothing.
+          const taken = templateWorkers(id, cur, replicas === undefined);
+          const handles = missing.map(() => workerOwnHandle(() => deps.newId(), id, taken));
+          const claimHosts = replicas
+            ? replicaHosts(
+                deps,
+                cur,
+                replicas,
+                missing.map((m) => m.k!),
+                pins,
+              )
+            : undefined;
           if (gateRecordBytes) await prov.putBlob(gateRecordBytes);
-          const created = await prov.append({
-            stream,
-            kind: 'create',
-            subject: p.sub,
-            body: {
-              image,
-              // A round trip through JSON: what the client sent, as the wire carries it (no
-              // undefined), with the guest size under the key the build reads (normalizeSpec).
-              spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
-              profile: result.profile,
-              handle,
-              ...(result.gateRecordSha256 ? { gate_record_sha256: result.gateRecordSha256 } : {}),
-            },
-          });
-          if (result.gateRecordSha256) {
-            await prov.append({
+          const queued: TemplateBuild[] = [];
+          for (const [i, { k, rebuilds }] of missing.entries()) {
+            const handle = handles[i]!;
+            const created = await prov.append({
               stream,
-              kind: 'gate',
+              kind: 'create',
               subject: p.sub,
               body: {
-                record_sha256: result.gateRecordSha256,
-                // `trusted`: in trustedGateRecords. `self` (self-attestation): trusted only for the
-                // template owner's templates, on a selfAttest profile, which `scope` names (the
-                // submitter, or the owner an admin added the build for). `client`: any other (a profile
-                // that does not require X1). The policy record in force names what the trust was at
-                // create, after any later change.
-                source:
-                  result.gateTrust === 'trusted'
-                    ? 'trusted'
-                    : selfAttestedCreate
-                      ? 'self'
-                      : 'client',
-                ...(selfAttestedCreate ? { scope: attester } : {}),
-                policy: policyRecord,
+                image,
+                // A round trip through JSON: what the client sent, as the wire carries it (no
+                // undefined), with the guest size under the key the build reads (normalizeSpec).
+                spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
+                profile: result.profile,
+                handle,
+                ...(k !== undefined ? { replica: k } : {}),
+                ...(result.gateRecordSha256 ? { gate_record_sha256: result.gateRecordSha256 } : {}),
               },
             });
+            if (result.gateRecordSha256) {
+              await prov.append({
+                stream,
+                kind: 'gate',
+                subject: p.sub,
+                body: {
+                  record_sha256: result.gateRecordSha256,
+                  // `trusted`: in trustedGateRecords. `self` (self-attestation): trusted only for the
+                  // template owner's templates, on a selfAttest profile, which `scope` names (the
+                  // submitter, or the owner an admin added the build for). `client`: any other (a profile
+                  // that does not require X1). The policy record in force names what the trust was at
+                  // create, after any later change.
+                  source:
+                    result.gateTrust === 'trusted'
+                      ? 'trusted'
+                      : selfAttestedCreate
+                        ? 'self'
+                        : 'client',
+                  ...(selfAttestedCreate ? { scope: attester } : {}),
+                  policy: policyRecord,
+                },
+              });
+            }
+            await prov.append({ stream, kind: 'check', subject: 'policy', body: checkBody });
+            const claimHost = k !== undefined ? claimHosts?.get(k) : undefined;
+            const build: TemplateBuild = {
+              buildId: handle,
+              handle,
+              status: 'queued',
+              profile: result.profile,
+              worker: '',
+              spec: buildSpec(built),
+              createdAt: now,
+              queuedAtMs: deps.now(),
+              provenance: created.digest,
+              request: {
+                image,
+                spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
+                ...(result.gateRecordSha256 ? { gateRecordSha256: result.gateRecordSha256 } : {}),
+              },
+              ...(selfAttestedCreate ? { selfAttested: true } : {}),
+              // On a selfAttest profile, the record's trust is the policy's at each read, not at create.
+              ...(result.gateRecordSha256 && pol.profiles[result.profile]?.selfAttest === true
+                ? { selfAttestProfile: true }
+                : {}),
+              ...(result.gateFloor ? { gateFloor: result.gateFloor } : {}),
+              ...(rebuilds ? { rebuildOf: rebuilds.handle ?? rebuilds.buildId } : {}),
+              ...(k !== undefined ? { replica: k } : {}),
+              ...(claimHost !== undefined ? { claimHost } : {}),
+            };
+            queued.push(build);
+            answered.push({ k, build, reused: false });
           }
-          await prov.append({ stream, kind: 'check', subject: 'policy', body: checkBody });
-          const build: TemplateBuild = {
-            buildId: handle,
-            handle,
-            status: 'queued',
-            profile: result.profile,
-            worker: '',
-            spec: buildSpec(built),
-            createdAt: now,
-            queuedAtMs: deps.now(),
-            provenance: created.digest,
-            request: {
-              image,
-              spec: JSON.parse(JSON.stringify(built)) as Record<string, unknown>,
-              ...(result.gateRecordSha256 ? { gateRecordSha256: result.gateRecordSha256 } : {}),
-            },
-            ...(selfAttestedCreate ? { selfAttested: true } : {}),
-            // On a selfAttest profile, the record's trust is the policy's at each read, not at create.
-            ...(result.gateRecordSha256 && pol.profiles[result.profile]?.selfAttest === true
-              ? { selfAttestProfile: true }
-              : {}),
-            ...(result.gateFloor ? { gateFloor: result.gateFloor } : {}),
-            ...(rebuilds ? { rebuildOf: rebuilds.handle ?? rebuilds.buildId } : {}),
-          };
+          answered.sort((x, y) => (x.k ?? 0) - (y.k ?? 0));
           const base: TemplateDoc = cur ?? {
             schema: TEMPLATE_DOC_SCHEMA,
             id,
@@ -1679,7 +1888,7 @@ async function admitBuild(
             builds: [],
             createdAt: now,
           };
-          return { ...base, builds: [build, ...base.builds] };
+          return { ...base, builds: [...queued, ...base.builds] };
         }),
       );
     } catch (err) {
@@ -1692,36 +1901,142 @@ async function admitBuild(
       await gate(gateOwner, stored);
     }
   }
-  if (reused) {
-    await auditBestEffort(deps, 'template_build_reused', id, {
+  for (const a of answered)
+    await auditBestEffort(deps, a.reused ? 'template_build_reused' : 'template_build_queued', id, {
       subject: p.sub,
-      decision: 'template_build_reused',
+      decision: a.reused ? 'template_build_reused' : 'template_build_queued',
     });
-    const done = reused.status === 'registered';
+  const entries = answered.map(({ k, build: x, reused }) => {
+    const done = x.status === 'registered';
     return {
-      status: done ? 200 : 202,
-      body: {
-        templateId: doc.id,
-        buildId: done ? reused.buildId : null,
-        build: `/v1/templates/${doc.id}/builds/${done ? reused.buildId : (reused.handle ?? reused.buildId)}`,
-        status: reused.status,
-        reused: true,
-      },
+      ...(k !== undefined ? { replica: k, handle: x.handle ?? x.buildId } : {}),
+      buildId: done ? x.buildId : null,
+      build: `/v1/templates/${doc.id}/builds/${done ? x.buildId : (x.handle ?? x.buildId)}`,
+      status: x.status,
+      ...(reused ? { reused: true } : {}),
     };
-  }
-  await auditBestEffort(deps, 'template_build_queued', id, {
-    subject: p.sub,
-    decision: 'template_build_queued',
   });
-  return {
-    status: 202,
-    body: {
-      templateId: doc.id,
-      buildId: null,
-      build: `/v1/templates/${doc.id}/builds/${handle}`,
-      status: 'queued',
-    },
-  };
+  const status = answered.every((a) => a.reused && a.build.status === 'registered') ? 200 : 202;
+  if (!replicas) return { status, body: { templateId: doc.id, ...entries[0]! } };
+  // A replica set's answer: every replica, in index order; the top-level fields are replica 0's.
+  const { replica: _r, handle: _h, ...first } = entries[0]!;
+  return { status, body: { templateId: doc.id, ...first, replicas: entries } };
+}
+
+/** A replica set's size bound (plan 5, D2). */
+export const REPLICAS_MAX = 8;
+export { REPLICA_HANDLE_TRIES };
+
+/** A create's `replicas` (plan 5, D2): N builds of the inputs, optionally one host to build each on. */
+export interface ReplicasAsk {
+  n: number;
+  hosts?: string[];
+}
+
+/** `replicas` as the body sent it: `n` 1 to REPLICAS_MAX; `hosts` n distinct configured template hosts. */
+function replicasAsk(deps: CpDeps, v: unknown): ReplicasAsk {
+  if (typeof v !== 'object' || v === null || Array.isArray(v))
+    throw new CpError('invalid_request', 'replicas must be an object {n, hosts?}');
+  const r = v as Record<string, unknown>;
+  const n = r.n;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > REPLICAS_MAX)
+    throw new CpError(
+      'invalid_request',
+      `replicas.n must be a whole number from 1 to ${REPLICAS_MAX}`,
+    );
+  if (r.hosts === undefined) return { n };
+  const configured = new Set((deps.config.templateHosts ?? []).map((h) => h.id));
+  const hosts = r.hosts;
+  if (
+    !Array.isArray(hosts) ||
+    hosts.length !== n ||
+    hosts.some((h) => typeof h !== 'string' || !configured.has(h)) ||
+    new Set(hosts).size !== n
+  )
+    throw new CpError(
+      'invalid_request',
+      `replicas.hosts must name ${n} distinct template hosts of this deployment, one per replica`,
+    );
+  // A build host must be one that can build a replica (controller ruling, plan 5 Task 2): heard by
+  // this process installing workers itself, so it names the snapshot by the handle, on the shared
+  // filesystem. Heard at any time: one silent since is the claim's to hand over (D3), as limits
+  // that change after the create are.
+  for (const h of hosts as string[]) {
+    const lim = deps.hosts?.get(h)?.limits;
+    if (lim?.agentInstall !== true || lim.shared !== true)
+      throw new CpError(
+        'invalid_request',
+        `replicas.hosts: host ${h} has not been heard installing workers itself (limits.agentInstall) on the shared filesystem (limits.shared)`,
+      );
+  }
+  return { n, hosts: hosts as string[] };
+}
+
+/** A template replicas may be made for: built-in (no owner) or system-wide (plan 5, D2). */
+const replicable = (d: TemplateDoc | null | undefined): boolean =>
+  !!d && (d.owner === null || d.systemWide === true);
+
+const notReplicable = () =>
+  new CpError('invalid_request', 'replicas are for a built-in or system-wide template');
+
+/**
+ * The host each missing replica index is to be built on (plan 5, D2): the asked `hosts[k]`; else
+ * the configured template hosts heard within HOST_SILENT_S that install workers themselves (`agentInstall`) and mount
+ * the shared filesystem, fewest builds of the template first (a registered build where it is
+ * pinned, one on its way where it is to be built), then by id, repeated in that order when fewer
+ * than the indexes. None qualifying: no build host, and the claim's own rule decides (Task 2).
+ */
+function replicaHosts(
+  deps: CpDeps,
+  cur: TemplateDoc | null | undefined,
+  ask: ReplicasAsk,
+  ks: number[],
+  pins: ReadonlyMap<string, string>,
+): Map<number, string> {
+  const out = new Map<number, string>();
+  if (ask.hosts) {
+    for (const k of ks) out.set(k, ask.hosts[k]!);
+    return out;
+  }
+  const owns = new Map<string, number>();
+  for (const x of cur?.builds ?? []) {
+    const host =
+      x.status === 'registered'
+        ? pins.get(x.buildId)
+        : REUSABLE.has(x.status)
+          ? (x.claim?.host ?? x.claimHost)
+          : undefined;
+    if (host !== undefined) owns.set(host, (owns.get(host) ?? 0) + 1);
+  }
+  const configured = new Set((deps.config.templateHosts ?? []).map((h) => h.id));
+  // Fresh as the claim judges a replica's host (D3): heard within HOST_SILENT_S.
+  const nowS = seconds(deps);
+  const order = (deps.hosts?.all() ?? [])
+    .filter(
+      ([h, st]) =>
+        nowS - st.at <= HOST_SILENT_S &&
+        configured.has(h) &&
+        st.limits.agentInstall &&
+        st.limits.shared === true,
+    )
+    .map(([h]) => h)
+    .sort((a, b) => (owns.get(a) ?? 0) - (owns.get(b) ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
+  if (order.length === 0) return out;
+  ks.forEach((k, i) => out.set(k, order[i % order.length]!));
+  return out;
+}
+
+/**
+ * The registered builds of `b`'s replica set in `doc`, by replica index (plan 5, D2): the builds
+ * with a replica index whose inputs, the index aside, are `b`'s. [b] for a build with no index.
+ */
+export function replicaSet(doc: TemplateDoc, b: TemplateBuild): TemplateBuild[] {
+  if (b.replica === undefined) return [b];
+  const inputs = inputsKey(b);
+  if (inputs === undefined) return [b];
+  return doc.builds
+    .filter((x) => x.status === 'registered' && x.replica !== undefined && inputsKey(x) === inputs)
+    .sort((x, y) => x.replica! - y.replica!);
 }
 
 /** The statuses a build is reused from: registered, or on its way there (§3.2). */
@@ -1732,25 +2047,6 @@ const REUSABLE = new Set<TemplateBuild['status']>([
   'built',
   'registered',
 ]);
-
-/**
- * What makes two creates the same build (§3.2): the image, the spec as sent, the profile and the
- * gate record's sha256. The builder (Moca commit, kernel) is the host's, unknown at create, so it
- * is not part of it: one deployment's hosts build with one builder.
- */
-function reuseKey(
-  image: string,
-  spec: Record<string, unknown>,
-  profile: string,
-  gateRecordSha256: string | undefined,
-): string {
-  return canonicalJson({
-    image,
-    spec: JSON.parse(JSON.stringify(spec)),
-    profile,
-    gate: gateRecordSha256 ?? null,
-  });
-}
 
 /**
  * Whether a registered build's snapshot still exists somewhere (lifecycle spec §4, Reuse): on a
@@ -1771,12 +2067,6 @@ function stillHeld(deps: CpDeps, x: TemplateBuild, pins: ReadonlyMap<string, str
   // hold nothing of it say it is gone.
   if (freshHosts(deps).length === 0) return true;
   return heldFresh(deps, x.buildId, pins.get(x.buildId));
-}
-
-/** A stored build's reuse key; none for an imported build (it has no request). */
-function buildReuseKey(x: TemplateBuild): string | undefined {
-  if (!x.request) return undefined;
-  return reuseKey(x.request.image, x.request.spec, x.profile, x.request.gateRecordSha256);
 }
 
 /** What a build keeps of its spec: the fields a client reads back (§4). */
@@ -1964,6 +2254,13 @@ async function activate(ctx: RequestCtx, deps: CpDeps) {
       { readiness: 'unavailable' },
     );
   }
+  // Its worker being migrated (plan 5 D8): 503 migrating first, an imported build's included.
+  const migrating = migrationRefusal(deps, {
+    template: d0.id,
+    worker: target.worker,
+    buildId: target.buildId,
+  });
+  if (migrating) throw migrating;
   if (!hostManaged(target)) throw deploymentRun(d0.id);
   // A build orphaned on a lost host takes no lease: it would point placement at the lost pin
   // (orphanRefusal, host failover §6.4). Not a hot path: the record is read whatever presence says.
@@ -2003,7 +2300,7 @@ const deploymentRun = (id: string) =>
  * Process-local, as the activation lock is.
  */
 const TEMPLATE_USE_LOCKS = new WeakMap<TemplateCatalog, SubjectQueue>();
-function templateUseLock(cat: TemplateCatalog): SubjectQueue {
+export function templateUseLock(cat: TemplateCatalog): SubjectQueue {
   let q = TEMPLATE_USE_LOCKS.get(cat);
   if (!q) TEMPLATE_USE_LOCKS.set(cat, (q = new SubjectQueue()));
   return q;
@@ -2244,15 +2541,19 @@ async function takeLeaseLocked(
   if (!queued && (why === 'no_slot' || why === 'memory' || displaces)) {
     // Retry-After: the soonest a slot (or the memory) on one of this build's holders can free, that
     // is the soonest another build placed on one of them loses its last live lease. Other hosts'
-    // builds, and other subjects' leases on a build that stays leased, free nothing here. 60 s when
-    // no leased build holds those slots (draining workers, whose end no lease tells).
+    // builds, other subjects' leases on a build that stays leased, and a build kept active (plan 5
+    // D5: no lease ends it) free nothing here. 60 s when no leased build holds those slots
+    // (draining workers, whose end no lease tells, and kept builds).
     // Held as placement judges it: by the build's pin, when it has one (heldBy).
     const holders = new Set(
       heldBy(hosts, target.buildId, pins.get(target.buildId)).map((h) => h.id),
     );
     const free = Math.min(
       ...trial
-        .flatMap((d) => d.builds)
+        .flatMap((d) => {
+          const kept = keptActive(d);
+          return d.builds.filter((x) => !kept.has(x.buildId));
+        })
         .filter((x) => x.buildId !== target.buildId && holders.has(pl.placed.get(x.buildId) ?? ''))
         .map((x) => Math.max(...liveLeases(x, nowS).map((l) => l.until)) - nowS),
     );
@@ -2265,7 +2566,7 @@ async function takeLeaseLocked(
         ? 'no host holding this build has the memory for its worker now (memory-aware placement)'
         : zero
           ? 'every host holding this build has an active limit of 0 (SBX_ACTIVE_LIMIT unset in its host-agent.env), so it runs no template worker: an operator sets it'
-          : 'every host holding this build is at its active limit with leased builds',
+          : 'every host holding this build is at its active limit with leased builds or builds kept active',
       undefined,
       why === 'memory'
         ? { readiness: 'unavailable', reason: 'memory' }
@@ -2396,11 +2697,54 @@ async function buildsInUse(
   if (typeof deps.index?.hasActiveSessionOnBuild === 'function') {
     for (const x of builds) {
       if (out.has(x.buildId) || !x.buildId) continue;
+      // An `imported:` pin selects no worker (exchange.ts sends only a manifest-hash build id), so
+      // once that build's worker is migrated (done and acknowledged) a session still pinned to it
+      // (one whose key the migration did not move) holds nothing there (plan 5 Task 12 review S2).
+      if (x.buildId.startsWith('imported:') && migratedAway(deps, x.buildId)) continue;
       if (await deps.index.hasActiveSessionOnBuild(x.buildId))
         out.set(x.buildId, 'is pinned by an active session');
     }
   }
   return out;
+}
+
+/** Whether a declared build's worker was migrated away: a migration from it is done and acked. */
+const migratedAway = (deps: CpDeps, buildId: string): boolean =>
+  (deps.migrations?.all() ?? []).some(
+    (m) => m.from.buildId === buildId && m.state === 'done' && m.acked === m.attempt,
+  );
+
+/**
+ * Refuses (`409 build_in_use`) to end a build a declared worker's migration still works on (host
+ * failover plan 5, Task 12; D9 step 7 is the point of no return, D10): its old build until the
+ * migration is `done` and the agent acknowledged it (an undo is possible until then, and the agent
+ * may still be rolling its files forward), reason `migration_open`; or that has a failed or undone
+ * migration, whose sandboxes are back on the old worker, reason `migration_not_done`; and a target
+ * while a migration into it (or its undo) is open or awaits its acknowledgement, `migration_open`.
+ */
+function migrationHold(deps: CpDeps, b: TemplateBuild): void {
+  for (const m of deps.migrations?.all() ?? []) {
+    const unacked = (m.state === 'done' || m.state === 'undone') && m.acked !== m.attempt;
+    if (m.from.buildId === b.buildId) {
+      if (m.state === 'done' && !unacked) continue;
+      const open = isOpen(m) || unacked;
+      throw new CpError(
+        'build_in_use',
+        open
+          ? `build ${b.buildId}'s worker ${m.worker} is being migrated (${m.state}${unacked ? ', not yet acknowledged by its host' : ''}): finish it, then retire`
+          : `build ${b.buildId}'s worker ${m.worker}'s migration is ${m.state}: migrate it again (POST /v1/admin/migrations), then retire`,
+        undefined,
+        { reason: open ? 'migration_open' : 'migration_not_done' },
+      );
+    }
+    if (m.to.buildId === b.buildId && (isOpen(m) || unacked))
+      throw new CpError(
+        'build_in_use',
+        `build ${b.buildId} is the target of ${m.worker}'s migration (${m.state}): finish it, then retire`,
+        undefined,
+        { reason: 'migration_open' },
+      );
+  }
 }
 
 /** One build a retire answered for (openapi RetiredBuild). */
@@ -2509,6 +2853,10 @@ async function retireBuilds(
             'invalid_request',
             'only a registered build is rejected after the fact',
           );
+        // A build a migration still works on (plan 5 Task 12): read from memory here, under the
+        // template's use lock, which a migration's start and undo take for their own check of the
+        // old build (migration-handlers.ts oldBuildLive), so neither lands between this and the write.
+        for (const x of targets) if (!ended(x)) migrationHold(deps, x);
         const busy = targets.find((x) => !ended(x) && inUse.has(x.buildId));
         if (busy)
           throw new CpError(
@@ -2537,17 +2885,22 @@ async function retireBuilds(
         // #909: a retire or a reject that ends the build `default` names moves `default` to the
         // newest registered build left (builds are newest first; createdAt orders them, the list
         // order breaks a tie), so a bare id keeps resolving. Newest registered, not newest active:
-        // active is per request (leases), so `default` would flap with it.
+        // active is per request (leases), so `default` would flap with it. A replica's tag moves to
+        // a member of its own set left, when one is (plan 5, D5): the newest build may be a staged
+        // set's, and naming it would supersede the set the tag named (keptActive).
         let tags = cur.tags;
         let tagsMeta = cur.tagsMeta;
         const def = Object.hasOwn(cur.tags, 'default') ? cur.tags.default : undefined;
-        if (def !== undefined && done.some((x) => x.buildId === def)) {
-          const next = cur.builds
-            .filter((x) => x.status === 'registered' && !done.includes(x) && x.buildId !== def)
-            .reduce<TemplateBuild | undefined>(
-              (a, x) => (a && a.createdAt >= x.createdAt ? a : x),
-              undefined,
-            );
+        const defBuild = done.find((x) => x.buildId === def);
+        if (def !== undefined && defBuild) {
+          const left = cur.builds.filter(
+            (x) => x.status === 'registered' && !done.includes(x) && x.buildId !== def,
+          );
+          const setOf = defBuild.replica === undefined ? undefined : inputsKey(defBuild);
+          const sameSet = left.filter((x) => x.replica !== undefined && inputsKey(x) === setOf);
+          const next = (setOf !== undefined && sameSet.length > 0 ? sameSet : left).reduce<
+            TemplateBuild | undefined
+          >((a, x) => (a && a.createdAt >= x.createdAt ? a : x), undefined);
           if (next) {
             const [rec] = await appendRecords(prov, [
               {
@@ -2774,7 +3127,13 @@ async function refuseWorkerGone(
 ): Promise<void> {
   const { doc, build } = t;
   const facts = await readinessFacts(deps);
-  const readiness = readinessOf(build, facts.nowS, facts.placement, facts.attached);
+  const readiness = readinessOf(
+    build,
+    facts.nowS,
+    facts.placement,
+    facts.attached,
+    keptActive(doc).has(build.buildId),
+  );
   const gone = goneOf(build, readiness, facts.placement, facts.nowS);
   if (gone) throw workerGone(doc.id, build.buildId, gone, nowS);
 }
@@ -2948,6 +3307,30 @@ function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs
 }
 
 /**
+ * `503 host_unavailable` with `migrating: true` (plan 5 D8, D10), or null: a sandbox record (`wsk`
+ * given) on a worker being migrated, or on the target an undo drains; a build (a create,
+ * an activation) whose worker is being migrated, or an open migration's target. From the migrations
+ * store's memory alone (refusalFor): no Redis read, so it answers before any outage would, and
+ * whatever SH_FAILOVER says (a migration needs worker tokens, not failover). Due by `until`, its
+ * since + grace + MIGRATE_CLOSE_S, Retry-After MIGRATE_RETRY_S; past it, also `stuck:
+ * migration_overdue` and the stuck builds' Retry-After, as drainRefusal does.
+ */
+export function migrationRefusal(
+  deps: CpDeps,
+  x: { template: string; worker: string; wsk?: string; buildId?: string },
+): CpError | null {
+  const m = deps.migrations?.refusalFor(x);
+  if (!m) return null;
+  const head =
+    m.state === 'undoing'
+      ? `template '${x.template}': worker ${m.to.worker} is draining to move ${m.worker}'s workspaces back`
+      : x.worker === m.worker
+        ? `template '${x.template}': its worker ${m.worker} is being migrated to ${m.to.template}'s build ${m.to.buildId}`
+        : `template '${x.template}' build ${m.to.buildId} is taking over ${m.worker}'s sandboxes`;
+  return migratingError(m, head, seconds(deps));
+}
+
+/**
  * The token mint's wait for a worker expected back (self-serve templates §7.4): on a sandbox whose
  * build is host-managed and whose worker is not attached, or is asked to make room for a
  * system-wide build (unattachedBuild), and which
@@ -2959,6 +3342,7 @@ function drainRefusal(deps: CpDeps, templateId: string, buildId: string, untilMs
  * the wait (no renewal, no record). A build no fresh host holds (`not_held`, right after a build,
  * until the next inventory lists the snapshot) is a wait too, with no lease taken: none could be
  * placed yet. Presence unreadable: unattachedBuild returns null, and the mint goes on as today.
+ * A kept-active build (plan 5, D5) is a wait with no lease taken: it is wanted with none.
  */
 async function waitForWorker(
   deps: CpDeps,
@@ -2967,7 +3351,10 @@ async function waitForWorker(
   nowS: number,
 ): Promise<void> {
   let facts = await readinessFacts(deps);
-  let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  // A kept-active build (plan 5, D5) is wanted with no lease: the mint only waits on its start, as
+  // requireActive's create does, and takes none.
+  const kept = keptActive(t.doc).has(t.build.buildId);
+  let now = readinessOf(t.build, facts.nowS, facts.placement, facts.attached, kept);
   // A worker asked to make room still reads active (it is attached and in `run`) until it
   // detaches: a wait, for the start that follows (unattachedBuild).
   if (t.asked && now === 'active') now = 'activating';
@@ -2980,7 +3367,7 @@ async function waitForWorker(
     facts.placement !== null &&
     heldBy(facts.hosts, t.build.buildId, facts.pins?.get(t.build.buildId)).length === 0;
   let started = false;
-  if (!leased && !notHeld) {
+  if (!leased && !notHeld && !kept) {
     await takeLease(deps, p, t.doc, t.build, undefined, 'first_use');
     // Placed, or kept waiting for room: its start line is read after the lease (§6.5).
     now = 'activating';
@@ -3039,16 +3426,29 @@ function firstUseWait(facts: ReadinessFacts, build: TemplateBuild): number {
 export async function requireActive(
   deps: CpDeps,
   p: TokenClaims,
-  t: { doc: TemplateDoc; build: TemplateBuild },
+  t: { doc: TemplateDoc; build: TemplateBuild; facts?: ReadinessFacts },
   activate: boolean,
   mayActivate = true,
 ): Promise<void> {
+  // A build whose worker is being migrated, or an open migration's target: 503 migrating first,
+  // from memory, before any other gate (an imported build's included) and whatever SH_FAILOVER
+  // says (plan 5 D8).
+  const migrating = migrationRefusal(deps, {
+    template: t.doc.id,
+    worker: t.build.worker,
+    buildId: t.build.buildId,
+  });
+  if (migrating) throw migrating;
   if (hostViewsOf(deps).length === 0 && !deps.config.templateHosts?.length) return;
   // A build imported from SH_SANDBOX_TEMPLATES is the deployment's to run, never a host's: no gate,
   // as on a deployment without host agents.
   if (!hostManaged(t.build)) return;
-  let facts = await readinessFacts(deps);
-  const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached);
+  // The facts a replica set's choice read for this create (chooseForUse), else read here: once.
+  let facts = t.facts ?? (await readinessFacts(deps));
+  // A kept-active build (plan 5, D5) is wanted with no lease: its worker is starting, or waits for
+  // room, whoever asks, so a create only waits on it and takes none (review S4).
+  const kept = keptActive(t.doc).has(t.build.buildId);
+  const readiness = readinessOf(t.build, facts.nowS, facts.placement, facts.attached, kept);
   // A build orphaned while it waits for a takeover: 503 first, before the active shortcut, the
   // lost host's placement failure and the first-use lease (orphanRefusal, host failover §6.4).
   const lost = await orphanRefusal(deps, t.doc.id, t.build.buildId, readiness !== 'active');
@@ -3076,6 +3476,7 @@ export async function requireActive(
     activate &&
     mayActivate &&
     !leased &&
+    !kept &&
     (readiness === 'inactive' || readiness === 'deactivating' || readiness === 'activating')
   ) {
     // Its refusals (no_active_slot, quota_exceeded, template_unavailable) answer as activate's.
@@ -3928,7 +4329,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     const p = requireReader(ctx, deps.config);
     const d = await visibleTemplate(deps, p, ctx.params.id ?? '');
     const live = await readinessFacts(deps);
-    return { status: 200, body: { builds: d.builds.map((b) => buildBody(d, b, live, true)) } };
+    const kept = keptActive(d);
+    return {
+      status: 200,
+      body: { builds: d.builds.map((b) => buildBody(d, b, live, true, kept)) },
+    };
   },
 
   getTemplateBuild: async (ctx, deps) => {
@@ -4170,7 +4575,8 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
         throw new CpError('invalid_request', 'template is required');
       if (b.activate !== undefined && typeof b.activate !== 'boolean')
         throw new CpError('invalid_request', 'activate must be true or false');
-      const template = await resolveForUse(deps, p, b.template);
+      // The reference as named; a replica set's member is chosen below, by the new id (plan 5, D6).
+      const named = await resolveForUse(deps, p, b.template);
       if (b.name !== undefined && (typeof b.name !== 'string' || !NAME_RE.test(b.name))) {
         throw new CpError('invalid_request', `name must match ${NAME_RE}`);
       }
@@ -4256,10 +4662,13 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
       // failure must not release the claim -- a retry with the key would create a second one.
       let stored = false;
       try {
+        // Drawn after the Idempotency-Key claim, so a replay reads nothing more (review N5), and
+        // before the choice, which it keys (plan 5, D6); requireActive reads the choice's facts.
+        const id = sandboxId(deps.newId());
+        const template = await chooseForUse(deps, named, id);
         await requireActive(deps, p, template, activate);
         // The record's clock reads after activation, as it did before the claim moved ahead of it.
         now = seconds(deps);
-        const id = sandboxId(deps.newId());
         // Create does no I/O to the worker: the first Exec creates the workspace, and wsk being the
         // sandbox's own id is what makes a new sandbox always start empty (spec §5.1).
         const rec: SandboxRecord = {
@@ -4488,6 +4897,11 @@ export const SANDBOX_HANDLERS: Record<string, Handler> = {
     if (hintOnly && activity)
       throw new CpError('invalid_request', 'a lease-hint token is never activity');
     requireLive(read, now);
+    // The sandbox's worker is being migrated (plan 5 D8), or its key moved back: 503 migrating,
+    // from memory, before any other check and whatever SH_FAILOVER says. Every mint, activity or
+    // not: a token would name a worker that is stopping, or a workspace that is moving.
+    const migrating = migrationRefusal(deps, read);
+    if (migrating) throw migrating;
     // The sandbox's build when its worker is not attached (null: attached, or not gated).
     const t = await unattachedBuild(deps, read);
     // An activity mint on a build orphaned on a lost host: 503 host_unavailable first, attached by

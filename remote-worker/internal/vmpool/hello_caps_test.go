@@ -79,8 +79,8 @@ func TestHelloCapabilitiesNeverPassOnAReservedNameFromTheManifest(t *testing.T) 
 	if slices.Contains(got, CapabilityLeaseProcessesV1) {
 		t.Fatalf("HelloCapabilities = %v: passed on the manifest's reserved %s without lease-processes-v1", got, CapabilityLeaseProcessesV1)
 	}
-	if !slices.Equal(got, []string{"bash", wexec.ReleaseCapability}) {
-		t.Fatalf("HelloCapabilities = %v, want [bash %s]", got, wexec.ReleaseCapability)
+	if !slices.Equal(got, []string{"bash", CapabilityMovedMarksV1, wexec.ReleaseCapability}) {
+		t.Fatalf("HelloCapabilities = %v, want [bash %s %s]", got, CapabilityMovedMarksV1, wexec.ReleaseCapability)
 	}
 	got = HelloCapabilities(Config{VMM: Firecracker, ManifestFeatures: []string{FeatureLeaseV1, FeatureLeaseProcessesV1}},
 		[]string{CapabilityLeaseProcessesV1, "bash"})
@@ -114,5 +114,23 @@ func TestHelloCapabilitiesAlwaysAdvertiseReleaseOnce(t *testing.T) {
 	}
 	if wexec.ReleaseCapability != "sbx:release-v1" {
 		t.Fatalf("ReleaseCapability = %q: a relay matches the exact string sbx:release-v1", wexec.ReleaseCapability)
+	}
+}
+
+// Plan 5 final review I5: every vmpool worker advertises the moved marks, whatever its VMM,
+// snapshot or manifest, once; the control plane gates an undo on the exact string.
+func TestHelloCapabilitiesAdvertiseMovedMarks(t *testing.T) {
+	for _, cfg := range []Config{
+		{VMM: Firecracker},
+		{VMM: Firecracker, ManifestFeatures: []string{FeatureLeaseV1, FeatureLeaseProcessesV1}},
+		{VMM: CloudHypervisor},
+	} {
+		got := HelloCapabilities(cfg, []string{"bash", CapabilityMovedMarksV1})
+		if n := countOf(got, CapabilityMovedMarksV1); n != 1 {
+			t.Fatalf("HelloCapabilities(%+v) = %v: %s %d times, want once", cfg, got, CapabilityMovedMarksV1, n)
+		}
+	}
+	if CapabilityMovedMarksV1 != "sbx:moved-marks-v1" {
+		t.Fatalf("CapabilityMovedMarksV1 = %q: the control plane matches the exact string sbx:moved-marks-v1", CapabilityMovedMarksV1)
 	}
 }

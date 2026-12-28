@@ -1,6 +1,12 @@
 import { ApiError } from '../api/errors.js';
 import { sanitizeCell, sanitizeRemote } from '../core/sanitize.js';
-import type { SbxFailoverBuild, SbxFailoverHost, SbxHostDrain } from './api.js';
+import type {
+  SbxFailoverBuild,
+  SbxFailoverHost,
+  SbxFailoverMove,
+  SbxFailoverView,
+  SbxHostDrain,
+} from './api.js';
 import { columns, failed, loginMismatch, SBX_EXIT, type SbxCtx } from './commands.js';
 import { DRAIN_HOLD, STUCK } from './unavailable.js';
 
@@ -12,16 +18,16 @@ import { DRAIN_HOLD, STUCK } from './unavailable.js';
  */
 
 /** `2025-09-04T15:33:20Z`: an epoch-seconds time, to the second; `-` for none. */
-const iso = (s: number | null | undefined): string =>
+export const iso = (s: number | null | undefined): string =>
   typeof s === 'number' && Number.isFinite(s) && Math.abs(s) <= 8.64e12
     ? new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
     : '-';
 
-const cell = (v: unknown): string =>
+export const cell = (v: unknown): string =>
   v === null || v === undefined ? '-' : sanitizeCell(String(v)) || '-';
 
 /** A build id as the table shows it: the digest's first 12 characters. */
-const shortId = (id: string): string => {
+export const shortId = (id: string): string => {
   const m = /^(sha256:)([0-9a-f]{12})[0-9a-f]*$/.exec(id);
   return m ? `${m[1]}${m[2]}` : cell(id);
 };
@@ -139,6 +145,7 @@ export async function cmdAdminFailover(c: SbxCtx, host?: string): Promise<number
       c.io.out(
         'relay_unchecked: an idle build that just moved stays held until its next attach (an exec in one of its sandboxes) is epoch-checked by a relay\n',
       );
+    plan5Sections(c, v);
     if (v.malformed.hosts.length > 0)
       c.io.out(`malformed host records: ${v.malformed.hosts.map(cell).join(', ')}\n`);
     return SBX_EXIT.ok;
@@ -147,8 +154,84 @@ export async function cmdAdminFailover(c: SbxCtx, host?: string): Promise<number
   }
 }
 
+/** Why a move request is where it is (plan 5 D7); its `to` is provisional, as a drain's. */
+function moveWhy(m: SbxFailoverMove): string {
+  if (m.state === 'drain') return 'its owner drains: the drain decides it, with its own grace';
+  if (m.state === 'spent') return 'spent: its record moved since; the sweep drops the request';
+  if (m.hold) {
+    const words = DRAIN_HOLD[m.hold] ?? cell(m.hold);
+    return `held: ${words}${m.holdDetail ? ` (${sanitizeCell(m.holdDetail)})` : ''}`;
+  }
+  return m.to ? 'released: its worker drains, then the release moves it' : 'no target now';
+}
+
+/**
+ * The view's plan 5 parts, each only when it has rows (an older control plane sends none): the
+ * replica sets with COLOCATED, the admins' moves (TO provisional), and the migrations.
+ */
+function plan5Sections(c: SbxCtx, v: SbxFailoverView): void {
+  const sets = v.replicaSets ?? [];
+  if (sets.length > 0) {
+    c.io.out('\n');
+    c.io.out(
+      columns(
+        ['REPLICA SET', 'MEMBERS', 'COLOCATED'],
+        sets.map((s) => [
+          cell(s.template),
+          s.members
+            .map((m) => `${cell(m.replica)} ${m.owner ? cell(m.owner) : '(no owner)'}`)
+            .join(', '),
+          s.coLocated ? 'yes' : 'no',
+        ]),
+      ),
+    );
+    if (sets.some((s) => s.coLocated))
+      c.io.out(
+        "a co-located set has two replicas on one host: 'mocactl sbx admin move BUILD --to HOST' restores the spread (nothing does it by itself)\n",
+      );
+  }
+  const moves = v.moves ?? [];
+  if (moves.length > 0) {
+    c.io.out('\n');
+    c.io.out(
+      columns(
+        ['MOVE', 'TEMPLATE', 'OWNER', 'ASKED', 'STATE', 'TO', 'WHY'],
+        moves.map((m) => [
+          shortId(m.buildId),
+          cell(m.template),
+          `${cell(m.host)}@${cell(m.epoch)}`,
+          m.asked ? cell(m.asked) : 'best',
+          cell(m.state),
+          m.to ? `${cell(m.to)} (provisional)` : '-',
+          moveWhy(m),
+        ]),
+      ),
+    );
+  }
+  const migrations = v.migrations ?? [];
+  if (migrations.length > 0) {
+    c.io.out('\n');
+    c.io.out(
+      columns(
+        ['MIGRATION', 'HOST', 'TO', 'STATE', 'ATTEMPT', 'AGE', 'DUE', 'KEYS', 'REASON'],
+        migrations.map((m) => [
+          cell(m.worker),
+          cell(m.host),
+          `${cell(m.to.template)} ${cell(m.to.worker)}`,
+          m.undoEnded ? `${cell(m.state)} (undo ended)` : cell(m.state),
+          cell(m.attempt),
+          `${cell(m.ageS)} s`,
+          m.until == null ? '-' : `${iso(m.until)}${m.overdue ? ' (overdue)' : ''}`,
+          cell(m.keyCount),
+          cell(m.reason),
+        ]),
+      ),
+    );
+  }
+}
+
 /** An admin write's preamble, as `admin subjects`' writes: refuse another deployment's login. */
-async function writing(c: SbxCtx): Promise<boolean> {
+export async function writing(c: SbxCtx): Promise<boolean> {
   const mismatch = await loginMismatch(c);
   if (mismatch) {
     c.io.err(`sbx: refused: ${mismatch}`);

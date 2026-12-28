@@ -382,7 +382,7 @@ templates: what a sandbox is created from:
                                                  headroom and floor, idle grace, disk
   mocactl sbx templates create --spec F [--spec F ...] [--id ID] [--image REF] [--profile P]
                                [--visibility private|deployment] [--gate-record F] [--dry-run]
-                               [--timeout S] [--json]
+                               [--replicas N [--hosts A,B,...]] [--timeout S] [--json]
                                                  create a template (or a new build of your own) from a
                                                  spec, or from a gate record's template block; --id
                                                  and --image (pinned by digest) default to the
@@ -401,22 +401,37 @@ templates: what a sandbox is created from:
                                                  yours: a new build of it (the same inputs: that
                                                  build, reused).
                                                  --dry-run: reads the policy, then its checks that
-                                                 need only the inputs; nothing created
+                                                 need only the inputs; nothing created.
+                                                 --replicas N (1 to 8; one --spec, no --dry-run;
+                                                 admins, on a system-wide template, with worker
+                                                 tokens on):
+                                                 the build as a replica set of N builds of the
+                                                 same inputs, each with its own worker and build
+                                                 host; --hosts: the template host to build each
+                                                 on, in index order (default: the hosts heard
+                                                 within 60 s that install workers on the shared
+                                                 filesystem, fewest of the template's builds
+                                                 first); an index already built is reused, so a
+                                                 larger N adds replicas
   mocactl sbx templates build ID --spec F [--image REF] [--profile P] [--gate-record F] [--dry-run]
-                               [--timeout S] [--json]
+                               [--replicas N [--hosts A,B,...]] [--timeout S] [--json]
                                                  a new build of your template ID from the spec
                                                  --spec F (--image: default the spec's; --profile:
                                                  the policy profile it must pass; --gate-record:
                                                  the image's gate record; --dry-run: only the
                                                  checks, nothing built; --timeout: up to S seconds
-                                                 waiting for a queue slot, default 3600)
+                                                 waiting for a queue slot, default 3600).
+                                                 --replicas N [--hosts A,B,...]: as for create;
+                                                 the way an admin builds a built-in template
+                                                 such as default as replicas, one line per replica
   mocactl sbx templates show ID [--build BUILD] [--json]
                                                  a template, the guest memory and vCPUs of its
                                                  default build (the one mocactl sbx create
                                                  --template ID starts, while it is registered),
                                                  and a table of its builds (status, age,
                                                  readiness, tags, why a build failed; * marks the
-                                                 default); or, with --build, that one build's row
+                                                 default; a replica's index, and for an admin the
+                                                 host that owns it); or, with --build, that one build's row
                                                  (its tags say if it is the default), with its
                                                  spec under --json; BUILD is a build's handle or
                                                  build id, as the table lists them
@@ -547,7 +562,10 @@ admins only:
                                                  fence terms (missing ones named), its drain and
                                                  the builds it owns; per build its owner and epoch,
                                                  its state (owned, orphaned, stuck, draining, held,
-                                                 malformed, undecided), the wait left and why.
+                                                 malformed, undecided), the wait left and why;
+                                                 then the replica sets (COLOCATED: two on one
+                                                 host), the admins' moves (TO is provisional:
+                                                 the release decides it) and the migrations.
                                                  --host: that host and its builds only (admins
                                                  only; a read, changes nothing)
   mocactl sbx admin drain HOST [--grace S] [--reason TEXT] [--json]
@@ -562,6 +580,65 @@ admins only:
                                                  kept with the drain. Any admin
   mocactl sbx admin undrain HOST [--json]        HOST takes new builds again (builds already moved
                                                  stay); an admin named in the settings only
+  mocactl sbx admin migrate WORKER [--to BUILD] [--host HOST] [--grace S] [--yes]
+                               [--wait [--timeout S]] [--json]
+                                                 migrate a declared worker's sandboxes to a store
+                                                 build on its host (--to: that build's id or
+                                                 handle; default: the kept-active replica of the
+                                                 worker's template, else of default, whose
+                                                 ownership record names that host): its agent
+                                                 drains, stops and disables the old worker, moves
+                                                 each workspace into the build's shared root, and
+                                                 then each sandbox's record names the build; its
+                                                 sandboxes wait (503 migrating) meanwhile. --host:
+                                                 the host of a stopped worker. --grace: for the
+                                                 commands in flight, 0 to 3600 s (default 60).
+                                                 Without --yes, what it would do, and nothing
+                                                 changed. --wait: follow it to done (exit 0),
+                                                 failed (exit 1, the old worker serves again) or
+                                                 --timeout S (default 2400; exit 5, it goes on);
+                                                 with --json, one document at the end. Any admin
+  mocactl sbx admin migrate WORKER --undo [--yes] [--wait [--timeout S]] [--json]
+                                                 --undo: undo a done migration: the workspaces it
+                                                 moved go back to WORKER and their records follow;
+                                                 sandboxes made on the build since stay. Without
+                                                 --yes, what it would do, and nothing changed.
+                                                 Tag default back first if it names the replica.
+                                                 --wait: follow it to undone (exit 0) or an undo
+                                                 ended early (exit 1), up to --timeout S
+  mocactl sbx admin migrate WORKER --cancel [--yes] [--json]
+                                                 --cancel: a migration or an undo, before its
+                                                 files are reported moved: its agent moves back
+                                                 what it moved. Without --yes, what it would do
+  mocactl sbx admin migrate WORKER --abandon [--moved-back K1,K2] [--yes] [--json]
+                                                 --abandon: a migration or an undo whose host is
+                                                 lost for good (silent past 60 s), ended without
+                                                 its agent; its sandboxes stop waiting, and the
+                                                 records stay as they are. --moved-back: an
+                                                 undo's keys found moved back (a .moved-<key>
+                                                 mark in the target's shared root). Without
+                                                 --yes, what it would do and the keys to check
+  mocactl sbx admin migrations [--json]          every migration: its host, target, state,
+                                                 attempt, keys moved and why it failed
+  mocactl sbx admin move BUILD [--to HOST] [--grace S] [--yes] [--json]
+                                                 move one build off its owner, as a drain of its
+                                                 worker: its commands in flight get --grace (0 to
+                                                 3600 s, default 60), its open leases end
+                                                 host_drained, and it moves to --to HOST, or the
+                                                 best target, as its release decides (provisional
+                                                 until then); restores a co-located replica set's
+                                                 spread. Without --yes, what it would do, and
+                                                 nothing asked. Any admin
+  mocactl sbx admin move BUILD --cancel [--yes] [--json]
+                                                 --cancel: the move goes, and its worker runs on
+                                                 where it is. Without --yes, what it would do
+  mocactl sbx admin clear-copy ID --build BUILD --host HOST [--yes] [--json]
+                                                 clear --host HOST's sticky incompatible copy of
+                                                 --build BUILD of template ID (after fixing the
+                                                 host: its egress CA, kernel or firmware): the
+                                                 copy is listed to HOST again, and HOST is a move
+                                                 target once its probe passes. Without --yes,
+                                                 what it would do. Any admin
 --record F (every command that calls the API but token, login, logout and credentials): one
 NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with

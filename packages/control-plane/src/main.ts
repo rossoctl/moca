@@ -8,6 +8,8 @@ import { DEFAULT_COPY_DISK_MARGIN_GB } from './distribution.js';
 import type { PolicyStore } from './template-policy.js';
 import { MembersStore } from './members.js';
 import { HostLimitsStore } from './host-limits.js';
+import { resumeMigrations } from './migration-handlers.js';
+import { MigrationStore } from './migrations.js';
 import {
   FileTemplateCatalog,
   redisPresenceReader,
@@ -957,6 +959,7 @@ export function templateCatalogFromEnv(
   provenance?: ProvenanceStore;
   members?: MembersStore;
   hostLimits?: HostLimitsStore;
+  migrations?: MigrationStore;
   wantedWake?: WantedWake;
 } {
   const dir = env.SH_PROVENANCE_DIR;
@@ -976,6 +979,9 @@ export function templateCatalogFromEnv(
     // The limits an admin narrowed per template host (#1210): read here, at start, and kept in
     // memory (this control plane is the file's only writer); a malformed hosts.json fails the start.
     hostLimits: new HostLimitsStore({ dir, provenance }),
+    // The declared workers' migrations (plan 5 D8): read here, at start, as hosts.json is; a
+    // malformed migrations.json fails the start.
+    migrations: new MigrationStore({ dir, provenance }),
     provenance,
     // Enrollment and roles through the API, beside the catalog; the settings' lists are its
     // bootstrap, never edited by it.
@@ -1094,6 +1100,7 @@ export function depsFromEnv(env: NodeJS.ProcessEnv): CpDeps {
       stores.hostLimits?.all(),
       Math.floor(Date.now() / 1000),
       stores.hostLimits?.allDrains(),
+      stores.hostLimits?.allMoves(),
     ),
     // github or oidc, per SH_IDENTITY_PROVIDER (identityProviderFromEnv above); the oidc
     // provider additionally carries the browser-callback half the seam defines.
@@ -1152,6 +1159,10 @@ if (isMainModule) {
   // Host failover §6.4: marks a build orphaned when its owner is silent, and moves it after
   // T_fence. Only with SH_FAILOVER=1; off, no build is ever marked or moved.
   if (deps.config.failover === true) startFailoverSweep(deps);
+  // A migration whose agent reported every key moved (`moved`) has its records' rewrite finished
+  // (plan 5 D8): best effort, in the background, as Redis may not answer yet; the agent's next
+  // `migrated` finishes it otherwise.
+  void resumeMigrations(deps);
   // The Redis schema version (#509): written if absent, and the process exits on a newer one once
   // Redis answers. In the background, because this server starts before Redis and waits for it.
   void guardSchemaVersion({

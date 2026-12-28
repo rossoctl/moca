@@ -187,10 +187,15 @@ function fail(
       opts.tooOld ?? 'sbx: that control plane has no sandbox routes: is it the sandbox service?',
     );
   } else if (err instanceof ApiError && err.code === 'template_retired') {
-    // 410 (template lifecycle spec §5.1): not a typo in the id, so say what retired means.
+    // 410 (template lifecycle spec §5.1): not a typo in the id, so say what retired means. A
+    // template retired after its worker's migration (plan 5 Task 12) names where to go itself
+    // ("create with 'default'"): said once, as given.
+    const msg = describeError(err);
     io.err(
-      `sbx: ${describeError(err)}: a retired template or build is never served again; ` +
-        'use another build (mocactl sbx templates show ID) or another template',
+      /; create with '[^']+'$/.test(err.message)
+        ? `sbx: ${msg}`
+        : `sbx: ${msg}: a retired template or build is never served again; ` +
+            'use another build (mocactl sbx templates show ID) or another template',
     );
   } else if (err instanceof ApiError) {
     io.err(`sbx: ${refusalText(err)}`);
@@ -790,13 +795,13 @@ export async function createWaitingForActivation(
       )
         throw err;
       const left = ACTIVATION_WAIT_MS - Math.max(slept, c.rt.now() - start);
-      if (left <= 0) throw gaveUp(err, c.rt.now());
+      if (left <= 0) throw gaveUp(err, c.rt.now(), undefined, undefined, given.template);
       const waitMs = retryWaitMs(err, left);
       // no_active_slot's message says why; template_not_active's says only the readiness.
       const why = err.code === 'template_not_active' ? whyUnavailable(err.reason) : '';
       // A stuck reason this mocactl does not know is named as sent: sanitized as the message is.
       const text = lost
-        ? sanitizeRemote(hostUnavailableText(err, c.rt.now()))
+        ? sanitizeRemote(hostUnavailableText(err, c.rt.now(), undefined, given.template))
         : `${sanitizeRemote(err.message)}${why ? ` (${why})` : ''}`;
       // Said when it changes, as activate says its wait: a drain answered every 5 s says it once.
       if (text !== said) c.io.err(`sbx: ${text}; retrying in ${Math.ceil(waitMs / 1000)} s`);

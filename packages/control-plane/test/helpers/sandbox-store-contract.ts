@@ -585,5 +585,32 @@ export function sandboxStoreContract(name: string, make: MakeStore): void {
       });
       await done();
     });
+    it('rewriteWorker: rewrites a record only while it names the old worker (plan 5, D8)', async () => {
+      const { store, done } = await make();
+      const to = { template: 'default', worker: 'sbx_default_000000000001', buildId: 'sha256:1' };
+      const live = rec({ template: 'default-w2', worker: 'sbx_w2', buildId: 'imported:w2' });
+      // From before builds: no buildId, matched by its worker alone.
+      const old = rec({ template: 'default-w2', worker: 'sbx_w2' });
+      delete (old as Partial<SandboxRecord>).buildId;
+      // Another owner's: perSubject is 2.
+      const other = rec({ owner: 'github:2', worker: 'sbx_other', buildId: 'imported:o' });
+      for (const r of [live, old, other]) expect(await store.create(r, LIMITS, T0)).toBe('ok');
+      // Retained: deleted, still read back.
+      expect(await store.markDeleted(old.id, T0 + 1, LIMITS.retentionS)).toBe('deleted');
+      expect(await store.rewriteWorker(live.id, { worker: 'sbx_w2' }, to)).toBe('rewritten');
+      expect(await store.rewriteWorker(old.id, { worker: 'sbx_w2' }, to)).toBe('rewritten');
+      expect(await store.rewriteWorker(other.id, { worker: 'sbx_w2' }, to)).toBe('skipped');
+      expect(await store.rewriteWorker('sbx-missing', { worker: 'sbx_w2' }, to)).toBe('missing');
+      // Again: the worker is no longer the old one, so nothing changes (idempotent).
+      expect(await store.rewriteWorker(live.id, { worker: 'sbx_w2' }, to)).toBe('skipped');
+      // Only template, worker and buildId change; every other field is as it was.
+      expect(await store.get(live.id, T0 + 2)).toEqual({ ...live, ...to });
+      expect(await store.get(old.id, T0 + 2)).toEqual({ ...old, ...to, deletedAt: T0 + 1 });
+      expect(await store.get(other.id, T0 + 2)).toEqual(other);
+      // The indexes still list it, for its owner and for all.
+      expect((await store.listByOwner(live.owner, T0 + 2)).map((r) => r.id)).toContain(live.id);
+      expect((await store.listAll(T0 + 2)).find((r) => r.id === live.id)?.worker).toBe(to.worker);
+      await done();
+    });
   });
 }

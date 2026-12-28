@@ -60,8 +60,14 @@
 #                           every holder of the shared secret gets a working account that may create
 #                           and exec into sandboxes -- dev/test only. Needs SBX_TEST_USERS, exactly
 #                           as the control plane refuses the flag without a count at boot (#1023)
-#   SBX_TEMPLATES_FILE      required; JSON list [{id, worker, description, tools}], every worker in
-#                           SBX_WORKERS
+#   SBX_TEMPLATES_FILE      required; JSON list [{id, worker, description, tools[, retired]}], every
+#                           worker in SBX_WORKERS. With SBX_TEMPLATE_STORE=1 an entry may carry
+#                           "retired": true once its worker was migrated to a store build and the
+#                           control plane retired its build (host failover plan 5, D9 step 7;
+#                           template-register.sh --retire-migrated): its worker must then leave
+#                           SBX_WORKERS, so its attach token is revoked and its bundle deleted, and
+#                           no SBX_EGRESS_HOSTS entry may list it; the entry stays in
+#                           SH_SANDBOX_TEMPLATES, which the catalog compares. Refused without the store
 #   SBX_WORKSPACE_FS_GIB    required; the KVM host's workspace filesystem size, for the disk check
 #   SBX_LIFETIME_DAYS       optional; 1-30, default 7: the default idle lifetime of a sandbox, at
 #                           most SBX_MAX_LIFETIME_DAYS
@@ -647,6 +653,9 @@ validate() {
   validate_templates
   validate_profile
   validate_store
+  # After the store (the profile may turn it on): a retired entry needs it.
+  [[ -z "$RETIRED_TEMPLATES" || -n "$STORE_ON" ]] ||
+    die "template '${RETIRED_TEMPLATES%% *}' is retired, which needs the template store (SBX_TEMPLATE_STORE=1): without it SBX_TEMPLATES_FILE is the catalog, and a retired entry would be served"
   # After the store: a template host may list no worker in SBX_EGRESS_HOSTS.
   validate_egress
   validate_release
@@ -868,6 +877,8 @@ validate_egress() {
     [[ -z "$ws" ]] || IFS=',' read -r -a wl <<<"$ws"
     for w in ${wl[@]+"${wl[@]}"}; do
       [[ -n "$w" ]] || die "SBX_EGRESS_HOSTS entry '$entry' has an empty worker"
+      [[ " $RETIRED_WORKERS " != *" $w "* ]] ||
+        die "worker '$w' is retired (template $(jq -r --arg w "$w" '.[] | select(.worker == $w) | .id' <<<"$TEMPLATES_JSON")): drop it from SBX_EGRESS_HOSTS"
       [[ " $SBX_WORKERS " == *" $w "* ]] || die "worker '$w' is not in SBX_WORKERS (SBX_EGRESS_HOSTS entry '$id')"
       [[ " $TEMPLATE_WORKERS " == *" $w "* ]] || die "worker '$w' serves no template in SBX_TEMPLATES_FILE (SBX_EGRESS_HOSTS entry '$id'): the control plane refuses an egress worker that is not a template worker"
       [[ "$owned" != *" $w "* ]] || die "worker '$w' is listed twice in SBX_EGRESS_HOSTS (one host owns each worker)"
@@ -1018,8 +1029,13 @@ check_host_value() {
 
 # The rules of the control plane's parseTemplates (packages/control-plane/src/sandbox-config.ts),
 # checked here so a bad file is refused before anything is applied rather than as a pod that never
-# boots; plus SBX0 §8.1's: every template's worker is in SBX_WORKERS, one template per worker.
+# boots; plus SBX0 §8.1's: every template's worker is in SBX_WORKERS, one template per worker. A
+# retired entry's worker (plan 5 Task 12) is the reverse: out of SBX_WORKERS, so ensure_worker_tokens
+# revokes its attach token as a dropped worker's, and in neither TEMPLATE_WORKERS nor SBX_EGRESS_HOSTS.
+# Sets TEMPLATE_WORKERS (the served ones), RETIRED_WORKERS and RETIRED_TEMPLATES.
 TEMPLATE_WORKERS=''
+RETIRED_WORKERS=''
+RETIRED_TEMPLATES=''
 validate_templates() {
   [[ -f "${SBX_TEMPLATES_FILE:-/nonexistent}" ]] ||
     die 'SBX_TEMPLATES_FILE is required: a JSON list of {id, worker, description, tools}'
@@ -1028,17 +1044,26 @@ validate_templates() {
       and (.id | type == "string" and test("^[a-z0-9][a-z0-9-]{0,30}$"))
       and (.worker | type == "string" and test($wre) and . != "DIR")
       and (.description | type == "string")
-      and (.tools | type == "array" and all(.[]; type == "string") and (unique | length) == length))
+      and (.tools | type == "array" and all(.[]; type == "string") and (unique | length) == length)
+      and ((has("retired") | not) or (.retired | type == "boolean")))
     and ([.[].id] | unique | length) == length' "$SBX_TEMPLATES_FILE" >/dev/null 2>&1 ||
-    die "$SBX_TEMPLATES_FILE is not a non-empty list of {id, worker, description, tools}: ids [a-z0-9-] and unique, tools a list of distinct strings"
-  local tw seen=' '
-  for tw in $(jq -r '.[].worker' "$SBX_TEMPLATES_FILE"); do
-    [[ " $SBX_WORKERS " == *" $tw "* ]] || die "template worker '$tw' is not in SBX_WORKERS"
+    die "$SBX_TEMPLATES_FILE is not a non-empty list of {id, worker, description, tools[, retired]}: ids [a-z0-9-] and unique, tools a list of distinct strings, retired true or false"
+  local tw id retired seen=' '
+  while read -r id tw retired; do
     [[ "$seen" != *" $tw "* ]] || die "template worker '$tw' serves two templates (one worker per template)"
     seen+="$tw "
-  done
-  TEMPLATE_WORKERS="${seen# }"
-  TEMPLATE_WORKERS="${TEMPLATE_WORKERS% }"
+    if [[ "$retired" == true ]]; then
+      [[ " $SBX_WORKERS " != *" $tw "* ]] ||
+        die "template '$id' is retired: its worker '$tw' must leave SBX_WORKERS, so its attach token is revoked (deploy/sbx/template-onboarding/template-register.sh --retire-migrated $tw)"
+      RETIRED_WORKERS+="${RETIRED_WORKERS:+ }$tw"
+      RETIRED_TEMPLATES+="${RETIRED_TEMPLATES:+ }$id"
+      continue
+    fi
+    [[ " $SBX_WORKERS " == *" $tw "* ]] || die "template worker '$tw' is not in SBX_WORKERS"
+    TEMPLATE_WORKERS+="${TEMPLATE_WORKERS:+ }$tw"
+  done < <(jq -r '.[] | "\(.id) \(.worker) \(.retired // false)"' "$SBX_TEMPLATES_FILE")
+  [[ -n "$TEMPLATE_WORKERS" ]] ||
+    die "$SBX_TEMPLATES_FILE serves no template: at least one entry must not be retired"
   TEMPLATES_JSON="$(jq -c . "$SBX_TEMPLATES_FILE")"
 }
 

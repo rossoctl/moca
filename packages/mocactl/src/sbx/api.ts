@@ -258,6 +258,82 @@ export interface SbxFailoverBuild {
   drainFailed: { reason: string; at: number } | null;
 }
 
+/** An admin's one-build move as the view decides it now (plan 5 D7); `to` is provisional. */
+export interface SbxFailoverMove {
+  buildId: string;
+  template: string | null;
+  worker: string | null;
+  host: string;
+  epoch: number;
+  asked: string | null;
+  graceSeconds: number;
+  by: string;
+  since: number;
+  state: string;
+  to: string | null;
+  hold: string | null;
+  holdDetail: string | null;
+}
+
+/** A replica set (plan 5 D2) with each member's owner; `coLocated` when two share one. */
+export interface SbxReplicaSet {
+  template: string;
+  members: { buildId: string; replica: number; worker: string; owner: string | null }[];
+  coLocated: boolean;
+}
+
+/** A migration as the operator view lists it (plan 5 D8, D10). */
+export interface SbxFailoverMigration {
+  worker: string;
+  host: string;
+  from: { template: string; buildId: string };
+  to: { template: string; buildId: string; worker: string };
+  state: string;
+  attempt: number;
+  since: number;
+  ageS: number;
+  until: number | null;
+  overdue: boolean;
+  endedAt: number | null;
+  keyCount: number;
+  reason: string | null;
+  undoEnded: boolean;
+}
+
+/** A declared worker's migration to a store build, as stored (openapi Migration, plan 5 D8). */
+export interface SbxMigration {
+  worker: string;
+  host: string;
+  from: { template: string; buildId: string };
+  to: { template: string; buildId: string; worker: string; ownerEpoch: number };
+  graceSeconds: number;
+  since: number;
+  by: string;
+  state: string;
+  keys: string[] | null;
+  reason: string | null;
+  drainedAt: number | null;
+  attempt: number;
+  movedBack?: true;
+  undoEnded?: true;
+  /** The attempt whose outcome its host's agent has acknowledged. */
+  acked?: number;
+  endedAt?: number;
+  /** An admin's abandon: its host was lost, and it was ended without its agent (final review I4). */
+  abandoned?: { at: number; by: string; movedBack?: string[] };
+}
+
+/** An admin's move request for one build, as stored (openapi BuildMove). */
+export interface SbxBuildMove {
+  buildId: string;
+  graceSeconds: number;
+  to: string | null;
+  host: string;
+  epoch: number;
+  by: string;
+  since: number;
+}
+
 export interface SbxFailoverView {
   replica: string;
   now: number;
@@ -268,6 +344,10 @@ export interface SbxFailoverView {
     { ok: true; seconds: number; terms: Record<string, unknown> } | { ok: false; reason: string };
   hosts: SbxFailoverHost[];
   builds: SbxFailoverBuild[];
+  /** 1.68.0 (plan 5); absent from an older control plane. */
+  moves?: SbxFailoverMove[];
+  replicaSets?: SbxReplicaSet[];
+  migrations?: SbxFailoverMigration[];
   malformed: { owners: string[]; hosts: string[] };
 }
 
@@ -375,6 +455,8 @@ export interface SbxBuild {
   provenance: string | null;
   /** On a `failed` or `rejected` build, why (`step` `cancelled` for a cancel); null otherwise. */
   reason?: { message: string; step?: string; rule?: string } | null;
+  /** Its index in a replica set (host failover plan 5 D2); absent for any other build. */
+  replica?: number;
   /** On GET /v1/templates/{id} and the builds routes. */
   spec?: {
     guest_mb?: number;
@@ -483,6 +565,15 @@ export interface SbxQueued {
   build: string;
   status: string;
   reused?: boolean;
+  /** With `replicas` (plan 5): every replica by index; the top-level fields are replica 0's. */
+  replicas?: {
+    replica: number;
+    handle: string;
+    buildId: string | null;
+    build: string;
+    status: string;
+    reused?: boolean;
+  }[];
 }
 
 /** The body of a template create (openapi TemplateCreate). */
@@ -494,6 +585,8 @@ export interface SbxTemplateCreate {
   /** The gate record file as sent, byte for byte. */
   gateRecord?: string;
   visibility?: string;
+  /** An admin's replica set of `n` builds, each built on `hosts[i]` when given (plan 5 D2, D3). */
+  replicas?: { n: number; hosts?: string[] };
 }
 
 type SbxLimitUse = { limit: number; used: number };
@@ -927,6 +1020,73 @@ export class SandboxApiClient extends ControlPlaneClient {
   /** Undrain a template host (an admin named in the settings, or the installer bearer). */
   deleteHostDrain(host: string): Promise<SbxHostDrainChange> {
     return this.json('DELETE', `/v1/hosts/${encodeURIComponent(host)}/drain`);
+  }
+
+  /** Start a declared worker's migration to a store build (plan 5 D8; admins). */
+  startMigration(body: {
+    worker: string;
+    to?: string;
+    host?: string;
+    graceSeconds?: number;
+  }): Promise<{ migration: SbxMigration; record: string | null }> {
+    return this.json('POST', '/v1/admin/migrations', { body });
+  }
+
+  /** Every migration, by old worker (admins). */
+  listMigrations(): Promise<{ migrations: SbxMigration[] }> {
+    return this.json('GET', '/v1/admin/migrations');
+  }
+
+  /** Undo a done migration: its keys move back to the old worker (plan 5 D10; admins). */
+  undoMigration(worker: string): Promise<{ migration: SbxMigration; record: string | null }> {
+    return this.json('POST', `/v1/admin/migrations/${encodeURIComponent(worker)}/undo`);
+  }
+
+  /** Cancel a migration, or an undo, before its files are reported moved (admins). */
+  cancelMigration(worker: string): Promise<{ migration: SbxMigration }> {
+    return this.json('POST', `/v1/admin/migrations/${encodeURIComponent(worker)}/cancel`);
+  }
+
+  /**
+   * End a migration, or an undo, whose host was lost for good, without its agent (final review
+   * I4; admins): `movedBack`, an undo's keys found moved back; `check`, the keys left to check.
+   */
+  abandonMigration(
+    worker: string,
+    body: { movedBack?: string[] },
+  ): Promise<{ migration: SbxMigration; check: string[] | null; note: string }> {
+    return this.json('POST', `/v1/admin/migrations/${encodeURIComponent(worker)}/abandon`, {
+      body,
+    });
+  }
+
+  /** Move one build off its owner, as a drain of its worker (plan 5 D7; admins). */
+  putBuildMove(
+    build: string,
+    body: { to?: string; graceSeconds?: number },
+  ): Promise<{ move: SbxBuildMove; record: string | null }> {
+    return this.json('PUT', `/v1/admin/builds/${encodeURIComponent(build)}/move`, { body });
+  }
+
+  /** Cancel a build's move (admins). */
+  deleteBuildMove(build: string): Promise<{ move: null; record: string | null }> {
+    return this.json('DELETE', `/v1/admin/builds/${encodeURIComponent(build)}/move`);
+  }
+
+  /** Clear one host's sticky incompatible copy of a build (#1454; admins). */
+  clearCopyFailure(
+    id: string,
+    build: string,
+    host: string,
+  ): Promise<{
+    templateId: string;
+    buildId: string;
+    host: string;
+    cleared: { code: string; reason: string; at: number };
+    record: string;
+  }> {
+    const p = [id, build, host].map(encodeURIComponent);
+    return this.json('DELETE', `/v1/templates/${p[0]}/builds/${p[1]}/copies/${p[2]}/failure`);
   }
 
   /** Every enrolled subject, with its roles (enrollment and roles spec §4; admins). */

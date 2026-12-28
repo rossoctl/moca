@@ -217,7 +217,8 @@ func (r Runner) deliverLeaseEvents(key string, sink wexec.Sink, stopped *LeaseEv
 // wireError gives the lease errors their wire strings (spec §4, §7, §8.2), which a client
 // matches on: lease_ended(<reason>), stale_mode: <detail>, lease_unsupported: <detail> and
 // processes_not_enabled: <detail>; a drained worker's refusal its fixed prefix,
-// worker_stopping: <detail> (template auto-install spec §7.3), and a shared-workspace
+// worker_stopping: <detail> (template auto-install spec §7.3), as is a key moved out of this root
+// (RefuseMoved, its detail starting "workspace moved:"), and a shared-workspace
 // worker's refusal before its Adopt worker_starting: <detail> (host failover spec §6.2),
 // both of which the relay maps to a retryable status. Every other error is returned
 // unchanged, a ProcessError included: its text is already the wire string.
@@ -235,7 +236,7 @@ func wireError(err error) error {
 			return fmt.Errorf("lease_unsupported: %s", re.Detail)
 		case RefuseProcessesNotEnabled:
 			return fmt.Errorf("processes_not_enabled: %s", re.Detail)
-		case RefuseDraining:
+		case RefuseDraining, RefuseMoved:
 			return fmt.Errorf("worker_stopping: %s", re.Detail)
 		case RefuseNotAttached:
 			return fmt.Errorf("worker_starting: %s", re.Detail)

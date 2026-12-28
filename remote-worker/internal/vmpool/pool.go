@@ -485,6 +485,9 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if err := p.refuseReleased(key); err != nil {
 		return Result{}, err
 	}
+	if err := p.refuseMoved(key); err != nil {
+		return Result{}, err
+	}
 	if afterReleaseCheck != nil { // test seam (release.go); tests that set it must not use t.Parallel
 		afterReleaseCheck()
 	}
