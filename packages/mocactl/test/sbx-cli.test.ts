@@ -1422,7 +1422,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(err).toMatch(
       /^sbx: templates needs a subcommand; to list the templates, use 'mocactl sbx templates list'\nusage:\n/,
     );
-    expect(err).toContain('mocactl sbx templates list [--json]');
+    expect(err).toContain('mocactl sbx templates list [--mine] [--all] [--json]');
     expect(err).toContain('mocactl sbx templates create --spec F');
     expect(err).not.toContain('mocactl sbx credentials');
     expect(io.outs.join('')).toBe('');
@@ -2246,7 +2246,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(cp.calls).toEqual([]);
   });
 
-  it('--all only applies to sbx list and templates deactivate', async () => {
+  it('--all and --mine apply only to the commands that take them', async () => {
     const { home, env, io } = setup();
     const cp = fakeCp({});
     const opts = { home, fetchImpl: cp.fetchImpl };
@@ -2254,13 +2254,15 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       ['hosts', '--all'],
       ['quota', '--all'],
       ['templates', 'activate', 'my-python', '--all'],
-      ['templates', 'list', '--all'],
+      ['templates', 'show', 'my-python', '--all'],
     ]) {
       expect(await sbxMain(argv, env, io, opts), argv.join(' ')).toBe(2);
     }
     expect(io.errs.join('\n')).toContain(
-      '--all only applies to list, templates deactivate and credentials scope',
+      '--all only applies to list, templates list, templates deactivate and credentials scope',
     );
+    expect(await sbxMain(['templates', 'show', 'my-python', '--mine'], env, io, opts)).toBe(2);
+    expect(io.errs.join('\n')).toContain('--mine only applies to templates list');
     expect(cp.calls).toEqual([]);
   });
 

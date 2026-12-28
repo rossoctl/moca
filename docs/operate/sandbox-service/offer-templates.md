@@ -206,8 +206,9 @@ reports each owner are in
 
 ## How users see and use it
 
-- `mocactl sbx templates list` lists the templates a user can see: declared ones, deployment-visible
-  ones, and their own private ones, each with its readiness and tags.
+- `mocactl sbx templates list` lists the templates a user can see, except retired ones (`--all`
+  lists those too): declared ones, deployment-visible ones, and their own private ones, each with
+  its readiness and tags.
 - `mocactl sbx create --template ID` (or `sbx up --template ID`) uses the build the template's
   **`default`** tag names. A template's first registered build takes `default`, and later builds do
   not move it until the owner does (`mocactl sbx templates tag ID default --build BUILD`). `ID:TAG`

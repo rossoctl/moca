@@ -367,8 +367,9 @@ local history (the control plane stores no titles).
 ## Sandboxes and templates
 
 `mocactl sbx` is Moca Sandbox's client, a separate product from Moca Harness: log in with
-`mocactl sbx login`, list templates with `mocactl sbx templates list`, and create a sandbox of one
-with `mocactl sbx create --template ID` (or `sbx up --template ID` in a repository). On a deployment
+`mocactl sbx login`, list templates with `mocactl sbx templates list` (retired ones only with
+`--all`; `--mine` lists only yours), and create a sandbox of one with
+`mocactl sbx create --template ID` (or `sbx up --template ID` in a repository). On a deployment
 with the template store, `mocactl sbx templates` also creates, follows, activates and retires your
 own templates. The [Moca Sandbox user guide](../../sandbox/user-guide.md) has every command, and
 [Make a template from a container image](../../sandbox/how-to/template-from-image.md) turns an image

@@ -90,6 +90,9 @@ mocactl sbx templates retire my-python --wait                    # every build; 
   `410 template_retired`. A new `templates create` of your retired id queues a new build.
 - **`retire --wait`** returns once no host holds the build. A host removes a build 10 minutes after
   its last sandbox ended.
+- **`templates list` leaves out a template whose every build is retired**, and says how many it
+  left out. Yours stays listed while it is still charged to your memory allowance. `--all` lists
+  retired ones too; `--json` is unfiltered.
 
 ## Waits and their exit codes
 
@@ -128,6 +131,8 @@ memory         6400 of 16384 MiB (subject)
 `(subject)` means an admin set your allowance, `(default)` that it is the deployment's default,
 and `(unset)` that none is set, so it reads as 0. With no `memory` line, no allowance applies on
 your deployment. At `0 of 0 MiB` a create is refused `403 templates_not_enabled`: ask an admin.
+
+`mocactl sbx templates list` shows that charge per template, in its `MEMORY` column.
 
 **Free your allowance.** When an activation is refused `429 quota_exceeded` with
 `quota: memory`, the answer lists the builds that hold it (`heldBy`). When it instead says
