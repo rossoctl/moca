@@ -350,7 +350,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
     ).toEqual([{ kind: 'move', buildId: BUILD, epoch: 0, to: 'host-b', orphanAt }]);
   });
 
-  describe('an owner that reports its own shared root stale or unreachable is lost (plan 4b D12)', () => {
+  describe('an owner that reports its own shared root stale, unreachable or recovering is lost (plan 4b D12)', () => {
     const root = (state: SharedRoot['state']): SharedRoot => ({ state, since: NOW_S - 30 });
     /** host-a reporting fresh (5 s ago) with this shared root; host-b fresh and ok. */
     const reporting = (r: SharedRoot | null, atS = NOW_S - 5) => ({
@@ -358,7 +358,7 @@ describe('orphanDecisions (host failover §6.4)', () => {
       'host-b': shared(NOW_S),
     });
 
-    it.each(['stale', 'unreachable'] as const)(
+    it.each(['stale', 'unreachable', 'recovering'] as const)(
       'a fresh owner reporting %s is marked, waits the full T_fence from the mark, then moves',
       (state) => {
         const records = reporting(root(state));
@@ -515,10 +515,10 @@ describe('orphanDecisions (host failover §6.4)', () => {
       ).toEqual([]);
     });
 
-    it('within the start-up grace a fresh stale or unreachable report is marked at once, a silent owner is not', () => {
+    it('within the start-up grace a fresh stale, unreachable or recovering report is marked at once, a silent owner is not', () => {
       // The grace answers silence (nobody listened), not a report: the report starts the full wait.
       const startedMs = NOW_MS - HOST_SILENT_S * 1000;
-      for (const state of ['stale', 'unreachable'] as const) {
+      for (const state of ['stale', 'unreachable', 'recovering'] as const) {
         const d = orphanDecisions(input({ records: reporting(root(state)), startedMs }));
         expect(d).toEqual([
           { kind: 'mark', buildId: BUILD, epoch: 0, root: state },

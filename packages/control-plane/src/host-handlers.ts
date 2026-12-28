@@ -2160,7 +2160,7 @@ export const HOST_HANDLERS: Record<string, Handler> = {
     // The fence block (§6.4) only a host with SBX_SHARED sends; kept with the inventory time and
     // `shared` in Redis, every inventory, so the orphan wait and T_fence survive a control-plane
     // restart, and a shared host's inventory without its block reads as unknown terms, not none.
-    // With it, the shared root's state (plan 4b D11): a host that reports it stale or unreachable is
+    // With it, the shared root's state (plan 4b D11): a host that reports it stale, unreachable or recovering is
     // lost, one not ok is no target, and a restart must not forget either.
     const fence = parseFence(b.fence);
     const sharedRoot = inventorySharedRoot(b.sharedRoot, fence, at);

@@ -1123,8 +1123,8 @@ one anyway.
 | `unknown`     | no state yet (before the first check), or a status that failed          | the next wanted run's check decides                                                                                                                                                                   |
 
 `stale`'s reasons: `processes_left: <units>` (a worker or its VMs outlived the wait), `cut_failed`,
-`detach_failed`, `probe_failed` and `recovery_stuck`. The control plane counts a `stale` or
-`unreachable` host as lost: its builds move after `T_fence`, and the host is no move target until
+`detach_failed`, `probe_failed` and `recovery_stuck`. The control plane counts a `stale`,
+`unreachable` or `recovering` host as lost: its builds move after `T_fence`, and the host is no move target until
 it reports `ok`. A live run on the deployment's kernel showed `umount -f` freeing calls stuck in D
 state, so `stale` should be rare; when it comes, the host can't write to the shared root until it
 is rebooted, and nothing is lost by rebooting it: its builds have moved or will.
@@ -1510,8 +1510,8 @@ never a hold). After the undrain, move one back with `mocactl sbx admin move`
 ([Moves keep replicas apart](#moves-keep-replicas-apart-when-they-can)).
 
 **A host that goes silent while it drains** gets no drain answer: nothing more is released, and its
-builds follow the crash path with the full `T_fence`. A host that reports its shared root `stale` or
-`unreachable` is lost the same way. The drain neither shortens nor cancels that wait.
+builds follow the crash path with the full `T_fence`. A host that reports its shared root `stale`,
+`unreachable` or `recovering` is lost the same way. The drain neither shortens nor cancels that wait.
 
 ### Held builds, and what to do
 

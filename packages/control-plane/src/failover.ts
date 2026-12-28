@@ -18,7 +18,7 @@ import type { TemplateBuild, TemplateDoc } from './template-catalog.js';
 
 /**
  * Crash takeover (host failover spec §6.4, plan 4): a sweep marks a build orphaned when its owner's
- * agent is silent, or reports its shared root stale or unreachable (plan 4b D12), and no relay
+ * agent is silent, or reports its shared root stale, unreachable or recovering (plan 4b D12), and no relay
  * holds a live marker for it, waits T_fence from that first sighting, then moves its ownership to
  * a fresh host whose shared root is ok, holding a verified copy. Every unknown fails closed: a
  * host with no persisted report is never read as silent, and any doubt about the fence terms keeps
