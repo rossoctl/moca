@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.69.0
+
+A host whose shared root is `recovering` is lost, as `stale` and `unreachable` are (host failover,
+release gate 2026-12-28). Additive:
+
+- `lost` in `GET /v1/admin/failover`'s hosts may be `recovering`. Such a host's builds are marked
+  orphaned and wait `T_fence` as for `unreachable`; a mark set while the host reported
+  `unreachable` is kept through a `recovering` report. Before, each `recovering` report cleared the
+  mark, so a host whose remount kept failing (a recovery asked again every `SBX_SHARED_RETRY_S`)
+  never had its builds taken over. A recovery that succeeds ends within its own bounds, about 270 s
+  at the defaults, inside `T_fence` (336 s), so it reopens the gate before any move.
+
 ## 1.68.0
 
 The default template as replica builds, and its migration off the per-host static workers (host

@@ -430,9 +430,21 @@ describe('orphanDecisions (host failover §6.4)', () => {
       expect(orphanDecisions(input({ records, owner: { liveAt: NOW_MS - 1000 } }))).toEqual([]);
     });
 
-    it('recovering, ok, unknown or no sharedRoot with freezeS is not lost while the owner reports', () => {
-      for (const r of [root('recovering'), root('ok'), root('unknown'), null])
+    it('ok, unknown or no sharedRoot with freezeS is not lost while the owner reports', () => {
+      for (const r of [root('ok'), root('unknown'), null])
         expect(orphanDecisions(input({ records: reporting(r) })), String(r?.state)).toEqual([]);
+    });
+
+    it('recovering is lost: a mark at once, and a mark from unreachable keeps its wait (release gate 2026-12-28)', () => {
+      expect(orphanDecisions(input({ records: reporting(root('recovering')) }))).toEqual([
+        { kind: 'mark', buildId: BUILD, epoch: 0, root: 'recovering' },
+        { kind: 'wait', buildId: BUILD, until: NOW_MS + FENCE_MS },
+      ]);
+      // A remount that keeps failing: the host alternates unreachable and recovering; the wait runs on.
+      const orphanAt = NOW_MS - 100_000;
+      expect(
+        orphanDecisions(input({ records: reporting(root('recovering')), owner: { orphanAt } })),
+      ).toEqual([{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }]);
     });
 
     it('an unknown, recovering or ok owner that goes silent is still lost by its silence', () => {
@@ -451,10 +463,9 @@ describe('orphanDecisions (host failover §6.4)', () => {
       expect(
         orphanDecisions(input({ records: reporting(root('stale')), owner: { orphanAt } })),
       ).toEqual([{ kind: 'wait', buildId: BUILD, until: orphanAt + FENCE_MS }]);
-      for (const r of [root('ok'), root('recovering')])
-        expect(orphanDecisions(input({ records: reporting(r), owner: { orphanAt } }))).toEqual([
-          { kind: 'clear', buildId: BUILD, epoch: 0 },
-        ]);
+      expect(
+        orphanDecisions(input({ records: reporting(root('ok')), owner: { orphanAt } })),
+      ).toEqual([{ kind: 'clear', buildId: BUILD, epoch: 0 }]);
     });
 
     it('an unshared owner reporting stale is not lost', () => {

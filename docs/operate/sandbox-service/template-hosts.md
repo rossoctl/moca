@@ -1049,6 +1049,18 @@ A shared worker's fence ends in one of two exits (journal: `journalctl -u sbx-wo
 One mount serves every worker on the host, so a 76 takes the host's other shared workers down too:
 their Execs in flight fail as in a relay drop, and recovery stops them. A clean 75 never cuts.
 
+**The agent's check probes an open gate too.** Every wanted run's check writes, fsyncs and reads
+back its probe file under `SBX_SHARED`, whatever the state, so a storage loss no worker's fence
+reports is found as well: no shared worker running, one stuck in D state on the dead mount, or one
+stopped in the middle of its fence. A failed probe on `ok` is logged once
+(`... once; checked again before the gate closes`); one still failing `SBX_SHARED_PROBE_FAIL_S`
+(20 s) later, at the next check, closes the gate, reports the root `unreachable` (`probe_failed`),
+so the host reads lost and its builds move, and asks for the recovery below, which cuts the mount
+(freeing a call stuck on it) and remounts. A worker that a signal stops in the middle of its fence
+now waits for the fence's own exit (`stopped during a self-fence; waiting for the fence's exit`).
+Found at the failover release gate (2026-12-28): before this, a host that lost its storage while
+its worker's fence was cut short reported `ok` for good, and its builds never moved.
+
 **The recovery.** The request starts `sbx-shared-recover.service`
 (`journalctl -u sbx-shared-recover -o cat`, one `{"sharedRoot":<step>,...}` line per step), which
 runs `sbx-shared-root.sh recover` in the host's mount namespace: close the gate (`recovering`),

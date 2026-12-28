@@ -1132,6 +1132,31 @@ func TestStartupFailureAfterAFenceWaitsForTheFence(t *testing.T) {
 	}
 }
 
+// TestShutdownDuringAFenceWaitsForTheFence (release gate 2026-12-28): a SIGTERM that ends the dial
+// loop while a self-fence runs must not return from main before the fence's own exit; before any
+// fence, and unshared, the loop's end returns as before.
+func TestShutdownDuringAFenceWaitsForTheFence(t *testing.T) {
+	var blocked int
+	prevBlock := blockForever
+	blockForever = func() { blocked++ }
+	t.Cleanup(func() { blockForever = prevBlock })
+
+	var none *lateFence
+	none.awaitFence()
+	r := newFenceRig(t)
+	lf := newLateFence(r.ops("", true))
+	lf.awaitFence()
+	if blocked != 0 {
+		t.Fatalf("no fence fired: blocked %d times, want a return", blocked)
+	}
+	lf.fence(storageLost)
+	<-r.exited
+	lf.awaitFence()
+	if blocked != 1 {
+		t.Fatalf("fired fence: blocked %d times, want one block", blocked)
+	}
+}
+
 // TestNoDetachAfterShutdownBegan (m3): once ctx is cancelled the stream ended because the
 // worker is stopping, so the relay-loss timer is not armed; a long Close would otherwise turn
 // a SIGTERM into exit 75.

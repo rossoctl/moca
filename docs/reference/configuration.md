@@ -738,7 +738,10 @@ header is authoritative.
   which needs a reboot), `SBX_SHARED_PROBE_S` (1-30, default 10: the bound on
   the write, fsync and read-back probe of the shared root), `SBX_SHARED_CUT_S` (1-30, default 30:
   the bound on recovery's `umount -f`), `SBX_SHARED_MOUNT_S` (1-120, default 120: the bound on the
-  remount) and `SBX_SHARED_RETRY_S` (0-3600, default 60: how often at most a check asks for a
+  remount), `SBX_SHARED_PROBE_FAIL_S` (0-600, default 20: how long the check's probe of an open
+  gate (`ok`) must keep failing, over two checks at least, before the check closes it, reports the
+  root `unreachable` and asks for a recovery, whatever shared worker is still running; one failed
+  check alone is only logged) and `SBX_SHARED_RETRY_S` (0-3600, default 60: how often at most a check asks for a
   recovery of a root that is gone; 0, at every check. A root still mounted that fails its probe is
   handed to a recovery at once, whatever this says and with or without a mount config: the
   recovery's cut comes first), each whole seconds without

@@ -74,7 +74,7 @@ export const DRAIN_RETRY_S = 5;
 export const HOST_UNAVAILABLE_STUCK = [...FAILOVER_REFUSALS, 'drain_overdue'] as const;
 
 export type Decision =
-  /** `root`: the owner is lost by its own report (stale or unreachable), not by its silence. */
+  /** `root`: the owner is lost by its own report (stale, unreachable or recovering), not by its silence. */
   | { kind: 'mark'; buildId: string; epoch: number; root?: SharedRootState }
   | { kind: 'clear'; buildId: string; epoch: number }
   /** `orphanAt`: the mark the wait ran from; the move lands only while the record still has it. */
@@ -121,9 +121,16 @@ export function rootOf(
   return live !== undefined && live.at > rec.at ? live.sharedRoot?.state : sharedRootState(rec);
 }
 
-/** A shared root its own host reports it cannot write through: the host is lost (D12). */
+/**
+ * A shared root its own host reports it cannot write through: the host is lost (D12). `recovering`
+ * too (release gate 2026-12-28): its gate is closed and its workers stopped, and a recovery whose
+ * remount keeps failing is asked again every SBX_SHARED_RETRY_S, so a host that lost its storage
+ * alternates `unreachable` and `recovering`; were `recovering` not lost, each one would clear the
+ * mark and T_fence would never run out. A recovery that succeeds ends within its own bounds (about
+ * 270 s at the defaults), inside T_fence, so it opens the gate before any move.
+ */
 export const lostRoot = (s: SharedRootState | undefined): boolean =>
-  s === 'stale' || s === 'unreachable';
+  s === 'stale' || s === 'unreachable' || s === 'recovering';
 
 /**
  * The sweep's process memory, held in deps.failover: each build's last wait or stuck decision, and
@@ -396,9 +403,9 @@ export function unitsOf(
  *
  * A build is orphaned iff its owner's record is shared, the owner is lost, and its live marker is
  * absent or at least liveS old (markOrphan's and move's guard). Lost: its last inventory is older
- * than silentS, or that report says its shared root is `stale` or `unreachable` (plan 4b D12: its
- * gated workers have detached, so the marker lapses; the wait is still the full T_fence from the
- * mark). `recovering`, `unknown` and none are lost only by silence. The last inventory is the later
+ * than silentS, or that report says its shared root is `stale`, `unreachable` or `recovering`
+ * (plan 4b D12, lostRoot: its gated workers have detached, so the marker lapses; the wait is still
+ * the full T_fence from the mark). `unknown` and none are lost only by silence. The last inventory is the later
  * of the persisted HostRecord.at and the in-memory view's at (a failed Redis write must not make a
  * reporting host silent); its shared root is the newer report's (rootOf).
  * - Owner unknown (no record, or a malformed one): no decision.

@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.68.0
+  version: 1.69.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -1851,9 +1851,9 @@ components:
                 missing: { type: array, items: { type: string } }
             - type: 'null'
         lost:
-          description: 'lost as the sweep reads it: `silent` (no inventory for 60 s), or its own report of its shared root'
+          description: 'lost as the sweep reads it: `silent` (no inventory for 60 s), or its own report of its shared root; (1.69.0) `recovering` too'
           type: [string, 'null']
-          enum: [silent, stale, unreachable, null]
+          enum: [silent, stale, unreachable, recovering, null]
         drain:
           oneOf: [{ $ref: '#/components/schemas/HostDrain' }, { type: 'null' }]
         drainCapable: { type: boolean, description: 'its agent reports `limits.drain`' }

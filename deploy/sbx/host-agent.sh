@@ -370,7 +370,9 @@
 #                            margin: a shared worker's ordinary stop is never read as stale, a
 #                            reboot); SBX_SHARED_PROBE_S and SBX_SHARED_CUT_S 1 to 30,
 #                            default 10 and 30; SBX_SHARED_MOUNT_S 1 to 120, default 120;
-#                            SBX_SHARED_RETRY_S 0 to 3600, default 60: sbx-shared-root.sh's bounds
+#                            SBX_SHARED_RETRY_S 0 to 3600, default 60; SBX_SHARED_PROBE_FAIL_S 0 to
+#                            600, default 20 (how long an open gate's probe fails before the check
+#                            closes it): sbx-shared-root.sh's bounds
 #                            (empty is the default), checked here with its ranges, whole seconds
 #                            without a leading zero, but for 0 for the probe, cut and mount bounds: the
 #                            script takes 0 as its own test seam ("has fired by the first check"),
@@ -572,7 +574,7 @@ check_settings() {
   # sbx-shared-root.sh's settings (it reads host-agent.env too), with its ranges but 0 for its probe,
   # cut and mount bounds (see the header). Empty is the default.
   local b lo hi
-  for b in SBX_SHARED_STALE_S:45:600 SBX_SHARED_PROBE_S:1:30 SBX_SHARED_CUT_S:1:30 SBX_SHARED_MOUNT_S:1:120 SBX_SHARED_RETRY_S:0:3600 SBX_SHARED_STOPPED_S:2:30; do
+  for b in SBX_SHARED_STALE_S:45:600 SBX_SHARED_PROBE_S:1:30 SBX_SHARED_CUT_S:1:30 SBX_SHARED_MOUNT_S:1:120 SBX_SHARED_RETRY_S:0:3600 SBX_SHARED_PROBE_FAIL_S:0:600 SBX_SHARED_STOPPED_S:2:30; do
     v="${b%%:*}" lo="${b#*:}" hi="${b##*:}"
     lo="${lo%:*}"
     [[ -z "${!v:-}" ]] || { [[ "${!v}" =~ ^(0|[1-9][0-9]{0,3})$ ]] && ((${!v} >= lo && ${!v} <= hi)); } ||

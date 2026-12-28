@@ -830,8 +830,12 @@ and the 60 s of silence. For a host lost by its report, the lapsed live marker s
 detached. Which `sharedRoot` counts is the later report of the stored one and the in-memory one, by
 its time, as for the silence; the state is stored with the host's record in `sbx:host-fence`, so a
 control-plane restart does not forget a `stale` host. A host lost by its report waits the full
-`T_fence` from `orphanAt`: the report starts the clock, it does not shorten it. `recovering` is not
-lost (it is bounded by the recovery's own bounds), and neither is `unknown` (a value that does not
+`T_fence` from `orphanAt`: the report starts the clock, it does not shorten it. `recovering` is
+lost too (since the release gate, API 1.69.0): a recovery is bounded, but one whose remount keeps
+failing is asked again every `SBX_SHARED_RETRY_S`, so a host that lost its storage alternates
+`unreachable` and `recovering`, and a mark cleared at each `recovering` never reaches `T_fence`. A
+recovery that succeeds ends within its own bounds (about 270 s), inside `T_fence`. `unknown` is not
+lost (a value that does not
 parse, or none from an agent that reports `freezeS`), which counts only through silence. Every
 unknown fails closed:
 
@@ -1500,7 +1504,7 @@ live worker once the old one stops (`no live worker`, once), and the next mint w
 | `SBX_MIGRATE_RESERVE_KB`        | host (`host-agent.env`, read by the move script) | 1048576             | Free space, in KiB, a copy across filesystems keeps on the target after the keys' allocated size; a rename needs none (v0.16, §10 item 6)                                                                                                                                                                                                                                      |
 | `SBX_SHARED_STOPPED_S`          | host (`host-agent.env`)                          | 10                  | 2–30: how long a shared worker stays stopped (`SIGSTOP`, `ptrace`, a frozen cgroup) before the stopped-worker watch (`sbx-shared-watch.service`) kills it and cuts the shared mount under it (v0.15, §6.4)                                                                                                                                                                     |
 | `T_watch`                       | host (from `SBX_SHARED_STOPPED_S`)               | 20                  | `SBX_SHARED_STOPPED_S` + 2 × 5 s (the watch's heartbeat window, charged twice), at most 40; reported as `stopWatchS` only while the watch runs with a heartbeat at most 5 s old, and taken beside `T_flush` as their larger. Not a setting of its own (v0.15, §6.4)                                                                                                            |
-| `SBX_SHARED_STALE_S`            | host (`host-agent.env`)                          | 60                  | 45–600 (above the worker unit's `TimeoutStopSec=30` and a margin): how long recovery waits for the stopped shared workers' cgroups to empty before it reports `stale`. Beside it, the other bounds of `sbx-shared-root.sh`: `SBX_SHARED_PROBE_S` (1–30, 10), `SBX_SHARED_CUT_S` (1–30, 30), `SBX_SHARED_MOUNT_S` (1–120, 120), `SBX_SHARED_RETRY_S` (0–3600, 60) (v0.14, §6.7) |
+| `SBX_SHARED_STALE_S`            | host (`host-agent.env`)                          | 60                  | 45–600 (above the worker unit's `TimeoutStopSec=30` and a margin): how long recovery waits for the stopped shared workers' cgroups to empty before it reports `stale`. Beside it, the other bounds of `sbx-shared-root.sh`: `SBX_SHARED_PROBE_S` (1–30, 10), `SBX_SHARED_CUT_S` (1–30, 30), `SBX_SHARED_MOUNT_S` (1–120, 120), `SBX_SHARED_RETRY_S` (0–3600, 60) (v0.14, §6.7), `SBX_SHARED_PROBE_FAIL_S` (0–600, 20: how long an open gate's probe fails before the check closes it, release gate) |
 
 `T_flush` and `T_freeze` are constants of the worker build, and `T_detect` follows from
 `SH_RELAY_LIVENESS`. The host agent reports them with `T_self`, `T_fsync` and the Ceph settings
