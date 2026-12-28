@@ -293,13 +293,13 @@ the credentials the host swaps in:
   mocactl sbx credentials delete NAME            delete one
 
 templates: what a sandbox is created from:
-  mocactl sbx templates list [--mine] [--all] [--json]
+  mocactl sbx templates list [--mine | --owner SUBJECT] [--all] [--json]
                                                  the templates a sandbox can be created from: kind,
                                                  onboarding, readiness, tags, the memory each of
                                                  yours is charged now, and where a failed build
                                                  ended. Retired ones are left out (yours stay while
-                                                 charged) and counted; --all lists them, --mine
-                                                 only yours. --json is the server's list, unfiltered
+                                                 charged) and counted; --all lists them. --mine or
+                                                 --owner lists one owner's; --json is unfiltered
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap

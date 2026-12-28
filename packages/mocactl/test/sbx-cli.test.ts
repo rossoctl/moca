@@ -1422,7 +1422,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(err).toMatch(
       /^sbx: templates needs a subcommand; to list the templates, use 'mocactl sbx templates list'\nusage:\n/,
     );
-    expect(err).toContain('mocactl sbx templates list [--mine] [--all] [--json]');
+    expect(err).toContain('mocactl sbx templates list [--mine | --owner SUBJECT] [--all] [--json]');
     expect(err).toContain('mocactl sbx templates create --spec F');
     expect(err).not.toContain('mocactl sbx credentials');
     expect(io.outs.join('')).toBe('');
@@ -2261,8 +2261,19 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     expect(io.errs.join('\n')).toContain(
       '--all only applies to list, templates list, templates deactivate and credentials scope',
     );
-    expect(await sbxMain(['templates', 'show', 'my-python', '--mine'], env, io, opts)).toBe(2);
-    expect(io.errs.join('\n')).toContain('--mine only applies to templates list');
+    for (const [argv, said] of [
+      [['templates', 'show', 'my-python', '--mine'], '--mine only applies to templates list'],
+      [
+        ['templates', 'show', 'my-python', '--owner', 'github:2'],
+        '--owner only applies to templates list',
+      ],
+      [['templates', 'list', '--mine', '--owner', 'github:2'], 'give --mine or --owner, not both'],
+      [['templates', 'list', '--owner', ' '], '--owner needs a subject'],
+    ] as const) {
+      io.errs.length = 0;
+      expect(await sbxMain([...argv], env, io, opts), argv.join(' ')).toBe(2);
+      expect(io.errs.join('\n')).toContain(said);
+    }
     expect(cp.calls).toEqual([]);
   });
 

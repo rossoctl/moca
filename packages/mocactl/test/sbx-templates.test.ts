@@ -313,7 +313,7 @@ describe('templates list: retired templates, --mine, --all and MEMORY', () => {
     expect(w.out()).toMatch(/^new .*\nold /m);
   });
 
-  it('--all lists every template, --mine only yours, and the two combine', async () => {
+  it('--all lists every template, --mine only yours, --owner only theirs, and they combine', async () => {
     const w = listing();
     // The table's ids: the rows before the blank line that comes before the count.
     const ids = () =>
@@ -336,17 +336,24 @@ describe('templates list: retired templates, --mine, --all and MEMORY', () => {
     );
     expect(await w.run(['templates', 'list', '--mine', '--all'])).toBe(0);
     expect(ids()).toEqual(['mine', 'mine-old', 'mine-held']);
+    // Another owner's: their retired one is left out (it is not charged to the caller).
+    expect(await w.run(['templates', 'list', '--owner', 'github:2'])).toBe(0);
+    expect(w.out()).toMatch(/^theirs .*\n\n1 retired template not shown/m);
+    expect(await w.run(['templates', 'list', '--owner', ' github:2 ', '--all'])).toBe(0);
+    expect(ids()).toEqual(['theirs-old', 'theirs']);
+    expect(await w.run(['templates', 'list', '--owner', 'github:9'])).toBe(0);
+    expect(w.out()).toBe('');
   });
 
-  it('--json is every template the server sent; --json with --mine or --all is refused', async () => {
+  it('--json is every template the server sent; --json with --mine, --owner or --all is refused', async () => {
     const w = listing();
     expect(await w.run(['templates', 'list', '--json'])).toBe(0);
     expect(JSON.parse(w.out()).map((t: { id: string }) => t.id)).toEqual(
       templates.map((t) => t.id),
     );
     const sent = w.cp.calls.length;
-    for (const flag of ['--mine', '--all']) {
-      expect(await w.run(['templates', 'list', '--json', flag])).toBe(SBX_EXIT.usage);
+    for (const [flag, ...value] of [['--mine'], ['--all'], ['--owner', 'github:2']]) {
+      expect(await w.run(['templates', 'list', '--json', flag!, ...value])).toBe(SBX_EXIT.usage);
       expect(w.out()).toBe('');
       expect(w.err()).toContain(
         `--json prints every template the server sends; ${flag} filters the table only`,

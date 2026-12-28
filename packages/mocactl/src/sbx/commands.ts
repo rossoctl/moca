@@ -609,11 +609,12 @@ const allRetired = (t: SbxTemplate): boolean =>
 
 /**
  * `sbx templates list`. The table leaves out retired templates unless `all`, but keeps the caller's
- * own while charged, or when the quota is unreadable. `--json` is unfiltered.
+ * own while charged, or when the quota is unreadable. `mine` or `owner`: only that subject's.
+ * `--json` is unfiltered.
  */
 export async function cmdTemplates(
   c: SbxCtx,
-  o: { mine?: boolean; all?: boolean } = {},
+  o: { mine?: boolean; owner?: string; all?: boolean } = {},
 ): Promise<number> {
   try {
     if (c.json) {
@@ -635,7 +636,11 @@ export async function cmdTemplates(
     const own = (t: SbxTemplate) => me !== undefined && t.owner === me;
     const shown = (t: SbxTemplate) =>
       o.all || !allRetired(t) || (own(t) && (quota === undefined || charged.has(t.id)));
-    const pool = o.mine ? all.filter(own) : all;
+    const pool = o.mine
+      ? all.filter(own)
+      : o.owner !== undefined
+        ? all.filter((t) => t.owner === o.owner)
+        : all;
     const ts = pool.filter(shown);
     const left = pool.length - ts.length;
     if (quota === undefined && !o.all && ts.some((t) => allRetired(t))) {
