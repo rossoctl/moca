@@ -834,7 +834,7 @@ control-plane restart does not forget a `stale` host. A host lost by its report 
 lost too (since the release gate, API 1.69.0): a recovery is bounded, but one whose remount keeps
 failing is asked again every `SBX_SHARED_RETRY_S`, so a host that lost its storage alternates
 `unreachable` and `recovering`, and a mark cleared at each `recovering` never reaches `T_fence`. A
-recovery that succeeds ends within its own bounds (about 270 s), inside `T_fence`. `unknown` is not
+recovery that succeeds ends within its own bounds (at most 300 s at the defaults: the lock 20, the cut 30, the writers' stop 60, the wait for the watch's cuts 30, the detach 30, the remount 120 and the probe 10), inside `T_fence`. `unknown` is not
 lost (a value that does not
 parse, or none from an agent that reports `freezeS`), which counts only through silence. Every
 unknown fails closed:

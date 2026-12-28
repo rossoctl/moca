@@ -6499,7 +6499,7 @@ paths:
                         it; `stale`, a process outlived the cut or the fresh mount failed its
                         probe, until a reboot; `unreachable`, the root is not mounted or does not
                         write, or the remount failed or has no configuration; `unknown`, the agent could not
-                        read the state. `stale` and `unreachable` make the host lost; only `ok`
+                        read the state. `stale`, `unreachable` and (1.69.0) `recovering` make the host lost; only `ok`
                         makes it a move target
                     since:
                       type: number

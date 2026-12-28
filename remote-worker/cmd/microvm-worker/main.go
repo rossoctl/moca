@@ -1387,6 +1387,6 @@ func main() {
 		}
 		backoff = nextBackoff(backoff)
 	}
-	lf.awaitFence()
+	lf.awaitFence(g.Fired)
 	log.Println("microvm-worker: stopped")
 }

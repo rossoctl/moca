@@ -126,8 +126,10 @@ export function rootOf(
  * too (release gate 2026-12-28): its gate is closed and its workers stopped, and a recovery whose
  * remount keeps failing is asked again every SBX_SHARED_RETRY_S, so a host that lost its storage
  * alternates `unreachable` and `recovering`; were `recovering` not lost, each one would clear the
- * mark and T_fence would never run out. A recovery that succeeds ends within its own bounds (about
- * 270 s at the defaults), inside T_fence, so it opens the gate before any move.
+ * mark and T_fence would never run out. A recovery that succeeds ends within its own bounds (at
+ * most 300 s at the defaults: the lock 20, the cut 30, the writers' stop 60, the wait for the
+ * watch's cuts 30, the detach 30, the remount 120 and the probe 10), inside T_fence (336 s), so it
+ * opens the gate before any move.
  */
 export const lostRoot = (s: SharedRootState | undefined): boolean =>
   s === 'stale' || s === 'unreachable' || s === 'recovering';

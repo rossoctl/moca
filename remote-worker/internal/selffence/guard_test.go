@@ -23,6 +23,22 @@ func TestDetachedBeforeAnyAttachDoesNotFence(t *testing.T) {
 	}
 }
 
+func TestFiredIsSetWhenATriggerWins(t *testing.T) {
+	g, clk, _ := newTestGuard(t, nil)
+	if g.Fired() {
+		t.Fatal("Fired before any trigger")
+	}
+	g.Attached()
+	g.Detached()
+	if g.Fired() {
+		t.Fatal("Fired with the relay timer only armed")
+	}
+	clk.timers[0].fire()
+	if !g.Fired() {
+		t.Fatal("not Fired after the relay timer fenced")
+	}
+}
+
 func TestRelayLossFencesAfterSelfFenceAfter(t *testing.T) {
 	g, clk, fs := newTestGuard(t, nil)
 	g.Attached()

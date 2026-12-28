@@ -1142,18 +1142,24 @@ func TestShutdownDuringAFenceWaitsForTheFence(t *testing.T) {
 	t.Cleanup(func() { blockForever = prevBlock })
 
 	var none *lateFence
-	none.awaitFence()
+	none.awaitFence(func() bool { return true })
 	r := newFenceRig(t)
 	lf := newLateFence(r.ops("", true))
-	lf.awaitFence()
+	lf.awaitFence(func() bool { return false })
+	lf.awaitFence(nil)
 	if blocked != 0 {
 		t.Fatalf("no fence fired: blocked %d times, want a return", blocked)
 	}
+	// The guard won its fence, but lateFence.fence has not run yet (PR #1461 review): a block.
+	lf.awaitFence(func() bool { return true })
+	if blocked != 1 {
+		t.Fatalf("a fence the guard began: blocked %d times, want one block", blocked)
+	}
 	lf.fence(storageLost)
 	<-r.exited
-	lf.awaitFence()
-	if blocked != 1 {
-		t.Fatalf("fired fence: blocked %d times, want one block", blocked)
+	lf.awaitFence(func() bool { return false })
+	if blocked != 2 {
+		t.Fatalf("fired fence: blocked %d times, want two blocks", blocked)
 	}
 }
 

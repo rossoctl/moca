@@ -973,14 +973,14 @@ re-attach clears the mark, and so does a report that is neither silent nor `stal
 or `recovering`; a report that still says one of those keeps it, so a host whose remount keeps
 failing, and alternates `unreachable` and `recovering`, has its builds moved at the end of the wait.
 
-**A recovery that succeeds should end inside `T_fence`.** Its steps are bounded by
-`SBX_SHARED_PROBE_S` + 10 (the lock), `SBX_SHARED_CUT_S` (the cut), `SBX_SHARED_STALE_S` (the
-writers' stop), `SBX_SHARED_MOUNT_S` (the remount) and `SBX_SHARED_PROBE_S` (the probe): about
-270 s at the defaults, inside the default `T_fence` of 336 s, so the gate opens again before any
-move. Raised toward their limits (`SBX_SHARED_STALE_S` up to 600), the sum can pass `T_fence`, and
-a host whose recovery would have succeeded has its builds moved all the same: safe, since the
-recovery cuts the mount first, but not needed. Keep the sum below `T_fence`
-(`mocactl sbx admin failover` prints it).
+**A recovery that succeeds should end inside `T_fence`.** Its steps are bounded by the lock
+(`SBX_SHARED_PROBE_S` plus 10, 20 s), the cut (`SBX_SHARED_CUT_S`, 30), the writers' stop
+(`SBX_SHARED_STALE_S`, 60), the wait for the watch's cuts (`SBX_SHARED_CUT_S`, 30), the detach (30),
+the remount (`SBX_SHARED_MOUNT_S`, 120) and the probe (`SBX_SHARED_PROBE_S`, 10): at most 300 s at
+the defaults, inside the default `T_fence` of 336 s, so the gate opens again before any move. Raised
+toward their limits (`SBX_SHARED_STALE_S` up to 600), the sum can pass `T_fence`, and a host whose
+recovery would have succeeded has its builds moved all the same: safe, since the recovery cuts the
+mount first, but not needed. Keep the sum below `T_fence` (`mocactl sbx admin failover` prints it).
 
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
@@ -1060,7 +1060,7 @@ One mount serves every worker on the host, so a 76 takes the host's other shared
 their Execs in flight fail as in a relay drop, and recovery stops them. A clean 75 never cuts.
 
 **The agent's check probes an open gate too.** Every wanted run's check writes, fsyncs and reads
-back its probe file under `SBX_SHARED`, whatever the state, so a storage loss no worker's fence
+back its probe file under `SBX_SHARED` when the root is mounted, an open (`ok`) gate included, so a storage loss no worker's fence
 reports is found as well: no shared worker running, one stuck in D state on the dead mount, or one
 stopped in the middle of its fence. A failed probe on `ok` is logged once
 (`... once; checked again before the gate closes`); one still failing `SBX_SHARED_PROBE_FAIL_S`

@@ -29,11 +29,13 @@ release gate 2026-12-28). Additive:
   orphaned and wait `T_fence` as for `unreachable`; a mark set while the host reported
   `unreachable` is kept through a `recovering` report. Before, each `recovering` report cleared the
   mark, so a host whose remount kept failing (a recovery asked again every `SBX_SHARED_RETRY_S`)
-  never had its builds taken over. A recovery that succeeds ends within its own bounds, about 270 s
-  at the defaults, inside `T_fence` (336 s), so it reopens the gate before any move. That holds
-  while `SBX_SHARED_PROBE_S` + 10 + `SBX_SHARED_CUT_S` + `SBX_SHARED_STALE_S` + `SBX_SHARED_MOUNT_S`
-  - `SBX_SHARED_PROBE_S` stays below `T_fence`; a host tuned past it has its builds moved even when
-    its recovery would have succeeded (safe: the recovery cuts the mount first).
+  never had its builds taken over. A recovery that succeeds ends within its own bounds, at most 300 s
+  at the defaults (the lock (`SBX_SHARED_PROBE_S` plus 10, 20 s), the cut (`SBX_SHARED_CUT_S`, 30),
+  the writers' stop (`SBX_SHARED_STALE_S`, 60), the wait for the watch's cuts (`SBX_SHARED_CUT_S`,
+  30), the detach (30), the remount (`SBX_SHARED_MOUNT_S`, 120) and the probe (`SBX_SHARED_PROBE_S`,
+  10)), inside `T_fence` (336 s), so it reopens the gate before any move. A host tuned so that their
+  sum passes `T_fence` has its builds moved even when its recovery would have succeeded (safe: the
+  recovery cuts the mount first).
 
 ## 1.68.0
 
