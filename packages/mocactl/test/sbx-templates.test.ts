@@ -339,6 +339,9 @@ describe('templates list: retired templates, --mine, --all and MEMORY', () => {
     // Another owner's: their retired one is left out (it is not charged to the caller).
     expect(await w.run(['templates', 'list', '--owner', 'github:2'])).toBe(0);
     expect(w.out()).toMatch(/^theirs .*\n\n1 retired template not shown/m);
+    expect(w.out()).not.toContain('MEMORY'); // the charges are the caller's, not theirs
+    expect(await w.run(['templates', 'list', '--owner', 'github:1'])).toBe(0);
+    expect(w.out()).toContain('6400 MiB');
     expect(await w.run(['templates', 'list', '--owner', ' github:2 ', '--all'])).toBe(0);
     expect(ids()).toEqual(['theirs-old', 'theirs']);
     expect(await w.run(['templates', 'list', '--owner', 'github:9'])).toBe(0);

@@ -671,8 +671,12 @@ export async function cmdTemplates(
     const withOnboarding = ts.some((t) => t.onboarding !== undefined);
     const withReadiness = ts.some((t) => t.readiness !== undefined);
     const withTags = ts.some((t) => t.tags !== undefined);
-    // MEMORY when the quota names an allowance; `-` where nothing is charged to the caller.
-    const withMemory = typeof quota?.memory === 'object' && quota.memory !== null;
+    // MEMORY when the quota names an allowance; `-` where nothing is charged to the caller. Left
+    // out for another owner's list: the charges are the caller's.
+    const withMemory =
+      typeof quota?.memory === 'object' &&
+      quota.memory !== null &&
+      (o.owner === undefined || o.owner === me);
     const header = [
       'ID',
       ...(withKind ? ['KIND'] : []),
