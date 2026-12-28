@@ -724,16 +724,23 @@ check() {
   # dead mount stays populated for good, and only the recovery's cut frees it (plan 4b Task 8).
   if [[ "$s" == ok ]]; then
     now="$(date +%s)"
-    since="$(cat "$STATE/.probe-failed" 2>/dev/null || true)"
-    # A stamp from long ago (the checks stopped after one failure: the agent's timer stopped, the
-    # host suspended) says nothing of the previous check: this failure is a first one again.
-    if [[ "$since" =~ ^[0-9]+$ ]] && ((now - since > 2 * PROBE_FAIL_S + 30)); then since=''; fi
+    # .probe-failed holds `<first> <last>`: the first failed check of this run of failures, and the
+    # latest. The count is reset only when the checks themselves stopped after a failure (the
+    # agent's timer stopped, the host suspended): `last` older than RECOVER_BOUND_S. Never by the
+    # first failure's age, which a lasting failure only grows, nor by a bound under the checks' own
+    # cadence (a wanted run every 15 s after the last ended, each with a probe of up to
+    # SBX_SHARED_PROBE_S and an inventory POST of up to 60 s): PR #1461 review.
+    since='' last=''
+    read -r since last _ <"$STATE/.probe-failed" 2>/dev/null || true
+    [[ "$last" =~ ^[0-9]+$ ]] || last="$since"
+    if [[ "$since" =~ ^[0-9]+$ ]] && ((now - last > RECOVER_BOUND_S)); then since=''; fi
     if ! [[ "$since" =~ ^[0-9]+$ ]]; then
-      echo "$now" >"$STATE/.probe-failed"
+      echo "$now $now" >"$STATE/.probe-failed"
       log check state ok why "$why: once; checked again before the gate closes"
       return 0
     fi
     if ((now - since < PROBE_FAIL_S)); then
+      echo "$since $now" >"$STATE/.probe-failed"
       log check state ok why "$why: failing since $since; the gate closes at $((since + PROBE_FAIL_S))"
       return 0
     fi

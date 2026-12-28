@@ -639,12 +639,27 @@ SBX_SHARED_PROBE_FAIL_S=0 sr check || fail "check exited $?"
 # A stamp from long ago (the checks stopped after one failure) is no previous check: a first failure again.
 rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/recover-"*; sr check || fail "check exited $?"
 [[ "$(state)" == ok ]] || fail "the recovery did not reopen the gate for the stale-stamp case: $(state)"
-touch "$MOCK_STATE/probe-fail"; echo 1000 >"$SBX_SHARED_STATE/.probe-failed"
+touch "$MOCK_STATE/probe-fail"; echo '1000 1000' >"$SBX_SHARED_STATE/.probe-failed"
 sr check || fail "check exited $?"
-[[ "$(state)" == ok && "$(cat "$SBX_SHARED_STATE/.probe-failed")" != 1000 ]] || fail "a stamp from long ago closed the gate on one failure: $(state)"
+[[ "$(state)" == ok && "$(cut -d' ' -f1 "$SBX_SHARED_STATE/.probe-failed")" != 1000 ]] || fail "a stamp from long ago closed the gate on one failure: $(state)"
 grep -q 'once; checked again before the gate closes' "$TMP/out" || fail 'a stale stamp was not read as a first failure'
-rm -f "$MOCK_STATE/probe-fail"
-pass 'check: an ok root whose probe fails is said once and left; a failure that holds SBX_SHARED_PROBE_FAIL_S closes the gate and asks for a recovery, whatever shared worker is left; a healthy probe clears the count; a stamp from long ago is a first failure again'
+# A lasting failure whose checks run slower than any short slack (PR #1461 review): checks 45 s
+# apart with SBX_SHARED_PROBE_FAIL_S=0, and at the defaults a first failure 200 s ago whose last
+# check was 85 s ago (an inventory POST hanging 60 s), both close the gate.
+n="$(date +%s)"; echo "$((n - 45)) $((n - 45))" >"$SBX_SHARED_STATE/.probe-failed"
+SBX_SHARED_PROBE_FAIL_S=0 sr check || fail "check exited $?"
+[[ "$(state)" == unreachable && -f "$SBX_SHARED_STATE/recover-agent-check" ]] || fail "checks 45 s apart with SBX_SHARED_PROBE_FAIL_S=0 did not close the gate: $(state)"
+rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/recover-"*; sr check || fail "check exited $?"
+[[ "$(state)" == ok ]] || fail "the gate did not reopen: $(state)"
+touch "$MOCK_STATE/probe-fail"; n="$(date +%s)"; echo "$((n - 200)) $((n - 85))" >"$SBX_SHARED_STATE/.probe-failed"
+sr check || fail "check exited $?"
+[[ "$(state)" == unreachable ]] || fail "a failure since 200 s, last checked 85 s ago, did not close the gate at the defaults: $(state)"
+rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/recover-"*; sr check || fail "check exited $?"
+# A failure inside the window records its check: <first> stays, <last> moves.
+touch "$MOCK_STATE/probe-fail"; sr check || fail "check exited $?"; sr check || fail "check exited $?"
+read -r f1 l1 <"$SBX_SHARED_STATE/.probe-failed"; [[ "$f1" =~ ^[0-9]+$ && "$l1" =~ ^[0-9]+$ ]] && ((l1 >= f1)) || fail "the stamp is not <first> <last>: $(cat "$SBX_SHARED_STATE/.probe-failed")"
+rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/.probe-failed"
+pass 'check: an ok root whose probe fails is said once and left; a failure that holds SBX_SHARED_PROBE_FAIL_S closes the gate and asks for a recovery, whatever shared worker is left; a healthy probe clears the count; a stamp whose last check is long past is a first failure again, and a lasting failure on slow checks still closes the gate'
 
 # The recovery marker (armed): workers arm their gate from it. Every check and recover with
 # SBX_SHARED writes it, whole (a temporary name, then a rename), before anything else, so before any
