@@ -3417,6 +3417,12 @@ MOCK_NOW=100 sai || fail 'the running shared run failed'
 : >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
 MOCK_NOW=100 sai || fail 'the unshared start run failed'
 [[ ! -e "$TMP/state/token-requests" ]] && grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'an unshared start asked for a token, or did not start'
+# Shared but operator-installed (neither agent line in the manifest): started with no request.
+printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
+cp "$TMP/manifest" "$TMP/manifest.keep"; grep -vE "^agent-install(ing|ed) $WA( |\$)" "$TMP/manifest.keep" >"$TMP/manifest" || true
+MOCK_NOW=100 sai || fail 'the operator-installed shared start run failed'
+[[ ! -e "$TMP/state/token-requests" ]] && grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'an operator-installed shared start asked for a token, or did not start'
+mv -f "$TMP/manifest.keep" "$TMP/manifest"
 # A refused renewal: started on the old token, an error line.
 printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
 cp "$TF" "$TMP/token.before"; printf 503 >"$TMP/state/token-status"; echo '{"error":"redis_unavailable"}' >"$TMP/state/token-answer"
@@ -3424,7 +3430,7 @@ MOCK_NOW=100 sai || fail 'the refused-renewal start run failed'
 grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" && cmp -s "$TF" "$TMP/token.before" || fail 'a refused renewal did not start the worker on its old token'
 grep -q "token renewal for $WA refused: 503" "$TMP/out" || fail 'the refused start renewal is not an error line'
 rm -f "$TMP/state/token-"*; rm -rf "$TMP/shared" "$TMP/shared-state/.agent-held"
-pass 'a stopped shared agent-installed worker gets a new token before it starts (said, renewed first); a running or an unshared one asks for none; a refused renewal starts it on the old token'
+pass 'a stopped shared agent-installed worker gets a new token before it starts (said, renewed first); a running, an unshared or an operator-installed one asks for none; a refused renewal starts it on the old token'
 
 # 31. The long-poll wanted read (#1281, SBX_AGENT_WANTED_WAIT_S): with it, a --wanted-only run reads
 #     the state with wait=0 (for its version), holds a read with since=<that version>, then reports

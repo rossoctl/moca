@@ -2332,6 +2332,15 @@ build this host still holds, the agent gets a new token once half its life is go
 `.token.times`; a missing or malformed times file means now), and replaces both files. Each renewal
 is logged `{"agent":"renewed","worker":"<id>"}`.
 
+- A refusal or no answer keeps the old token (the worker runs on with it, and reconnects with
+  whatever the file holds), with an error line
+  (`token renewal for <worker> refused: <status> <code>; the old token stays`), and is retried next
+  run.
+- A `403` or `404` (the deployment turned worker tokens off, or the control plane no longer issues
+  for the build, as for a retired build still running) is said once per worker until the answer
+  changes (`/srv/sbx/renew-refused/<worker>` holds the answer said). No answer, or another status,
+  is said every run.
+
 **A renewal at each start, on a shared host.** With `SBX_SHARED`, the agent also renews a stopped
 agent-installed shared worker's token just before it starts the worker (logged with
 `"why":"start"`). A start there follows a stop: a release, a drain, a crash takeover onto a host
@@ -2341,15 +2350,6 @@ epoch of its last run on this host, and the relay refuses it once the ownership 
 carries the record's epoch. Before this, such a worker reconnected every 30 to 45 s, refused each
 time, until its token's half-life renewal, and its sandboxes waited `activating`. A refused renewal
 or no answer starts the worker on its old token, as before. `SBX_AGENT_RENEW=0` turns this off too.
-
-- A refusal or no answer keeps the old token (the worker runs on with it, and reconnects with
-  whatever the file holds), with an error line
-  (`token renewal for <worker> refused: <status> <code>; the old token stays`), and is retried next
-  run.
-- A `403` or `404` (the deployment turned worker tokens off, or the control plane no longer issues
-  for the build, as for a retired build still running) is said once per worker until the answer
-  changes (`/srv/sbx/renew-refused/<worker>` holds the answer said). No answer, or another status,
-  is said every run.
 
 ### Installs off, renewals on
 
