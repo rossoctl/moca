@@ -6460,8 +6460,8 @@ paths:
         fails over until every shared host reports it.
 
         `sharedRoot` (1.66.0) is optional, sent with `fence` by a host from this release on: the
-        state of its shared mount, `{state, since, reason}`. A host that reports `stale` or
-        `unreachable` is lost: its builds are marked orphaned while it still reports, and move
+        state of its shared mount, `{state, since, reason}`. A host that reports `stale`,
+        `unreachable` or (1.69.0) `recovering` is lost: its builds are marked orphaned while it still reports, and move
         after the full wait. Only a host that reports `ok` is a move target. `unknown` (the agent
         could not read the state), a value that does not parse, or none beside `fence.freezeS` are
         kept as `unknown`: never a target, and lost only by silence. The control plane keeps it

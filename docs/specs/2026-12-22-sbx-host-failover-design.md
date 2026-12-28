@@ -746,7 +746,7 @@ workspace, a lease state or anything another host reads.
 2. The control plane counts the build **orphaned** when its worker detached without a clean stop and
    its host agent is not reporting. A worker that crashes on a healthy host is restarted there by
    systemd, as today, and is no orphan: a live, healthy agent cancels the clock. As built (plan
-   4b), a host whose agent reports its shared root `stale` or `unreachable` (§6.7) is lost too,
+   4b), a host whose agent reports its shared root `stale`, `unreachable` or `recovering` (§6.7) is lost too,
    though it keeps reporting: it can no longer write, its gated workers have detached, and its
    builds are orphaned without waiting for its silence.
 3. It waits `T_fence` from the moment it first saw the orphan:
@@ -823,7 +823,7 @@ replica, only with `SH_FAILOVER=1`) marks the build when it first observes the o
 writing `orphanAt` on the ownership record (`markOrphan`, §6.2). The condition is: the owner's
 stored report says `shared` (it runs with `SBX_SHARED`), its last inventory, the later of the stored
 time and this replica's in-memory one, is over 60 s old (`HOST_SILENT_S`) or reports its
-`sharedRoot` `stale` or `unreachable` (v0.14), and the record's live marker is absent or at least
+`sharedRoot` `stale`, `unreachable` or `recovering` (v0.14), and the record's live marker is absent or at least
 `SH_OWNER_LIVE_SECONDS` old. That moment is at or after the detach, so the argument below (the clock
 starts no earlier than the relay's detach) still holds, at the cost of up to one sweep interval more
 and the 60 s of silence. For a host lost by its report, the lapsed live marker shows its workers
@@ -1426,7 +1426,7 @@ host recovers:
 `unreachable`, each `{since, reason}`; no file is `unknown`. `stale` is sticky: nothing but a reboot
 (which clears the tmpfs) replaces it. The inventory carries `sharedRoot: {state, since, reason?}`
 from `sbx-shared-root.sh status`; a status that fails or does not parse is sent as `unknown`. A
-host that reports `stale` or `unreachable` is lost to the control plane (§6.4), and its gate stays
+host that reports `stale`, `unreachable` or `recovering` is lost to the control plane (§6.4), and its gate stays
 shut until the root probes healthy again (`unreachable`) or the host is rebooted (`stale`).
 
 **Verified (§9 item 6, §9.4).** On the deployment's kernel, `umount -f` freed calls stuck in D state
@@ -2033,7 +2033,7 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
 shared, templates copied; per-build ownership with an epoch and fence-by-waiting instead of Ceph
 eviction; fsync before an exec is reported done; the change to self-serve spec §3.2 (tokens for every
 holder, not only the builder). Its v0.14 note records plan 4b: a fence with storage in doubt
-force-unmounts the shared root, the host recovers it, and a host's own `stale` or `unreachable`
+force-unmounts the shared root, the host recovers it, and a host's own `stale`, `unreachable` or `recovering`
 report starts a takeover. Its v0.15 note records plan 4c: a drain releases ownership with an
 epoch-checked move on the host's attested stop, with no fence wait, and the host watches for a
 stopped shared worker and cuts the mount under it, which closes v0.14's known limit. Its v0.16 note
@@ -2073,7 +2073,7 @@ records rewritten after the files, and a moved build's owner gets its egress cre
 - **The worker cuts the shared mount** on storage in doubt (`umount2(MNT_FORCE)`, exit 76), rather than the host agent alone, whose chain from the worker's exit has an unbounded latency; the host still recovers the mount, in its own namespace (§6.7, v0.14).
 - **A frozen fence does not flush**: every result was fsynced before it was reported, so a flush would only delay the cut (§6.4, v0.14).
 - **The liveness frame is claimed only when required**: `-fence-times` reports `detectS` 15 only for a worker that refuses a relay without frames, since what a worker enforces, not what it last saw, bounds the wait (§6.4, v0.14).
-- **A `stale` or `unreachable` report starts the clock but does not shorten it**: the full `T_fence` still runs from `orphanAt` (§6.4, v0.14).
+- **A `stale`, `unreachable` or `recovering` report starts the clock but does not shorten it**: the full `T_fence` still runs from `orphanAt` (§6.4, v0.14).
 - **No device-number check on a fresh mount**: the probe decides, since a freed number is reused (§6.7, §9.4).
 - **`T_fsync` = 30 s**, below `session_timeout`; exceeding it fails the exec and fences the worker (§6.7).
 - **`503 host_unavailable` with `Retry-After`** while a sandbox waits, and a new lease end reason

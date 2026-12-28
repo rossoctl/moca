@@ -414,7 +414,7 @@ export function unitsOf(
  * - Owner silent by its reports, but this process's sweep started (startedMs) at most silentS ago:
  *   no mark and no move. After a control-plane outage every persisted `at` is old because nobody
  *   listened, not because the hosts were silent; their next inventory comes within the grace. The
- *   grace answers silence only: a fresh `stale` or `unreachable` report is marked at once, and waits
+ *   grace answers silence only: a fresh `stale`, `unreachable` or `recovering` report is marked at once, and waits
  *   the full T_fence from the mark. A mark already set is kept, neither cleared (the wait would
  *   restart) nor acted on, but its wait or stuck is decided as below, so the mint and the create
  *   answer it from the start (#1453); without the target check, since no host has reported to this

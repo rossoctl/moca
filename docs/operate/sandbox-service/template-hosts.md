@@ -728,7 +728,7 @@ orphaned, waits `T_fence`, and moves the build's ownership to another host that 
 copy. That host's agent starts the worker, which attaches with the new owner epoch, and the next
 Exec runs there against the same workspace. The old host, if it comes back, can no longer attach
 its worker: its token's epoch is below the record's. A host whose agent keeps reporting but says
-its shared root is `stale` or `unreachable` counts as lost too: it can no longer write
+its shared root is `stale`, `unreachable` or `recovering` counts as lost too: it can no longer write
 ([Shared-root recovery](#shared-root-recovery)).
 
 Only a store build on a host with `SBX_SHARED` moves. A declared template's worker that is not
@@ -1341,7 +1341,7 @@ The host table:
 | `HOST`     | every configured host, every host that reported to this replica or has a stored report, every owner a record names, and every draining host                                                                                                                                    |
 | `REPORTED` | the age of its last inventory, by the later of the stored and the in-memory one; `never`                                                                                                                                                                                       |
 | `ROOT`     | its `sharedRoot` state, by its newer report                                                                                                                                                                                                                                    |
-| `LOST`     | `silent` (no inventory for over 60 s), `stale` or `unreachable` (its own report): its builds follow the crash path (in the sweep's 60 s start-up grace no host is read silent, whatever this says)                                                                             |
+| `LOST`     | `silent` (no inventory for over 60 s), `stale`, `unreachable` or `recovering` (its own report): its builds follow the crash path (in the sweep's 60 s start-up grace no host is read silent, whatever this says)                                                               |
 | `FENCE`    | `ok` (its fence block has every term), `missing <terms>` (`stopWatchS` for a host without the stopped-worker watch), `none reported` (a shared host that sends no fence block: every term missing), `malformed` (its stored record does not parse), `-` (not shared, no block) |
 | `DRAIN`    | `draining`, or `draining (agent too old)` when its agent does not say `limits.drain`                                                                                                                                                                                           |
 | `OWNED`    | the builds whose ownership record names it                                                                                                                                                                                                                                     |
