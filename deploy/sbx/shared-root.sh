@@ -725,6 +725,9 @@ check() {
   if [[ "$s" == ok ]]; then
     now="$(date +%s)"
     since="$(cat "$STATE/.probe-failed" 2>/dev/null || true)"
+    # A stamp from long ago (the checks stopped after one failure: the agent's timer stopped, the
+    # host suspended) says nothing of the previous check: this failure is a first one again.
+    if [[ "$since" =~ ^[0-9]+$ ]] && ((now - since > 2 * PROBE_FAIL_S + 30)); then since=''; fi
     if ! [[ "$since" =~ ^[0-9]+$ ]]; then
       echo "$now" >"$STATE/.probe-failed"
       log check state ok why "$why: once; checked again before the gate closes"

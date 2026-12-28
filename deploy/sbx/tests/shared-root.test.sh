@@ -636,8 +636,15 @@ SBX_SHARED_PROBE_FAIL_S=0 sr check || fail "check exited $?"
 SBX_SHARED_PROBE_FAIL_S=0 sr check || fail "check exited $?"
 [[ "$(state)" == unreachable && "$(reason unreachable)" == probe_failed* && ! -e "$SBX_SHARED_STATE/ok" ]] || fail "a lasting failure on ok with a shared worker populated: $(state)"
 [[ -f "$SBX_SHARED_STATE/recover-agent-check" && ! -e "$SBX_SHARED_STATE/.probe-failed" ]] || fail 'no recovery asked for a lasting failure on ok'
+# A stamp from long ago (the checks stopped after one failure) is no previous check: a first failure again.
+rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/recover-"*; sr check || fail "check exited $?"
+[[ "$(state)" == ok ]] || fail "the recovery did not reopen the gate for the stale-stamp case: $(state)"
+touch "$MOCK_STATE/probe-fail"; echo 1000 >"$SBX_SHARED_STATE/.probe-failed"
+sr check || fail "check exited $?"
+[[ "$(state)" == ok && "$(cat "$SBX_SHARED_STATE/.probe-failed")" != 1000 ]] || fail "a stamp from long ago closed the gate on one failure: $(state)"
+grep -q 'once; checked again before the gate closes' "$TMP/out" || fail 'a stale stamp was not read as a first failure'
 rm -f "$MOCK_STATE/probe-fail"
-pass 'check: an ok root whose probe fails is said once and left; a failure that holds SBX_SHARED_PROBE_FAIL_S closes the gate and asks for a recovery, whatever shared worker is left; a healthy probe clears the count'
+pass 'check: an ok root whose probe fails is said once and left; a failure that holds SBX_SHARED_PROBE_FAIL_S closes the gate and asks for a recovery, whatever shared worker is left; a healthy probe clears the count; a stamp from long ago is a first failure again'
 
 # The recovery marker (armed): workers arm their gate from it. Every check and recover with
 # SBX_SHARED writes it, whole (a temporary name, then a rename), before anything else, so before any

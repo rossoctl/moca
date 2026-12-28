@@ -965,12 +965,22 @@ old because nobody was listening. A mark set before the start is kept through th
 answered: its wait, or stuck with a fence refusal or `relay_too_old`. A draining host that keeps
 reporting is never orphaned ([Maintenance drain](#maintenance-drain)), and a silent one's drain
 neither shortens nor cancels the wait. A host whose fresh report
-says its `sharedRoot` is `stale` or `unreachable` is lost just the same, without the 60 s of silence
-(the line says `reports its shared root stale`), and waits the same full `T_fence`: the report
-starts the wait, it does not shorten it. `recovering` and `unknown` count only through silence.
-Which report counts is the later of the stored one and the replica's in-memory one. A re-attach
-clears the mark, and so does a report that is neither silent nor `stale` or `unreachable`; a report
-that still says `stale` keeps it.
+says its `sharedRoot` is `stale`, `unreachable` or (API 1.69.0) `recovering` is lost just the same,
+without the 60 s of silence (the line says `reports its shared root stale`), and waits the same
+full `T_fence`: the report starts the wait, it does not shorten it. `unknown` counts only through
+silence. Which report counts is the later of the stored one and the replica's in-memory one. A
+re-attach clears the mark, and so does a report that is neither silent nor `stale`, `unreachable`
+or `recovering`; a report that still says one of those keeps it, so a host whose remount keeps
+failing, and alternates `unreachable` and `recovering`, has its builds moved at the end of the wait.
+
+**A recovery that succeeds should end inside `T_fence`.** Its steps are bounded by
+`SBX_SHARED_PROBE_S` + 10 (the lock), `SBX_SHARED_CUT_S` (the cut), `SBX_SHARED_STALE_S` (the
+writers' stop), `SBX_SHARED_MOUNT_S` (the remount) and `SBX_SHARED_PROBE_S` (the probe): about
+270 s at the defaults, inside the default `T_fence` of 336 s, so the gate opens again before any
+move. Raised toward their limits (`SBX_SHARED_STALE_S` up to 600), the sum can pass `T_fence`, and
+a host whose recovery would have succeeded has its builds moved all the same: safe, since the
+recovery cuts the mount first, but not needed. Keep the sum below `T_fence`
+(`mocactl sbx admin failover` prints it).
 
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
