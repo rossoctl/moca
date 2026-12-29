@@ -603,15 +603,61 @@ function endedHint(t: SbxTemplate): string | undefined {
 const templateKind = (t: SbxTemplate): string =>
   t.kind ?? (t.owner === null || t.owner === undefined ? 'built-in' : 'personal');
 
-export async function cmdTemplates(c: SbxCtx): Promise<number> {
+/** Every build is retired (the control plane's `410 template_retired` test): it starts nothing. */
+const allRetired = (t: SbxTemplate): boolean =>
+  t.builds?.length ? t.builds.every((b) => b.status === 'retired') : false;
+
+/**
+ * `sbx templates list`. The table leaves out retired templates unless `all`, but keeps the caller's
+ * own while charged, or when the quota is unreadable. `mine` or `owner`: only that subject's.
+ * `--json` is unfiltered.
+ */
+export async function cmdTemplates(
+  c: SbxCtx,
+  o: { mine?: boolean; owner?: string; all?: boolean } = {},
+): Promise<number> {
   try {
-    const ts = await c.api.listTemplates();
     if (c.json) {
-      c.io.out(JSON.stringify(ts) + '\n');
+      c.io.out(JSON.stringify(await c.api.listTemplates()) + '\n');
       return SBX_EXIT.ok;
     }
-    // No header for an empty list, so "nothing" stays empty output.
-    if (ts.length === 0) return SBX_EXIT.ok;
+    // One read after the other: a refresh's failure is then the list's to report.
+    const all = await c.api.listTemplates();
+    let quotaErr: unknown;
+    const quota = await c.api.getQuota().catch((err: unknown) => {
+      quotaErr = err;
+      return undefined;
+    });
+    const me = quota?.subject ?? c.rt.auth?.subject;
+    const charged = new Map<string, number>();
+    for (const x of quota?.memory?.charged ?? []) {
+      charged.set(x.template, (charged.get(x.template) ?? 0) + x.costMib);
+    }
+    const own = (t: SbxTemplate) => me !== undefined && t.owner === me;
+    const shown = (t: SbxTemplate) =>
+      o.all || !allRetired(t) || (own(t) && (quota === undefined || charged.has(t.id)));
+    const pool = o.mine
+      ? all.filter(own)
+      : o.owner !== undefined
+        ? all.filter((t) => t.owner === o.owner)
+        : all;
+    const ts = pool.filter(shown);
+    const left = pool.length - ts.length;
+    if (quota === undefined && !o.all && ts.some((t) => allRetired(t))) {
+      c.io.err(
+        `sbx: your retired templates are listed: the quota read failed (${sanitizeRemote(describeError(quotaErr))}), ` +
+          'so whether they are charged is not known\n',
+      );
+    }
+    const leftOut =
+      left > 0
+        ? `${left} retired template${left === 1 ? '' : 's'} not shown (--all to list them)\n`
+        : '';
+    // No header for an empty list; only the left-out count, if any.
+    if (ts.length === 0) {
+      c.io.out(leftOut);
+      return SBX_EXIT.ok;
+    }
     // ONBOARDING, READINESS and TAGS (template lifecycle spec §3.3, §4) when the control plane
     // sends them; an older one sends none, and the table is ID and DESCRIPTION. DESCRIPTION, free
     // text, comes last. The two states stay two columns: readiness is null until a build is
@@ -625,12 +671,19 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
     const withOnboarding = ts.some((t) => t.onboarding !== undefined);
     const withReadiness = ts.some((t) => t.readiness !== undefined);
     const withTags = ts.some((t) => t.tags !== undefined);
+    // MEMORY when the quota names an allowance; `-` where nothing is charged to the caller. Left
+    // out for another owner's list: the charges are the caller's.
+    const withMemory =
+      typeof quota?.memory === 'object' &&
+      quota.memory !== null &&
+      (o.owner === undefined || o.owner === me);
     const header = [
       'ID',
       ...(withKind ? ['KIND'] : []),
       ...(withOnboarding ? ['ONBOARDING'] : []),
       ...(withReadiness ? ['READINESS'] : []),
       ...(withTags ? ['TAGS'] : []),
+      ...(withMemory ? ['MEMORY'] : []),
       'DESCRIPTION',
     ];
     const rows = ts.map((t) =>
@@ -646,12 +699,14 @@ export async function cmdTemplates(c: SbxCtx): Promise<number> {
                 .join(',') || '-',
             ]
           : []),
+        ...(withMemory ? [charged.has(t.id) ? `${charged.get(t.id)} MiB` : '-'] : []),
         t.description,
       ].map(sanitizeRemote),
     );
     c.io.out(columns(header, rows));
     const hints = ts.map(endedHint).filter((h): h is string => h !== undefined);
     if (hints.length) c.io.out('\n' + hints.map((h) => h + '\n').join(''));
+    if (leftOut) c.io.out('\n' + leftOut);
     return SBX_EXIT.ok;
   } catch (err) {
     return failed(c, err);

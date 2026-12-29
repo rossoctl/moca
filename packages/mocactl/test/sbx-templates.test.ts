@@ -237,6 +237,174 @@ describe('sbx templates: readiness and tags', () => {
   });
 });
 
+describe('templates list: retired templates, --mine, --all and MEMORY', () => {
+  const retired = (over: Record<string, unknown> = {}) =>
+    template({
+      onboarding: 'retired',
+      readiness: null,
+      tags: {},
+      builds: [build({ status: 'retired', readiness: null, tags: [] })],
+      ...over,
+    });
+  const templates = [
+    template({ id: 'mine' }),
+    retired({ id: 'mine-old' }),
+    retired({ id: 'mine-held' }),
+    retired({ id: 'theirs-old', owner: 'github:2' }),
+    // One retired build and one registered: it still starts sandboxes, so it is listed.
+    template({
+      id: 'theirs',
+      owner: 'github:2',
+      builds: [build({ status: 'retired', buildId: IMPORTED }), build()],
+    }),
+  ];
+  const quota = {
+    subject: 'github:1',
+    templates: { limit: 100, used: 3 },
+    buildsQueued: { limit: 10, used: 0 },
+    active: { limit: 8, used: 1 },
+    memory: {
+      limitMib: 16384,
+      usedMib: 7424,
+      source: 'subject',
+      charged: [
+        { template: 'mine', buildId: BUILD_ID, costMib: 4224 },
+        { template: 'mine', buildId: IMPORTED, costMib: 2176 },
+        { template: 'mine-held', buildId: BUILD_ID, costMib: 1024 },
+      ],
+    },
+  };
+  const listing = (q: Handler = () => ({ status: 200, body: quota })) =>
+    world({
+      'GET /v1/templates': () => ({ status: 200, body: { templates, hosts: [] } }),
+      'GET /v1/quota': q,
+    });
+
+  it('leaves out retired templates but your charged one, counts them, and shows your memory', async () => {
+    const w = listing();
+    expect(await w.run(['templates', 'list'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID         KIND      ONBOARDING  READINESS  TAGS     MEMORY    DESCRIPTION\n' +
+        'mine       personal  registered  inactive   default  6400 MiB  Python 3.12\n' +
+        'mine-held  personal  retired     -          -        1024 MiB  Python 3.12\n' +
+        'theirs     personal  registered  inactive   default  -         Python 3.12\n' +
+        '\n' +
+        '2 retired templates not shown (--all to list them)\n',
+    );
+    expect(w.err()).toBe('');
+  });
+
+  it('lists a template with no build yet, and one from a control plane that sends no builds', async () => {
+    const w = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: {
+          templates: [
+            template({ id: 'new', builds: [] }),
+            template({ id: 'old', builds: undefined }),
+          ],
+          hosts: [],
+        },
+      }),
+      'GET /v1/quota': () => ({ status: 200, body: quota }),
+    });
+    expect(await w.run(['templates', 'list'])).toBe(0);
+    expect(w.out()).not.toContain('not shown');
+    expect(w.out()).toMatch(/^new .*\nold /m);
+  });
+
+  it('--all lists every template, --mine only yours, --owner only theirs, and they combine', async () => {
+    const w = listing();
+    // The table's ids: the rows before the blank line that comes before the count.
+    const ids = () =>
+      w
+        .out()
+        .split('\n\n')[0]!
+        .split('\n')
+        .slice(1)
+        .filter(Boolean)
+        .map((l) => l.split(' ')[0]);
+    expect(await w.run(['templates', 'list', '--all'])).toBe(0);
+    expect(ids()).toEqual(['mine', 'mine-old', 'mine-held', 'theirs-old', 'theirs']);
+    expect(await w.run(['templates', 'list', '--mine'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID         KIND      ONBOARDING  READINESS  TAGS     MEMORY    DESCRIPTION\n' +
+        'mine       personal  registered  inactive   default  6400 MiB  Python 3.12\n' +
+        'mine-held  personal  retired     -          -        1024 MiB  Python 3.12\n' +
+        '\n' +
+        '1 retired template not shown (--all to list them)\n',
+    );
+    expect(await w.run(['templates', 'list', '--mine', '--all'])).toBe(0);
+    expect(ids()).toEqual(['mine', 'mine-old', 'mine-held']);
+    // Another owner's: their retired one is left out (it is not charged to the caller).
+    expect(await w.run(['templates', 'list', '--owner', 'github:2'])).toBe(0);
+    expect(w.out()).toMatch(/^theirs .*\n\n1 retired template not shown/m);
+    expect(w.out()).not.toContain('MEMORY'); // the charges are the caller's, not theirs
+    expect(await w.run(['templates', 'list', '--owner', 'github:1'])).toBe(0);
+    expect(w.out()).toContain('6400 MiB');
+    expect(await w.run(['templates', 'list', '--owner', ' github:2 ', '--all'])).toBe(0);
+    expect(ids()).toEqual(['theirs-old', 'theirs']);
+    expect(await w.run(['templates', 'list', '--owner', 'github:9'])).toBe(0);
+    expect(w.out()).toBe('');
+  });
+
+  it('--json is every template the server sent; --json with --mine, --owner or --all is refused', async () => {
+    const w = listing();
+    expect(await w.run(['templates', 'list', '--json'])).toBe(0);
+    expect(JSON.parse(w.out()).map((t: { id: string }) => t.id)).toEqual(
+      templates.map((t) => t.id),
+    );
+    const sent = w.cp.calls.length;
+    for (const [flag, ...value] of [['--mine'], ['--all'], ['--owner', 'github:2']]) {
+      expect(await w.run(['templates', 'list', '--json', flag!, ...value])).toBe(SBX_EXIT.usage);
+      expect(w.out()).toBe('');
+      expect(w.err()).toContain(
+        `--json prints every template the server sends; ${flag} filters the table only`,
+      );
+    }
+    expect(w.cp.calls.length).toBe(sent);
+  });
+
+  it('shows your retired templates, and no MEMORY, when the quota read fails', async () => {
+    const w = listing(() => ({ status: 500, body: { error: 'internal', message: 'down' } }));
+    expect(await w.run(['templates', 'list'])).toBe(0);
+    expect(w.out()).toBe(
+      'ID         KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION\n' +
+        'mine       personal  registered  inactive   default  Python 3.12\n' +
+        'mine-old   personal  retired     -          -        Python 3.12\n' +
+        'mine-held  personal  retired     -          -        Python 3.12\n' +
+        'theirs     personal  registered  inactive   default  Python 3.12\n' +
+        '\n' +
+        '1 retired template not shown (--all to list them)\n',
+    );
+    expect(w.err()).toContain('sbx: your retired templates are listed: the quota read failed');
+    // --mine still knows whose they are, from the login.
+    expect(await w.run(['templates', 'list', '--mine'])).toBe(0);
+    expect(w.out()).toMatch(/^mine .*\nmine-old .*\nmine-held /m);
+    expect(w.out()).not.toContain('theirs');
+  });
+
+  it('has no MEMORY column where no allowance applies', async () => {
+    const w = listing(() => ({ status: 200, body: { ...quota, memory: null } }));
+    expect(await w.run(['templates', 'list'])).toBe(0);
+    expect(w.out().split('\n')[0]).toBe(
+      'ID      KIND      ONBOARDING  READINESS  TAGS     DESCRIPTION',
+    );
+  });
+
+  it('prints only the count when every template is left out', async () => {
+    const none = world({
+      'GET /v1/templates': () => ({
+        status: 200,
+        body: { templates: [retired({ owner: 'github:2' })], hosts: [] },
+      }),
+      'GET /v1/quota': () => ({ status: 200, body: quota }),
+    });
+    expect(await none.run(['templates', 'list'])).toBe(0);
+    expect(none.out()).toBe('1 retired template not shown (--all to list them)\n');
+  });
+});
+
 describe('templates show', () => {
   it('a template and its builds, or one build, with readiness, capacity and tags', async () => {
     const w = world({

@@ -460,10 +460,13 @@ the credentials the host swaps in:
   mocactl sbx credentials delete NAME            delete one
 
 templates: what a sandbox is created from:
-  mocactl sbx templates list [--json]            the templates a sandbox can be created from, with
-                                                 their kind (built-in, system or personal),
-                                                 onboarding state, readiness and tags, and where a
-                                                 failed or rejected build ended
+  mocactl sbx templates list [--mine | --owner SUBJECT] [--all] [--json]
+                                                 the templates a sandbox can be created from: kind,
+                                                 onboarding, readiness, tags, the memory each of
+                                                 yours is charged now, and where a failed build
+                                                 ended. Retired ones are left out (yours stay while
+                                                 charged) and counted; --all lists them. --mine or
+                                                 --owner lists one owner's; --json is unfiltered
   mocactl sbx quota [--json]                     your template quotas and use, your memory
                                                  allowance (what it is charged with, if one
                                                  applies), and your live-sandbox cap
@@ -1442,6 +1445,8 @@ const SBX_OPTIONS = {
   signal: { type: 'string' },
   label: { type: 'string', multiple: true },
   all: { type: 'boolean' },
+  mine: { type: 'boolean' },
+  owner: { type: 'string' },
   only: { type: 'boolean' },
   'include-deleted': { type: 'boolean' },
   json: { type: 'boolean' },
@@ -1972,10 +1977,34 @@ async function sbxMainWith(
   if (
     values.all !== undefined &&
     command !== 'list' &&
-    !(command === 'templates' && arg === 'deactivate') &&
+    !(command === 'templates' && (arg === 'list' || arg === 'deactivate')) &&
     !(command === 'credentials' && arg === 'scope')
   ) {
-    io.err(`sbx: --all only applies to list, templates deactivate and credentials scope\n${usage}`);
+    io.err(
+      `sbx: --all only applies to list, templates list, templates deactivate and credentials scope\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  const listFlag = (['mine', 'owner'] as const).find((f) => values[f] !== undefined);
+  if (listFlag && !(command === 'templates' && arg === 'list')) {
+    io.err(`sbx: --${listFlag} only applies to templates list\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.mine !== undefined && values.owner !== undefined) {
+    io.err(`sbx: give --mine or --owner, not both\n${usage}`);
+    return SBX_EXIT.usage;
+  }
+  if (values.owner !== undefined && !values.owner.trim()) {
+    io.err(
+      `sbx: --owner needs a subject (github:<id> or oidc:<sub>; see mocactl sbx templates owners)\n${usage}`,
+    );
+    return SBX_EXIT.usage;
+  }
+  const tableFlag = (['mine', 'owner', 'all'] as const).find((f) => values[f] !== undefined);
+  if (command === 'templates' && arg === 'list' && values.json && tableFlag) {
+    io.err(
+      `sbx: --json prints every template the server sends; --${tableFlag} filters the table only\n${usage}`,
+    );
     return SBX_EXIT.usage;
   }
   if (values['include-deleted'] !== undefined && command !== 'list') {
@@ -2701,7 +2730,11 @@ async function sbxMainWith(
           wait: values.wait === true,
           ...(timeout !== undefined ? { timeoutS: timeout } : {}),
         });
-      return cmdTemplates(ctx);
+      return cmdTemplates(ctx, {
+        mine: values.mine === true,
+        all: values.all === true,
+        ...(values.owner !== undefined ? { owner: values.owner.trim() } : {}),
+      });
     case 'admin':
       if (arg === 'settings') return cmdAdminSettings(ctx);
       if (arg === 'failover') return cmdAdminFailover(ctx, values.host?.[0]);
