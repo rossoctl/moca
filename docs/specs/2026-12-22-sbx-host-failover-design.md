@@ -1802,14 +1802,14 @@ it. Keep the budget and the default; the `mocactl` retry at `until` (§1.2's thi
 cheap way to widen the margin.
 
 **Found, not fixed here: a kernel CephFS client that loses sparse writes** (Ubuntu 24.04's GA
-kernel, 6.8.0-155). A file written as data extents with holes between them, which is how GNU `cp -a` copies a sparse
-image from a local filesystem (`copy_file_range` there is `EXDEV`), had whole tails of 4 MiB
-RADOS objects never stored: they read back as zeros from every client and from `rados` itself.
-`cp --sparse=never`, `cat` and `dd` were correct, and so was the same test from 7.0 kernels.
-moca failed safe for snapshots: every host's probe refused the bad published copy
-(`hash_mismatch`, `rootfs drifted`). A workspace, which Firecracker writes the same way, is not
-verified, so a shared host on such a kernel can lose users' files. The rig moved its VMs to the
-7.0 HWE kernel. A shared host needs a kernel without this bug; a host check is follow-up work.
+kernel, 6.8.0-155). A file written as data extents with holes between them, which is how GNU `cp -a`
+copies a sparse image from a local filesystem (`copy_file_range` there is `EXDEV`), had whole tails
+of 4 MiB RADOS objects never stored: they read back as zeros from every client and from `rados`
+itself. `cp --sparse=never`, `cat` and `dd` were correct, and so was the same test from 7.0 kernels.
+moca failed safe for snapshots: every host's probe refused the bad published copy (`hash_mismatch`,
+`rootfs drifted`). A workspace, which Firecracker writes the same way, is not verified, so a shared
+host on such a kernel can lose users' files. The rig moved its VMs to the 7.0 HWE kernel. A shared
+host needs a kernel without this bug; a host check is follow-up work.
 
 **What the gate found in moca, and fixed:**
 
