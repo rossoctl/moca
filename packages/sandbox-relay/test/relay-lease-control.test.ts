@@ -151,14 +151,14 @@ describe('relay routeLeaseControl bookkeeping', () => {
   });
 });
 
+/** A coalescing map key: the workspace and an empty session, as a client that sends none. */
+const K = (ws: string) => `${ws}\u0000`;
+
 /**
  * sbx-1's keepalive coalescing map (Parked.keepaliveAtMs), caught as the Map that a first, written
  * keepalive for key sets the key on: routeKeepalive's only Map writes are to that map, so the relay
  * needs no test hook for it to be watched.
  */
-/** A coalescing map key: the workspace and the session (empty for a client that sends none). */
-const K = (workspaceKey: string, sessionId = '') => `${workspaceKey}\u0000${sessionId}`;
-
 function keepaliveMap(relay: ReturnType<typeof createRelay>, key: string): Map<string, number> {
   const set = vi.spyOn(Map.prototype, 'set');
   let map: Map<string, number> | undefined;

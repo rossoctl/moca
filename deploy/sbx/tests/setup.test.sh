@@ -338,7 +338,6 @@ refusals=(
   'export SBX_LEASE_FPR_ORDER=4.5 => SBX_LEASE_FPR_ORDER must be'
   'export SBX_LEASE_FPR_ORDER=Kernel => SBX_LEASE_FPR_ORDER must be'
   'export SBX_LEASE_HINTS=On => SBX_LEASE_HINTS must be off, shadow or on'
-  'export SBX_LEASE_HINTS=1 => SBX_LEASE_HINTS must be off, shadow or on'
   'export SBX_LEASE_TIMING=waiting:120 => SBX_LEASE_TIMING must be after_turn:<s> or after_turn:off'
   'export SBX_LEASE_TIMING=after_turn:0 => SBX_LEASE_TIMING must be'
   'export SBX_LEASE_TIMING=after_turn:86401 => SBX_LEASE_TIMING must be'

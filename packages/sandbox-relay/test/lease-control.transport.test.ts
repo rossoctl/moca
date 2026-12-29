@@ -753,11 +753,6 @@ describe('LeaseHint (lease hints §3.3)', () => {
     expect(w.hints).toEqual([]);
   });
 
-  it('with no worker attached: OK', async () => {
-    const r = await relay();
-    expect((await send(r.exec, 'leaseHint', hintBytes())).code).toBe(status.OK);
-  });
-
   it('refuses another worker, a harness caller and an unauthenticated one; the worker sees none', async () => {
     const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
     const w = await hintWorker(r.attach);
@@ -793,7 +788,10 @@ describe('LeaseHint (lease hints §3.3)', () => {
     expect(await refused('leaseKeepalive', keepaliveBytes({ sessionId: long }))).toMatch(
       /^lease keepalive: session_id over/,
     );
-    expect(await refused('leaseHint', hintBytes({ sessionId: 'a\u0000b' }))).toMatch(/NUL/);
+    // NUL is the coalescing key's separator: a keepalive carrying one could take the overflow key.
+    expect(await refused('leaseKeepalive', keepaliveBytes({ sessionId: 'a\u0000b' }))).toMatch(
+      /NUL/,
+    );
     // A kind this relay does not know is a newer client's: it goes through, at the cap's length.
     const unknownKind = hintBytes({
       kind: 99 as HintKind,

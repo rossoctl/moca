@@ -1594,15 +1594,21 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
     };
   }
 
-  it("keepalive follows the token's mode; stops on close", async () => {
+  it("keepalive follows the token's mode, starts at the first call, stops on close", async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       const m = leaseSession(['lease', 'per-exec', 'lease']);
       await m.connect();
+      await m.client.ping();
+      expect(m.mintBodies()).toEqual([]);
       await m.bash('echo'); // the first mint: lease
+      expect(m.mintBodies()).toEqual([undefined]);
       expect(m.keepalives()).toBe(0);
       await vi.advanceTimersByTimeAsync(30_000);
       expect(m.keepalives()).toBe(1);
+      // Execs and keepalives carry the session.
+      expect(m.conns[0]!.sessionId).toMatch(/^ms_[0-9a-f]{32}$/);
+      expect(m.keepaliveArgs).toEqual([{ sessionId: m.conns[0]!.sessionId, agent: 't' }]);
       await vi.advanceTimersByTimeAsync(30_000);
       expect(m.keepalives()).toBe(2);
       await m.bash('remint'); // the owner downgraded: the next mint says per-exec
@@ -1618,6 +1624,9 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(m.keepalives()).toBe(3);
       expect(m.io.errs).toEqual([]);
+      expect(
+        readRecords(m.paths.stateDir, SBX).find((r) => r.event === 'keepalive_start'),
+      ).toMatchObject({ from: 'first call' });
     } finally {
       vi.useRealTimers();
     }
@@ -1649,27 +1658,6 @@ describe('mocactl sbx mcp (SBX0 §6.4)', () => {
         mcp_session: session,
         from: 'startup',
       });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('not opted in, the session starts at the first call, as before; Execs and keepalives carry it', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    try {
-      const m = leaseSession(['lease']);
-      await m.connect();
-      await m.client.ping();
-      expect(m.mintBodies()).toEqual([]);
-      await m.bash('echo');
-      expect(m.mintBodies()).toEqual([undefined]);
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(m.keepaliveArgs).toEqual([{ sessionId: m.conns[0]!.sessionId, agent: 't' }]);
-      await m.client.close();
-      await m.served;
-      expect(
-        readRecords(m.paths.stateDir, SBX).find((r) => r.event === 'keepalive_start'),
-      ).toMatchObject({ from: 'first call' });
     } finally {
       vi.useRealTimers();
     }

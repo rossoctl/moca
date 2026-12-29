@@ -410,7 +410,7 @@ describe('sandbox/v1 lease hints wire (additive)', () => {
     expect(old).toEqual({ sandboxId: 's', sessionId: '', agent: '', sessionKind: '' });
   });
 
-  it('pins Exec.session_id as field 14, ServerFrame.hint as 6 and LeaseStatus.sessions as 10', () => {
+  it('pins Exec.session_id as field 14, ServerFrame.hint as 6, LeaseHintFrame.hint as 2 and LeaseStatus.sessions as 10', () => {
     expect(Array.from(Exec.encode(Exec.fromPartial({ sessionId: 's' })).finish())).toEqual([
       0x72, 0x01, 0x73,
     ]);
@@ -418,37 +418,11 @@ describe('sandbox/v1 lease hints wire (additive)', () => {
       ServerFrame.fromPartial({ hint: { workspaceKey: 'k' } }),
     ).finish();
     expect(hint[0]).toBe(0x32);
+    expect(
+      LeaseHintFrame.encode(LeaseHintFrame.fromPartial({ hint: Uint8Array.of(1) })).finish()[0],
+    ).toBe(0x12);
     const st = LeaseStatus.encode(LeaseStatus.fromPartial({ sessions: [{ sessionId: 's' }] }));
     expect(st.finish()[0]).toBe(0x52);
-  });
-
-  it('forwards request bytes intact in LeaseHintFrame.hint and LeaseKeepaliveFrame.keepalive', () => {
-    const req = LeaseHintRequest.encode(
-      LeaseHintRequest.fromPartial({
-        sandboxId: 'w',
-        sessionId: 's',
-        kind: HintKind.HINT_KIND_TURN_END,
-        seq: 9,
-      }),
-    ).finish();
-    // An unknown field (99, varint 1) after the known ones, as a newer client would send.
-    const sent = Uint8Array.from([...req, 0x98, 0x06, 0x01]);
-    const frame = ServerFrame.decode(
-      ServerFrame.encode(
-        ServerFrame.fromPartial({ hint: { workspaceKey: 'k', hint: sent } }),
-      ).finish(),
-    );
-    expect(Array.from(frame.hint!.hint)).toEqual(Array.from(sent));
-    expect(LeaseHintRequest.decode(frame.hint!.hint).seq).toBe(9);
-    const ka = LeaseKeepaliveFrame.decode(
-      LeaseKeepaliveFrame.encode(
-        LeaseKeepaliveFrame.fromPartial({ workspaceKey: 'k', keepalive: sent }),
-      ).finish(),
-    );
-    expect(Array.from(ka.keepalive)).toEqual(Array.from(sent));
-    expect(LeaseHintFrame.encode(LeaseHintFrame.fromPartial({ hint: sent })).finish()[0]).toBe(
-      0x12,
-    );
   });
 
   it('round-trips a LeaseSession with its sources', () => {

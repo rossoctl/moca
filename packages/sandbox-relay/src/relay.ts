@@ -51,7 +51,7 @@ export const WORKER_WITHOUT_RELEASE =
 /**
  * The reserved Hello capability of a worker that reads a LeaseHintFrame (lease hints). A worker
  * from before it would drop the frame unread, so a hint goes only to a worker whose Hello lists it;
- * the rest are dropped and counted (hintCounts).
+ * the rest are dropped and counted (hintCounts). Keepalives go to every worker.
  */
 export const LEASE_HINTS_CAPABILITY = 'sbx:lease-hints-v1';
 
