@@ -655,9 +655,14 @@ touch "$MOCK_STATE/probe-fail"; n="$(date +%s)"; echo "$((n - 200)) $((n - 85))"
 sr check || fail "check exited $?"
 [[ "$(state)" == unreachable ]] || fail "a failure since 200 s, last checked 85 s ago, did not close the gate at the defaults: $(state)"
 rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/recover-"*; sr check || fail "check exited $?"
-# A failure inside the window records its check: <first> stays, <last> moves.
-touch "$MOCK_STATE/probe-fail"; sr check || fail "check exited $?"; sr check || fail "check exited $?"
-read -r f1 l1 <"$SBX_SHARED_STATE/.probe-failed"; [[ "$f1" =~ ^[0-9]+$ && "$l1" =~ ^[0-9]+$ ]] && ((l1 >= f1)) || fail "the stamp is not <first> <last>: $(cat "$SBX_SHARED_STATE/.probe-failed")"
+# A failure inside the window records its check: <first> stays, <last> moves (PR #1461 review: the
+# stamp seeded 10 s back, so a check that did not write <last> would leave it there). And a first
+# failure, with no stamp yet, says nothing on stderr (the missing file is not an error).
+touch "$MOCK_STATE/probe-fail"; n="$(date +%s)"; echo "$((n - 10)) $((n - 10))" >"$SBX_SHARED_STATE/.probe-failed"
+sr check || fail "check exited $?"
+read -r f1 l1 <"$SBX_SHARED_STATE/.probe-failed"; [[ "$f1" == "$((n - 10))" && "$l1" =~ ^[0-9]+$ ]] && ((l1 >= n)) || fail "the stamp did not keep <first> and move <last>: $(cat "$SBX_SHARED_STATE/.probe-failed") (seeded $((n - 10)))"
+rm -f "$SBX_SHARED_STATE/.probe-failed"; sr check || fail "check exited $?"
+! grep -q 'No such file' "$TMP/out" || fail "a first failure printed the missing stamp's error: $(grep 'No such file' "$TMP/out")"
 rm -f "$MOCK_STATE/probe-fail" "$SBX_SHARED_STATE/.probe-failed"
 pass 'check: an ok root whose probe fails is said once and left; a failure that holds SBX_SHARED_PROBE_FAIL_S closes the gate and asks for a recovery, whatever shared worker is left; a healthy probe clears the count; a stamp whose last check is long past is a first failure again, and a lasting failure on slow checks still closes the gate'
 

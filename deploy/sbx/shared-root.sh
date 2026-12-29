@@ -731,7 +731,7 @@ check() {
     # cadence (a wanted run every 15 s after the last ended, each with a probe of up to
     # SBX_SHARED_PROBE_S and an inventory POST of up to 60 s): PR #1461 review.
     since='' last=''
-    read -r since last _ <"$STATE/.probe-failed" 2>/dev/null || true
+    [[ ! -f "$STATE/.probe-failed" ]] || read -r since last _ 2>/dev/null <"$STATE/.probe-failed" || true
     [[ "$last" =~ ^[0-9]+$ ]] || last="$since"
     if [[ "$since" =~ ^[0-9]+$ ]] && ((now - last > RECOVER_BOUND_S)); then since=''; fi
     if ! [[ "$since" =~ ^[0-9]+$ ]]; then
