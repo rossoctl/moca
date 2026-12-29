@@ -823,7 +823,7 @@ replica, only with `SH_FAILOVER=1`) marks the build when it first observes the o
 writing `orphanAt` on the ownership record (`markOrphan`, §6.2). The condition is: the owner's
 stored report says `shared` (it runs with `SBX_SHARED`), its last inventory, the later of the stored
 time and this replica's in-memory one, is over 60 s old (`HOST_SILENT_S`) or reports its
-`sharedRoot` `stale`, `unreachable` or `recovering` (v0.14), and the record's live marker is absent or at least
+`sharedRoot` `stale` or `unreachable` (v0.14) or `recovering` (API 1.69.0), and the record's live marker is absent or at least
 `SH_OWNER_LIVE_SECONDS` old. That moment is at or after the detach, so the argument below (the clock
 starts no earlier than the relay's detach) still holds, at the cost of up to one sweep interval more
 and the 60 s of silence. For a host lost by its report, the lapsed live marker shows its workers
@@ -2073,7 +2073,7 @@ records rewritten after the files, and a moved build's owner gets its egress cre
 - **The worker cuts the shared mount** on storage in doubt (`umount2(MNT_FORCE)`, exit 76), rather than the host agent alone, whose chain from the worker's exit has an unbounded latency; the host still recovers the mount, in its own namespace (§6.7, v0.14).
 - **A frozen fence does not flush**: every result was fsynced before it was reported, so a flush would only delay the cut (§6.4, v0.14).
 - **The liveness frame is claimed only when required**: `-fence-times` reports `detectS` 15 only for a worker that refuses a relay without frames, since what a worker enforces, not what it last saw, bounds the wait (§6.4, v0.14).
-- **A `stale`, `unreachable` or `recovering` report starts the clock but does not shorten it**: the full `T_fence` still runs from `orphanAt` (§6.4, v0.14).
+- **A `stale`, `unreachable` or `recovering` report starts the clock but does not shorten it**: the full `T_fence` still runs from `orphanAt` (§6.4, v0.14; `recovering` since API 1.69.0).
 - **No device-number check on a fresh mount**: the probe decides, since a freed number is reused (§6.7, §9.4).
 - **`T_fsync` = 30 s**, below `session_timeout`; exceeding it fails the exec and fences the worker (§6.7).
 - **`503 host_unavailable` with `Retry-After`** while a sandbox waits, and a new lease end reason
