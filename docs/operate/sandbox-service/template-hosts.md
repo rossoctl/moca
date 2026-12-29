@@ -2342,8 +2342,8 @@ is logged `{"agent":"renewed","worker":"<id>"}`.
   is said every run.
 
 **A renewal at each start, on a shared host.** With `SBX_SHARED`, the agent also renews a stopped
-agent-installed shared worker's token just before it starts the worker (logged with
-`"why":"start"`). A start there follows a stop: a release, a drain, a crash takeover onto a host
+agent-installed shared worker's token just before it starts the worker, and before a reinstall for
+a changed `worker-defaults.env`, which starts it too (logged with `"why":"start"`). A start there follows a stop: a release, a drain, a crash takeover onto a host
 that held the build before, or an `admin move` back. The token the worker kept names the owner
 epoch of its last run on this host, and the relay refuses it once the ownership record has moved on
 (`attach refused for <worker>: worker token epoch is below the ownership record's`); the new token
