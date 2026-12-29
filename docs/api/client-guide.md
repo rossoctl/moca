@@ -54,7 +54,8 @@ the sandbox token, in [Tokens](../sandbox/reference/direct-api.md#tokens).
 | Set-mode token | `LeaseControl set_mode`, once                                                                  | answered by `PUT /v1/sandboxes/{id}/mode`, or `POST /v1/sandboxes/{id}/mode-token`; re-mint once on `PERMISSION_DENIED`                                                      |
 
 A script that needs a token asks `mocactl` for it instead of reading its files: `mocactl auth token`
-for an API token, `mocactl sbx token` for a sandbox token.
+for an API token, `mocactl sbx auth token` for one of `mocactl sbx login`, `mocactl sbx token` for a
+sandbox token.
 
 ## The bridge table: `mocactl sbx` command to API calls
 
@@ -71,6 +72,7 @@ preceded by `POST /v1/sandboxes/{id}/token` when no fresh sandbox token is held.
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sbx login`                                 | `GET /v1/discovery` (to refuse a control plane without Moca Sandbox), then `POST /v1/auth/device` and `POST /v1/auth/device/token` every `interval` s; a new code when one expires                                                                                                                                                |
 | `sbx logout`                                | `POST /v1/auth/revoke` with the refresh token                                                                                                                                                                                                                                                                                     |
+| `sbx auth token`                            | none while the login is fresh; else `POST /v1/auth/token` with the refresh token (keep the rotated one)                                                                                                                                                                                                                           |
 | `sbx templates list` / `templates show`     | `GET /v1/templates`; `GET /v1/templates/{id}`, or `GET /v1/templates/{id}/builds/{build}` with `--build`                                                                                                                                                                                                                          |
 | `sbx hosts`                                 | `GET /v1/templates`, its `hosts` block                                                                                                                                                                                                                                                                                            |
 | `sbx quota` / `sbx policy`                  | `GET /v1/quota`; `GET /v1/policy`                                                                                                                                                                                                                                                                                                 |
@@ -190,8 +192,9 @@ The exits of `sbx.py` are in [The examples](../sandbox/reference/direct-api.md#t
 | `125`             | `sbx run`, `sbx put`: the sandbox failed; there is no exit status                                                                |
 | `130`             | interrupted (Ctrl-C); a build already queued goes on                                                                             |
 
-`mocactl auth token` exits 0 with a valid API token, 3 when you must log in first, and 4 when the
-control plane is unreachable.
+`mocactl auth token` and `mocactl sbx auth token` exit 0 with a valid API token, 3 when you must log
+in first, and 4 when the control plane is unreachable. `sbx auth token` exits 1 when the control
+plane refuses the refresh (`not_enrolled`, a 5xx).
 
 ## Quotas and limits
 

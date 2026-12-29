@@ -250,6 +250,8 @@ a sandbox by hand: create one, its lease and processes, a direct client:
   mocactl sbx token [SANDBOX] [--renew-every S] [--json]
                                                  print a fresh sandbox token (15 minutes by default);
                                                  --renew-every: a new line every S seconds until stopped
+  mocactl sbx auth token [--json]                print the sbx login's API token, refreshing it
+                                                 if needed
   mocactl sbx env [SANDBOX]                      shell exports for a direct sandbox/v1 client
   mocactl sbx egress [SANDBOX] [--json | --ndjson | --verify]
                                                  what the sandbox reached through its host's egress
