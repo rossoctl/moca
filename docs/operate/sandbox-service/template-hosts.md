@@ -2341,6 +2341,16 @@ is logged `{"agent":"renewed","worker":"<id>"}`.
   changes (`/srv/sbx/renew-refused/<worker>` holds the answer said). No answer, or another status,
   is said every run.
 
+**A renewal at each start, on a shared host.** With `SBX_SHARED`, the agent also renews a stopped
+agent-installed shared worker's token just before it starts the worker, and before a reinstall for
+a changed `worker-defaults.env`, which starts it too (logged with `"why":"start"`). A start there follows a stop: a release, a drain, a crash takeover onto a host
+that held the build before, or an `admin move` back. The token the worker kept names the owner
+epoch of its last run on this host, and the relay refuses it once the ownership record has moved on
+(`attach refused for <worker>: worker token epoch is below the ownership record's`); the new token
+carries the record's epoch. Before this, such a worker reconnected every 30 to 45 s, refused each
+time, until its token's half-life renewal, and its sandboxes waited `activating`. A refused renewal
+or no answer starts the worker on its old token, as before. `SBX_AGENT_RENEW=0` turns this off too.
+
 ### Installs off, renewals on
 
 The renewal is not an install: it runs whatever `SBX_AGENT_INSTALL` says, and the three bounds are

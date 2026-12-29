@@ -1614,7 +1614,7 @@ held_worker() {
 # operator's worker has no agent lines, so it is never renewed. It runs whatever SBX_AGENT_INSTALL
 # and the install bounds say (they govern installs only, #1212); SBX_AGENT_RENEW=0 skips it.
 renew_tokens() {
-  local now="$1" m="$SBX_ENV_DIR/manifest" w iss exp st code tf ans off due
+  local now="$1" m="$SBX_ENV_DIR/manifest" w iss exp tf due
   [[ "$SBX_AGENT_RENEW" == 1 && -f "$m" ]] || return 0
   rm -f -- "$WORK/held-workers"
   while read -r _ w _; do
@@ -1626,27 +1626,36 @@ renew_tokens() {
       due=0
     fi
     ((due)) && held_worker "$w" || continue
-    ans="$WORK/renew-$w.json"
-    st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/$w/token" '' "$ans")"
-    off="$SBX_SRV/renew-refused/$w"
-    if [[ "$st" == 200 ]] && write_token "$w" "$ans" "$now"; then
-      rm -f -- "$off"
-      say "{\"agent\":\"renewed\",\"worker\":\"$w\"}"
-    else
-      code="$(token_refusal "$st" "$ans")"
-      [[ "$st" != 200 ]] || code=malformed_token
-      if [[ "$st" == 403 || "$st" == 404 ]]; then
-        if [[ "$(head -n 1 "$off" 2>/dev/null)" != "$st $code" ]]; then
-          error "token renewal for $w refused: $st $code; the old token stays"
-          { (umask 077 && mkdir -p "$SBX_SRV/renew-refused" && printf '%s\n' "$st $code" >"$off.tmp") && mv -f -- "$off.tmp" "$off"; } || true
-        fi
-      else
-        rm -f -- "$off"
-        error "token renewal for $w refused: $st $code; the old token stays"
-      fi
-    fi
-    rm -f -- "$ans"
+    renew_worker "$w" "$now" || true
   done < <(grep '^agent-installed ' "$m" 2>/dev/null || true)
+}
+
+# renew_worker WORKER NOW [WHY]: one renewal of an agent-installed worker's token (renew_tokens' and
+# start_unit's): a new token replaces both files (write_token) and `renewed` is said (with WHY when
+# given); a refusal, or no answer, leaves them, with renew_tokens' error lines and renew-refused
+# bookkeeping. False when the token was not replaced.
+renew_worker() {
+  local w="$1" now="$2" why="${3:-}" st code ans="$WORK/renew-$1.json" off="$SBX_SRV/renew-refused/$1" rc=1
+  st="$(api_status POST "/v1/hosts/$SBX_HOST_ID/workers/$w/token" '' "$ans")"
+  if [[ "$st" == 200 ]] && write_token "$w" "$ans" "$now"; then
+    rm -f -- "$off"
+    if [[ -n "$why" ]]; then say "{\"agent\":\"renewed\",\"worker\":\"$w\",\"why\":\"$why\"}"; else say "{\"agent\":\"renewed\",\"worker\":\"$w\"}"; fi
+    rc=0
+  else
+    code="$(token_refusal "$st" "$ans")"
+    [[ "$st" != 200 ]] || code=malformed_token
+    if [[ "$st" == 403 || "$st" == 404 ]]; then
+      if [[ "$(head -n 1 "$off" 2>/dev/null)" != "$st $code" ]]; then
+        error "token renewal for $w refused: $st $code; the old token stays"
+        { (umask 077 && mkdir -p "$SBX_SRV/renew-refused" && printf '%s\n' "$st $code" >"$off.tmp") && mv -f -- "$off.tmp" "$off"; } || true
+      fi
+    else
+      rm -f -- "$off"
+      error "token renewal for $w refused: $st $code; the old token stays"
+    fi
+  fi
+  rm -f -- "$ans"
+  return "$rc"
 }
 
 # stale_defaults: with SBX_AGENT_INSTALL=1, the agent-installed workers (installed_worker, a build
@@ -3042,6 +3051,20 @@ record_of_worker() {
   done < <(held_records)
 }
 
+# renew_before_start WORKER NOW: a shared agent-installed worker gets a new token before it starts
+# (start_unit, and reinstall_stale's install, a restart too): a start follows a stop (a release, a
+# drain, a takeover onto a host that held the build before, an admin move back), and the token it
+# kept names the owner epoch of its last run here, which the relay refuses once the ownership record
+# has moved on ("worker token epoch is below the ownership record's"). The new token carries the
+# record's epoch. A refusal or no answer starts it on the old token, as before (release gate
+# 2026-12-28). Unshared, with SBX_AGENT_RENEW=0, or for an operator's worker: nothing.
+renew_before_start() {
+  if [[ -n "${SBX_SHARED:-}" && "$SBX_AGENT_RENEW" == 1 ]] && shared_worker "$1" &&
+    grep -q "^agent-installed $1 " "$SBX_ENV_DIR/manifest" 2>/dev/null; then
+    renew_worker "$1" "$2" start || true
+  fi
+}
+
 # start_unit WORKER BUILD NOW: a wanted, installed worker's start under the start limit (activation()'s
 # `slots`; none left: queued for a later run), reported `attached` (or refused start_failed), counted,
 # and entered in the start book. Returns at once (Type=simple): the worker attaches after this. A
@@ -3055,6 +3078,7 @@ start_unit() {
     return 0
   fi
   slots=$((slots - 1))
+  renew_before_start "$1" "$3"
   if systemctl start "$unit"; then
     # A start the unit's ExecCondition skipped (the gate closed since the status was read) returns 0
     # with the unit inactive: held, its slot given back, not reported attached. ConditionResult says
@@ -3158,6 +3182,9 @@ reinstall_stale() {
     slots=$((slots - 1))
     eg=()
     [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
+    # The reinstall starts the worker with the token file: renewed first, as for any start (PR #1459
+    # review).
+    renew_before_start "$w" "$now"
     rc=0
     "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} --force \
       </dev/null >"$WORK/install-$w.log" 2>&1 || rc=$?

@@ -3395,6 +3395,54 @@ printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/w
 rm -rf "$TMP/shared" "$TMP/shared-state/.agent-held"
 pass 'behind a closed shared root the agent installs no worker and reinstalls no shared one (held, said, never reported), and does both on the first run after ok'
 
+# 30c. A stopped shared agent-installed worker gets a new token before it starts (release gate
+#      2026-12-28): the one it kept names the owner epoch of its last run here, which the relay
+#      refuses once a release, a drain or a takeover moved the record on. Running, it asks nothing;
+#      an unshared one starts with no request; a refused renewal still starts it, on the old token.
+renew_setup
+mkdir -p "$TMP/shared"; rm -f "$TMP/shared-state/.agent-held" "$TMP/state/shared-status"
+printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"
+rm -f "$TMP/state/active-sbx-worker@$WA.service"
+MOCK_NOW=100 sai || fail 'the shared start run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail "no token before the shared start: $(cat "$TMP/state/token-requests" 2>/dev/null)"
+cmp -s "$TF" "$TMP/token.before" && fail 'the shared start kept the old token'
+read -r t_iss _ <"$TF.times"; [[ "$t_iss" == 100 ]] || fail "the renewed token's times: $(cat "$TF.times")"
+grep -q "\"agent\":\"renewed\",\"worker\":\"$WA\",\"why\":\"start\"" "$TMP/out" || fail 'the start renewal is not said'
+tl="$(grep -n "workers/$WA/token" "$MOCK_LOG" | head -n 1 | cut -d: -f1)" sl="$(grep -n "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" | head -n 1 | cut -d: -f1)"
+[[ "$tl" =~ ^[0-9]+$ && "$sl" =~ ^[0-9]+$ ]] && ((tl < sl)) || fail "the token was not renewed before the start (token line $tl, start line $sl)"
+# Running: nothing asked.
+MOCK_NOW=100 sai || fail 'the running shared run failed'
+[[ ! -e "$TMP/state/token-requests" ]] || fail 'renewed the token of a running shared worker'
+# Unshared and stopped: started with no request.
+: >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
+MOCK_NOW=100 sai || fail 'the unshared start run failed'
+[[ ! -e "$TMP/state/token-requests" ]] && grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'an unshared start asked for a token, or did not start'
+# Shared but operator-installed (neither agent line in the manifest): started with no request.
+printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
+cp "$TMP/manifest" "$TMP/manifest.keep"; grep -vE "^agent-install(ing|ed) $WA( |\$)" "$TMP/manifest.keep" >"$TMP/manifest" || true
+MOCK_NOW=100 sai || fail 'the operator-installed shared start run failed'
+[[ ! -e "$TMP/state/token-requests" ]] && grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" || fail 'an operator-installed shared start asked for a token, or did not start'
+mv -f "$TMP/manifest.keep" "$TMP/manifest"
+# A refused renewal: started on the old token, an error line.
+printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
+cp "$TF" "$TMP/token.before"; printf 503 >"$TMP/state/token-status"; echo '{"error":"redis_unavailable"}' >"$TMP/state/token-answer"
+MOCK_NOW=100 sai || fail 'the refused-renewal start run failed'
+grep -q "systemctl start sbx-worker@$WA.service" "$MOCK_LOG" && cmp -s "$TF" "$TMP/token.before" || fail 'a refused renewal did not start the worker on its old token'
+grep -q "token renewal for $WA refused: 503" "$TMP/out" || fail 'the refused start renewal is not an error line'
+# Stopped, wanted, and its worker-defaults.env changed: reinstall_stale's install starts it, and the
+# token is renewed before that install too (PR #1459 review).
+rm -f "$TMP/state/token-"*; printf 'SH_WORKSPACE_SHARED=1\n' >"$TMP/workers/$WA.env"; rm -f "$TMP/state/active-sbx-worker@$WA.service"
+cp "$TF" "$TMP/token.before"; printf 'SH_WORKSPACE_IDLE=600\n' >>"$TMP/host-agent/worker-defaults.env"
+MOCK_NOW=200 sai || fail 'the stale-defaults shared start run failed'
+[[ "$(cat "$TMP/state/token-requests" 2>/dev/null)" == "$WA" ]] || fail "no token before the stale-defaults reinstall: $(cat "$TMP/state/token-requests" 2>/dev/null)"
+tl="$(grep -n "workers/$WA/token" "$MOCK_LOG" | head -n 1 | cut -d: -f1)" il="$(grep -n '^install-host ' "$MOCK_LOG" | head -n 1 | cut -d: -f1)"
+[[ "$tl" =~ ^[0-9]+$ && "$il" =~ ^[0-9]+$ ]] && ((tl < il)) || fail "the token was not renewed before the reinstall (token line $tl, install line $il)"
+read -r t_iss _ <"$TF.times"
+grep -q "\"agent\":\"reinstalled\",\"worker\":\"$WA\"" "$TMP/out" && [[ "$t_iss" == 200 ]] || fail "the stale-defaults worker was not reinstalled on a new token (issued $t_iss)"
+printf 'RELAY_ADDR=relay.example.invalid:443\nRELAY_TLS=1\n' >"$TMP/host-agent/worker-defaults.env"
+rm -f "$TMP/state/token-"*; rm -rf "$TMP/shared" "$TMP/shared-state/.agent-held"
+pass 'a stopped shared agent-installed worker gets a new token before it starts (said, renewed first); a stale-defaults reinstall renews first too; a running, an unshared or an operator-installed one asks for none; a refused renewal starts it on the old token'
+
 # 31. The long-poll wanted read (#1281, SBX_AGENT_WANTED_WAIT_S): with it, a --wanted-only run reads
 #     the state with wait=0 (for its version), holds a read with since=<that version>, then reports
 #     its inventory and applies the state again, until an answer carries no version (an older
