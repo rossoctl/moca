@@ -266,8 +266,9 @@ reachable?` instead; `auth token` exits 3 (login required) or 4; `logout` while 
 
 ### `--record F`
 
-`mocactl run` and every `mocactl sbx` command that calls the API, except `sbx token`, `sbx auth token`,
-`sbx login`, `sbx logout` and `sbx credentials` (they handle a secret on purpose, and exit 2), take `--record F`.
+`mocactl run` and every `mocactl sbx` command that calls the API, except `sbx token`,
+`sbx auth token`, `sbx login`, `sbx logout` and `sbx credentials` (they handle a secret on purpose,
+and exit 2), take `--record F`.
 It appends one JSON line per HTTP attempt to `F`:
 
 | Field                                 | What it holds                                                                                                                                                                                                                                                |

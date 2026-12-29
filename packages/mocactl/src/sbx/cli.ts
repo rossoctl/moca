@@ -812,8 +812,9 @@ admins only:
                                                  copy is listed to HOST again, and HOST is a move
                                                  target once its probe passes. Without --yes,
                                                  what it would do. Any admin
---record F (every command that calls the API but token, login, logout and credentials): one
-NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
+--record F (every command that calls the API but token, auth token, login, logout and
+credentials): one NDJSON line per HTTP attempt appended to F (0600), with no token, host or free
+text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
 no header or body; stdout (--json too) is unchanged. A call made again within one command ends in
 [try N], counted per run: the same command run twice starts again at 1.

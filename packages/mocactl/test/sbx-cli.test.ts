@@ -3163,6 +3163,22 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(io.outs).toEqual([]);
     });
 
+    it.each<[string, number, Handler]>([
+      [
+        'a refused refresh (403 not_enrolled)',
+        1,
+        () => ({ status: 403, body: { error: 'not_enrolled', message: 'not enrolled' } }),
+      ],
+      ['an unreachable control plane', 4, () => new TypeError('fetch failed')],
+    ])('auth token on %s exits %i, printing nothing', async (_what, code, answer) => {
+      const { home, env, io } = setup({ expired: true });
+      const cp = fakeCp({ 'POST /v1/auth/token': answer });
+      expect(await sbxMain(['auth', 'token'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+        code,
+      );
+      expect(io.outs).toEqual([]);
+    });
+
     it.each([[['auth']], [['auth', 'nope']], [['auth', 'token', 'x']]])(
       'refuses %j (exit 2), before any request',
       async (argv) => {
