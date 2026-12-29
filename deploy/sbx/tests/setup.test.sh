@@ -2301,8 +2301,9 @@ render; render_json
 [[ -f "$MOCK_STATE/secret-moca-relay-release.json" ]] || fail 'turning release off deleted moca-relay-release'
 ! grep -q 'relay-release-control' "$K" || fail 'the overlay still names the component after turning it off'
 diff <(relay_objects) "$TMP/relay-unset.json" >/dev/null || fail 'after turning release off, the relay objects are not the unset ones'
-[[ "$(pod_hash sandbox-relay)" == "$relay_off" ]] || fail 'after turning release off, the relay hash is not the unset one'
-pass 'turning release off drops the component, keeps moca-relay-release, and the relay renders as before'
+[[ "$(pod_hash sandbox-relay)" == "$relay_off" && "$(pod_hash moca-control-plane)" == "$cp_off" ]] ||
+  fail 'after turning release off, the relay or control plane hash is not the unset one'
+pass 'turning release off drops the component, keeps moca-relay-release, and the relay and both hashes are as before'
 
 # A kept token that clashes with another bearer, or is malformed, is refused before the stack is applied.
 reset_state
