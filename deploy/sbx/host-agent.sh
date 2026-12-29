@@ -3051,6 +3051,20 @@ record_of_worker() {
   done < <(held_records)
 }
 
+# renew_before_start WORKER NOW: a shared agent-installed worker gets a new token before it starts
+# (start_unit, and reinstall_stale's install, a restart too): a start follows a stop (a release, a
+# drain, a takeover onto a host that held the build before, an admin move back), and the token it
+# kept names the owner epoch of its last run here, which the relay refuses once the ownership record
+# has moved on ("worker token epoch is below the ownership record's"). The new token carries the
+# record's epoch. A refusal or no answer starts it on the old token, as before (release gate
+# 2026-12-28). Unshared, with SBX_AGENT_RENEW=0, or for an operator's worker: nothing.
+renew_before_start() {
+  if [[ -n "${SBX_SHARED:-}" && "$SBX_AGENT_RENEW" == 1 ]] && shared_worker "$1" &&
+    grep -q "^agent-installed $1 " "$SBX_ENV_DIR/manifest" 2>/dev/null; then
+    renew_worker "$1" "$2" start || true
+  fi
+}
+
 # start_unit WORKER BUILD NOW: a wanted, installed worker's start under the start limit (activation()'s
 # `slots`; none left: queued for a later run), reported `attached` (or refused start_failed), counted,
 # and entered in the start book. Returns at once (Type=simple): the worker attaches after this. A
@@ -3064,16 +3078,7 @@ start_unit() {
     return 0
   fi
   slots=$((slots - 1))
-  # A shared agent-installed worker gets a new token before it starts: a start follows a stop (a
-  # release, a drain, a takeover onto a host that held the build before, an admin move back), and the
-  # token it kept names the owner epoch of its last run here, which the relay refuses once the
-  # ownership record has moved on ("worker token epoch is below the ownership record's"). The new
-  # token carries the record's epoch. A refusal or no answer starts it on the old token, as before
-  # (release gate 2026-12-28).
-  if [[ -n "${SBX_SHARED:-}" && "$SBX_AGENT_RENEW" == 1 ]] && shared_worker "$1" &&
-    grep -q "^agent-installed $1 " "$SBX_ENV_DIR/manifest" 2>/dev/null; then
-    renew_worker "$1" "$3" start || true
-  fi
+  renew_before_start "$1" "$3"
   if systemctl start "$unit"; then
     # A start the unit's ExecCondition skipped (the gate closed since the status was read) returns 0
     # with the unit inactive: held, its slot given back, not reported attached. ConditionResult says
@@ -3177,6 +3182,9 @@ reinstall_stale() {
     slots=$((slots - 1))
     eg=()
     [[ "$(jq -r '.egress' "$rec" 2>/dev/null)" != false ]] || eg=(--no-egress)
+    # The reinstall starts the worker with the token file: renewed first, as for any start (PR #1459
+    # review).
+    renew_before_start "$w" "$now"
     rc=0
     "$SBX_INSTALL_HOST" --agent "$SBX_AGENT_BUNDLE" --token-file "$tf" --snapshot "$snap" --no-wait ${eg[@]+"${eg[@]}"} --force \
       </dev/null >"$WORK/install-$w.log" 2>&1 || rc=$?
