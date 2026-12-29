@@ -1801,27 +1801,27 @@ move. The margin is thin: a mint that waits out `until` plus 30 s, or a slower c
 it. Keep the budget and the default; the `mocactl` retry at `until` (§1.2's third option) is the
 cheap way to widen the margin.
 
-**What the gate found, and fixed:**
+**Found, not fixed here: a kernel CephFS client that loses sparse writes** (Ubuntu 24.04's GA
+kernel, 6.8.0-155). A file written as data extents with holes between them, which is how GNU `cp -a` copies a sparse
+image from a local filesystem (`copy_file_range` there is `EXDEV`), had whole tails of 4 MiB
+RADOS objects never stored: they read back as zeros from every client and from `rados` itself.
+`cp --sparse=never`, `cat` and `dd` were correct, and so was the same test from 7.0 kernels.
+moca failed safe for snapshots: every host's probe refused the bad published copy
+(`hash_mismatch`, `rootfs drifted`). A workspace, which Firecracker writes the same way, is not
+verified, so a shared host on such a kernel can lose users' files. The rig moved its VMs to the
+7.0 HWE kernel. A shared host needs a kernel without this bug; a host check is follow-up work.
 
-1. **A kernel CephFS client that loses sparse writes** (Ubuntu 24.04's GA kernel, 6.8.0-155). A
-   file written as data extents with holes between them, which is how GNU `cp -a` copies a sparse
-   image from a local filesystem (`copy_file_range` there is `EXDEV`), had whole tails of 4 MiB
-   RADOS objects never stored: they read back as zeros from every client and from `rados` itself.
-   `cp --sparse=never`, `cat` and `dd` were correct, and so was the same test from 7.0 kernels.
-   moca failed safe for snapshots: every host's probe refused the bad published copy
-   (`hash_mismatch`, `rootfs drifted`). A workspace, which Firecracker writes the same way, is not
-   verified, so a shared host on such a kernel can lose users' files. The rig moved its VMs to the
-   7.0 HWE kernel. A shared host needs a kernel without this bug; a host check is follow-up work.
-2. **A host given back a build it ran before restarts its worker on a stale token**
+**What the gate found in moca, and fixed:**
+
+1. **A host given back a build it ran before restarts its worker on a stale token**
    (rossoctl/moca#1459). A drain, a release or a takeover stops the worker but leaves it installed
    with its token, whose owner epoch the relay then refuses
    (`worker token epoch is below the ownership record's`); the agent minted only at install and at
    half life. It broke an `admin move` back (622 s to the first Exec) and a crash takeover onto a
-   host that held the build
-   during an earlier drain (acceptance 1 failed: 21 refused attaches, the Exec gave up after
-   10 min). Fixed: on a shared host the agent renews an agent-installed worker's token before it
-   starts it.
-3. **A storage loss that no fence reports was never found** (rossoctl/moca#1461), the CephFS cut.
+   host that held the build during an earlier drain (acceptance 1 failed: 21 refused attaches, the
+   Exec gave up after 10 min). Fixed: on a shared host the agent renews an agent-installed worker's
+   token before it starts it.
+2. **A storage loss that no fence reports was never found** (rossoctl/moca#1461), the CephFS cut.
    The worker's fence began (`storage lost`), the agent's drain sweep stopped it mid-fence (its
    `drain_sweep` reads a fencing worker's `{"undone":false}` as a drain with no drain file), the
    shutdown path skips fencing, and the process hung in D state on the dead mount. The agent's
@@ -1830,7 +1830,7 @@ cheap way to widen the margin.
    `check` probes an `ok` root too and closes the gate when the failure holds
    `SBX_SHARED_PROBE_FAIL_S` (20 s), whatever worker is left; a worker stopped during its fence
    waits for the fence's own exit.
-4. **`recovering` cleared the orphan mark** (rossoctl/moca#1461, API 1.69.0). With 3 fixed, a remount
+3. **`recovering` cleared the orphan mark** (rossoctl/moca#1461, API 1.69.0). With 2 fixed, a remount
    that keeps failing is asked again every `SBX_SHARED_RETRY_S`, and the host alternated
    `unreachable` and `recovering` (13 recoveries in 25 minutes); each `recovering` report cleared
    `orphanAt`, so `T_fence` never ran out. Fixed: `recovering` is lost, as §6.4 now says.
@@ -1846,7 +1846,7 @@ cheap way to widen the margin.
 - A fenced worker on the old host is restarted by systemd (`Restart=on-failure`) and keeps
   re-attaching, refused, until someone stops it: the agent does not stop a worker whose build
   another host now owns.
-- The agent's drain sweep stops a worker that is fencing (see 3); with #1461 the fence completes
+- The agent's drain sweep stops a worker that is fencing (see 2); with #1461 the fence completes
   all the same.
 - A spread of 8 creates over two replicas once went 8 and 0 (the hash of 8 random ids; both members
   active): eight creates are too few to judge a spread.
