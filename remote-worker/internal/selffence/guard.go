@@ -190,6 +190,11 @@ func (g *Guard) Healthy() bool {
 	return !gap && !g.lost.Load()
 }
 
+// Fired reports whether a trigger has won the fence: true from the moment fenceOnce claims it, before
+// the fence callback runs, so a shutdown that reads it either sees the fence or ran before it began
+// (microvm-worker's awaitFence).
+func (g *Guard) Fired() bool { return g.fired.Load() }
+
 // fenceOnce runs the fence for the first trigger. That trigger first reads the clock against the
 // freeze watch's last tick (precedence, plan 4b D4): at a thaw an overdue timer (T_self, an
 // fsync's bound) can fire before the watch's next tick, and a gap makes the fence a frozen one,

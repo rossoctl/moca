@@ -95,7 +95,7 @@ export interface FailoverHostView {
   /** By its newer report; `since` only when that report carried one. */
   sharedRoot: { state: SharedRoot['state']; since?: number; reason?: string } | null;
   fence: { terms: FenceReport; complete: boolean; missing: string[] } | null;
-  lost: 'silent' | 'stale' | 'unreachable' | null;
+  lost: 'silent' | 'stale' | 'unreachable' | 'recovering' | null;
   drain: HostDrainRecord | null;
   drainCapable: boolean;
   /**

@@ -619,6 +619,26 @@ func (l *lateFence) fatalf(format string, args ...any) {
 	fatalf(format, args...)
 }
 
+// awaitFence is the end of main's dial loop: when a self-fence has fired, it logs and blocks, the
+// fence's exit (75 or 76) being the process's. A SIGTERM that ends the loop while a fence runs (the
+// agent's drain sweep stops a worker whose drain answer says it is closing) would otherwise return
+// from main before the fence closes the gate, files its request and cuts the mount, leaving a host
+// whose storage is lost reading healthy (release gate 2026-12-28). guardFired is the guard's own
+// record, set the moment a trigger wins its fence, before lateFence.fence takes the lock and sets
+// fired: either says a fence has begun (PR #1461 review). Nil-safe: unshared, no fence.
+func (l *lateFence) awaitFence(guardFired func() bool) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	fired := l.fired
+	l.mu.Unlock()
+	if fired || (guardFired != nil && guardFired()) {
+		log.Println("microvm-worker: stopped during a self-fence; waiting for the fence's exit")
+		blockForever()
+	}
+}
+
 func (l *lateFence) fence(tr selffence.Trigger) {
 	l.mu.Lock()
 	l.fired = true

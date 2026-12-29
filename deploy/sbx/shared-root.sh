@@ -258,6 +258,8 @@ set_state() {
   since="$(since_of "$s")"
   [[ -n "$since" ]] || since="$(date +%s)"
   [[ "$s" == ok ]] || rm -f "$STATE/ok"
+  # A gate opened again starts with no failed probe counted against it (check's .probe-failed).
+  [[ "$s" != ok ]] || rm -f "$STATE/.probe-failed"
   tmp="$(mktemp "$STATE/.state.XXXXXX")"
   jq -nc --argjson since "$since" --arg reason "$2" '{since: $since, reason: $reason}' >"$tmp"
   chmod 0644 "$tmp"
@@ -338,7 +340,7 @@ fi
 [[ "$SBX_SHARED" =~ $PLAIN_PATH_RE ]] || refuse "SBX_SHARED='$SBX_SHARED' must be a plain absolute path"
 [[ "${SBX_HOST_ID:-}" =~ $HOST_ID_RE ]] || refuse "SBX_HOST_ID must match $HOST_ID_RE"
 STALE_S="${SBX_SHARED_STALE_S:-60}" PROBE_S="${SBX_SHARED_PROBE_S:-10}" RETRY_S="${SBX_SHARED_RETRY_S:-60}"
-CUT_S="${SBX_SHARED_CUT_S:-30}" MOUNT_S="${SBX_SHARED_MOUNT_S:-120}"
+CUT_S="${SBX_SHARED_CUT_S:-30}" MOUNT_S="${SBX_SHARED_MOUNT_S:-120}" PROBE_FAIL_S="${SBX_SHARED_PROBE_FAIL_S:-20}"
 # 45 at least: a shared worker's own stop takes up to its unit's TimeoutStopSec (30 s), and one read
 # as left at the bound is stale, a reboot.
 secs SBX_SHARED_STALE_S "$STALE_S" 600 45
@@ -346,6 +348,7 @@ secs SBX_SHARED_PROBE_S "$PROBE_S" 30 0
 secs SBX_SHARED_RETRY_S "$RETRY_S" 3600 0
 secs SBX_SHARED_CUT_S "$CUT_S" 30 0
 secs SBX_SHARED_MOUNT_S "$MOUNT_S" 120 0
+secs SBX_SHARED_PROBE_FAIL_S "$PROBE_FAIL_S" 600 0
 ENV_DIR="${SBX_ENV_DIR:-/etc/sbx}" SRV="${SBX_SRV:-/srv/sbx}"
 MOUNT_SCRIPT="${SBX_MOUNT_SCRIPT:-/usr/local/libexec/sbx-mount-ceph.sh}"
 
@@ -679,7 +682,11 @@ check() {
   flock -n 9 || { log check why 'another check or a recovery holds the lock'; return 0; }
   s="$(current_state)"
   case "$s" in
-  ok | stale) log check state "$s"; return 0 ;;
+  stale) log check state "$s"; return 0 ;;
+  # ok is probed as any other state (release gate 2026-12-28): with storage lost and no worker's
+  # fence closing the gate (none running, or one stuck in D state on the dead mount, or stopped
+  # mid-fence), nothing else would ever read the root lost, and its builds would never move.
+  ok) ;;
   recovering)
     if [[ -n "$(requests)" ]] || [[ "$(systemctl is-active sbx-shared-recover.service 2>/dev/null || true)" =~ ^(active|activating|reloading|deactivating)$ ]]; then
       log check state recovering
@@ -704,12 +711,41 @@ check() {
       log check why 'the requests or the state changed while it probed: the gate stays shut until the recovery runs'
       return 0
     fi
+    rm -f "$STATE/.probe-failed"
     printf '%s\n' "$SRC" >"$STATE/.source"
+    if [[ "$s" == ok ]]; then log check state ok; return 0; fi
     set_state ok '' || true
     return 0
   fi
   if [[ -n "$MP" ]]; then why="probe_failed: the mount at $MP did not write, fsync and read back within ${PROBE_S}s"; else why="not_mounted: no network mount holds $SBX_SHARED"; fi
-  if [[ -n "$(shared_left)" ]]; then
+  # An open gate closes on a failure that holds: the first failed check is said and left (a slow
+  # fsync on a loaded host is not a lost root), and one at least SBX_SHARED_PROBE_FAIL_S later
+  # closes it and asks for a recovery, whatever shared worker is left: one stuck in D state on the
+  # dead mount stays populated for good, and only the recovery's cut frees it (plan 4b Task 8).
+  if [[ "$s" == ok ]]; then
+    now="$(date +%s)"
+    # .probe-failed holds `<first> <last>`: the first failed check of this run of failures, and the
+    # latest. The count is reset only when the checks themselves stopped after a failure (the
+    # agent's timer stopped, the host suspended): `last` older than RECOVER_BOUND_S. Never by the
+    # first failure's age, which a lasting failure only grows, nor by a bound under the checks' own
+    # cadence (a wanted run every 15 s after the last ended, each with a probe of up to
+    # SBX_SHARED_PROBE_S and an inventory POST of up to 60 s): PR #1461 review.
+    since='' last=''
+    [[ ! -f "$STATE/.probe-failed" ]] || read -r since last _ 2>/dev/null <"$STATE/.probe-failed" || true
+    [[ "$last" =~ ^[0-9]+$ ]] || last="$since"
+    if [[ "$since" =~ ^[0-9]+$ ]] && ((now - last > RECOVER_BOUND_S)); then since=''; fi
+    if ! [[ "$since" =~ ^[0-9]+$ ]]; then
+      echo "$now $now" >"$STATE/.probe-failed"
+      log check state ok why "$why: once; checked again before the gate closes"
+      return 0
+    fi
+    if ((now - since < PROBE_FAIL_S)); then
+      echo "$since $now" >"$STATE/.probe-failed"
+      log check state ok why "$why: failing since $since; the gate closes at $((since + PROBE_FAIL_S))"
+      return 0
+    fi
+    rm -f "$STATE/.probe-failed"
+  elif [[ -n "$(shared_left)" ]]; then
     log check why "$why; a shared worker still runs ($(shared_left)): left to its own fence"
     return 0
   fi

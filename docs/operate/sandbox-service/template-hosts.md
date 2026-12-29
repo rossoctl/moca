@@ -728,7 +728,7 @@ orphaned, waits `T_fence`, and moves the build's ownership to another host that 
 copy. That host's agent starts the worker, which attaches with the new owner epoch, and the next
 Exec runs there against the same workspace. The old host, if it comes back, can no longer attach
 its worker: its token's epoch is below the record's. A host whose agent keeps reporting but says
-its shared root is `stale` or `unreachable` counts as lost too: it can no longer write
+its shared root is `stale`, `unreachable` or `recovering` counts as lost too: it can no longer write
 ([Shared-root recovery](#shared-root-recovery)).
 
 Only a store build on a host with `SBX_SHARED` moves. A declared template's worker that is not
@@ -965,12 +965,22 @@ old because nobody was listening. A mark set before the start is kept through th
 answered: its wait, or stuck with a fence refusal or `relay_too_old`. A draining host that keeps
 reporting is never orphaned ([Maintenance drain](#maintenance-drain)), and a silent one's drain
 neither shortens nor cancels the wait. A host whose fresh report
-says its `sharedRoot` is `stale` or `unreachable` is lost just the same, without the 60 s of silence
-(the line says `reports its shared root stale`), and waits the same full `T_fence`: the report
-starts the wait, it does not shorten it. `recovering` and `unknown` count only through silence.
-Which report counts is the later of the stored one and the replica's in-memory one. A re-attach
-clears the mark, and so does a report that is neither silent nor `stale` or `unreachable`; a report
-that still says `stale` keeps it.
+says its `sharedRoot` is `stale`, `unreachable` or (API 1.69.0) `recovering` is lost just the same,
+without the 60 s of silence (the line says `reports its shared root stale`), and waits the same
+full `T_fence`: the report starts the wait, it does not shorten it. `unknown` counts only through
+silence. Which report counts is the later of the stored one and the replica's in-memory one. A
+re-attach clears the mark, and so does a report that is neither silent nor `stale`, `unreachable`
+or `recovering`; a report that still says one of those keeps it, so a host whose remount keeps
+failing, and alternates `unreachable` and `recovering`, has its builds moved at the end of the wait.
+
+**A recovery that succeeds should end inside `T_fence`.** Its steps are bounded by the lock
+(`SBX_SHARED_PROBE_S` plus 10, 20 s), the cut (`SBX_SHARED_CUT_S`, 30), the writers' stop
+(`SBX_SHARED_STALE_S`, 60), the wait for the watch's cuts (`SBX_SHARED_CUT_S`, 30), the detach (30),
+the remount (`SBX_SHARED_MOUNT_S`, 120) and the probe (`SBX_SHARED_PROBE_S`, 10): at most 300 s at
+the defaults, inside the default `T_fence` of 336 s, so the gate opens again before any move. Raised
+toward their limits (`SBX_SHARED_STALE_S` up to 600), the sum can pass `T_fence`, and a host whose
+recovery would have succeeded has its builds moved all the same: safe, since the recovery cuts the
+mount first, but not needed. Keep the sum below `T_fence` (`mocactl sbx admin failover` prints it).
 
 `T_fence` is computed from every host's last `fence` report, kept in the Redis hash
 `sbx:host-fence` across control-plane restarts, the lost host's own included:
@@ -1049,6 +1059,18 @@ A shared worker's fence ends in one of two exits (journal: `journalctl -u sbx-wo
 One mount serves every worker on the host, so a 76 takes the host's other shared workers down too:
 their Execs in flight fail as in a relay drop, and recovery stops them. A clean 75 never cuts.
 
+**The agent's check probes an open gate too.** Every wanted run's check writes, fsyncs and reads
+back its probe file under `SBX_SHARED` when the root is mounted, an open (`ok`) gate included, so a storage loss no worker's fence
+reports is found as well: no shared worker running, one stuck in D state on the dead mount, or one
+stopped in the middle of its fence. A failed probe on `ok` is logged once
+(`... once; checked again before the gate closes`); one still failing `SBX_SHARED_PROBE_FAIL_S`
+(20 s) later, at the next check, closes the gate, reports the root `unreachable` (`probe_failed`),
+so the host reads lost and its builds move, and asks for the recovery below, which cuts the mount
+(freeing a call stuck on it) and remounts. A worker that a signal stops in the middle of its fence
+now waits for the fence's own exit (`stopped during a self-fence; waiting for the fence's exit`).
+Found at the failover release gate (2026-12-28): before this, a host that lost its storage while
+its worker's fence was cut short reported `ok` for good, and its builds never moved.
+
 **The recovery.** The request starts `sbx-shared-recover.service`
 (`journalctl -u sbx-shared-recover -o cat`, one `{"sharedRoot":<step>,...}` line per step), which
 runs `sbx-shared-root.sh recover` in the host's mount namespace: close the gate (`recovering`),
@@ -1101,8 +1123,8 @@ one anyway.
 | `unknown`     | no state yet (before the first check), or a status that failed          | the next wanted run's check decides                                                                                                                                                                   |
 
 `stale`'s reasons: `processes_left: <units>` (a worker or its VMs outlived the wait), `cut_failed`,
-`detach_failed`, `probe_failed` and `recovery_stuck`. The control plane counts a `stale` or
-`unreachable` host as lost: its builds move after `T_fence`, and the host is no move target until
+`detach_failed`, `probe_failed` and `recovery_stuck`. The control plane counts a `stale`,
+`unreachable` or `recovering` host as lost: its builds move after `T_fence`, and the host is no move target until
 it reports `ok`. A live run on the deployment's kernel showed `umount -f` freeing calls stuck in D
 state, so `stale` should be rare; when it comes, the host can't write to the shared root until it
 is rebooted, and nothing is lost by rebooting it: its builds have moved or will.
@@ -1319,7 +1341,7 @@ The host table:
 | `HOST`     | every configured host, every host that reported to this replica or has a stored report, every owner a record names, and every draining host                                                                                                                                    |
 | `REPORTED` | the age of its last inventory, by the later of the stored and the in-memory one; `never`                                                                                                                                                                                       |
 | `ROOT`     | its `sharedRoot` state, by its newer report                                                                                                                                                                                                                                    |
-| `LOST`     | `silent` (no inventory for over 60 s), `stale` or `unreachable` (its own report): its builds follow the crash path (in the sweep's 60 s start-up grace no host is read silent, whatever this says)                                                                             |
+| `LOST`     | `silent` (no inventory for over 60 s), `stale`, `unreachable` or `recovering` (its own report): its builds follow the crash path (in the sweep's 60 s start-up grace no host is read silent, whatever this says)                                                               |
 | `FENCE`    | `ok` (its fence block has every term), `missing <terms>` (`stopWatchS` for a host without the stopped-worker watch), `none reported` (a shared host that sends no fence block: every term missing), `malformed` (its stored record does not parse), `-` (not shared, no block) |
 | `DRAIN`    | `draining`, or `draining (agent too old)` when its agent does not say `limits.drain`                                                                                                                                                                                           |
 | `OWNED`    | the builds whose ownership record names it                                                                                                                                                                                                                                     |
@@ -1488,8 +1510,8 @@ never a hold). After the undrain, move one back with `mocactl sbx admin move`
 ([Moves keep replicas apart](#moves-keep-replicas-apart-when-they-can)).
 
 **A host that goes silent while it drains** gets no drain answer: nothing more is released, and its
-builds follow the crash path with the full `T_fence`. A host that reports its shared root `stale` or
-`unreachable` is lost the same way. The drain neither shortens nor cancels that wait.
+builds follow the crash path with the full `T_fence`. A host that reports its shared root `stale`,
+`unreachable` or `recovering` is lost the same way. The drain neither shortens nor cancels that wait.
 
 ### Held builds, and what to do
 
