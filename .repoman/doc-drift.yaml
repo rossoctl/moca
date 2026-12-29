@@ -1,0 +1,10 @@
+# RepoMan doc-drift scanner settings (rossoctl/repoman, skill doc-drift-scanner).
+#
+# Dated records keep the paths and names they were written with, so the scanner skips them. This
+# list replaces the scanner's defaults (CHANGELOG.md, docs/history/**), neither of which moca has.
+ignore_paths:
+  - docs/specs/**
+  - docs/adrs/**
+  - docs/archive/**
+  - docs/notes/**
+  - experiments/MOVED.md
