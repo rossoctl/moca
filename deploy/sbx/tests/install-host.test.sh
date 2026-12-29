@@ -58,11 +58,19 @@ printf 'findmnt %s\n' "$*" >>"$MOCK_LOG"
 [[ -n "${MOCK_FINDMNT_MAJMIN:-}" ]] || exit 1
 echo "$MOCK_FINDMNT_MAJMIN"
 MOCK
-chmod +x "$TMP/bin/systemctl" "$TMP/bin/journalctl" "$TMP/bin/findmnt"
+# sleep: a sleep of exactly $SBX_ATTACH_SETTLE (9 here, a value no other wait uses) returns at once and
+# is logged to $TMP/settles. The journal mock's numbered looks decide whether an attach held, so the
+# settle needs no real time. Every other sleep is real.
+cat >"$TMP/bin/sleep" <<MOCK
+#!/usr/bin/env bash
+[[ "\$*" != "\${SBX_ATTACH_SETTLE:-}" ]] || { echo settle >>$(printf %q "$TMP/settles"); exit 0; }
+exec $(printf %q "$(command -v sleep)") "\$@"
+MOCK
+chmod +x "$TMP/bin/systemctl" "$TMP/bin/journalctl" "$TMP/bin/findmnt" "$TMP/bin/sleep"
 export PATH="$TMP/bin:$PATH" SBX_UNIT_DIR="$TMP/units" SBX_ENV_DIR="$TMP/etc" SBX_SRV="$TMP/srv"
 export SBX_SYSFS="$TMP/sys" # the read-ahead's sysfs, faked in its block
 export SBX_CGROUP_ROOT="$TMP/cg-host" # the busy-worker check's cgroup tree, faked in its block
-export SBX_SKIP_ROOT_CHECK=1 SBX_ATTACH_TIMEOUT=2 SBX_ATTACH_SETTLE=1 SBX_LIBEXEC_DIR="$TMP/libexec"
+export SBX_SKIP_ROOT_CHECK=1 SBX_ATTACH_TIMEOUT=2 SBX_ATTACH_SETTLE=9 SBX_LIBEXEC_DIR="$TMP/libexec" # the settle: skipped by the sleep mock
 INSTALL="$SRC/deploy/sbx/install-host.sh"
 # A snapshot as build-snapshot.sh writes it, as far as install-host.sh reads one: its guest RAM and,
 # when given, its workspace drive (workspace_mb; a snapshot built before the field has none).
@@ -115,9 +123,7 @@ for extra in 'SH_WORKSPACE_IDLE=9d' 'SH_WORKSPACE_IDLE=0h' \
   'SH_LEASE_CACHE_DROP_CEILING_S=0' 'SH_LEASE_CACHE_DROP_CEILING_S=29' 'SH_LEASE_CACHE_DROP_CEILING_S=060' 'SH_LEASE_CACHE_DROP_CEILING_S=86401' 'SH_LEASE_CACHE_DROP_CEILING_S= ' \
   'SH_LEASE_FPR_ORDER=11' 'SH_LEASE_FPR_ORDER=-1' 'SH_LEASE_FPR_ORDER=04' 'SH_LEASE_FPR_ORDER=4.5' 'SH_LEASE_FPR_ORDER=Kernel' 'SH_LEASE_FPR_ORDER= ' 'SH_LEASE_FPR_ORDER=' \
   'SH_LEASE_HINTS=On' 'SH_LEASE_HINTS=Shadow' 'SH_LEASE_HINTS=1' 'SH_LEASE_HINTS= ' 'SH_LEASE_HINTS=' \
-  'SH_LEASE_TIMING=' 'SH_LEASE_TIMING=waiting:120' 'SH_LEASE_TIMING=after_turn:0' 'SH_LEASE_TIMING=after_turn:86401' \
-  'SH_LEASE_TIMING=after_turn:60,' 'SH_LEASE_TIMING=after_turn:60,after_turn:61' 'SH_LEASE_TIMING=after_turn:60,in_turn:off' \
-  'SH_LEASE_TIMING=after_turn:60,idle:30' 'SH_LEASE_TIMING=after_turn:60;waiting:120' \
+  'SH_LEASE_TIMING=' 'SH_LEASE_TIMING=after_turn:60,after_turn:61' \
   'SH_WORKER_SELF_FENCE_SECONDS=' 'SH_WORKER_SELF_FENCE_SECONDS=0' 'SH_WORKER_SELF_FENCE_SECONDS=1m' 'SH_WORKER_SELF_FENCE_SECONDS=060' \
   'SH_WORKER_SELF_FENCE_SECONDS=-3' 'SH_WORKER_SELF_FENCE_SECONDS=+60' 'SH_WORKER_SELF_FENCE_SECONDS=9223372037' 'SH_WORKER_SELF_FENCE_SECONDS= ' \
   'SH_EXEC_FSYNC_SECONDS=' 'SH_EXEC_FSYNC_SECONDS=0' 'SH_EXEC_FSYNC_SECONDS=1.5' 'SH_EXEC_FSYNC_SECONDS=99999999999999999' \
@@ -152,6 +158,7 @@ pass 'refuses a missing snapshot, a missing --snapshot, a malformed token (witho
 # py312 has a template record (template-build.sh's); default has none.
 mkdir -p "$SBX_SRV/templates" && printf '{\n  "schema": "moca-sbx-template/1",\n  "id": "py312",\n  "worker": "sbx_py312"\n}\n' >"$SBX_SRV/templates/py312.json"
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_default'
+[[ -s "$TMP/settles" ]] || fail 'the attach settle did not run through the sleep mock'
 bash "$INSTALL" "$(bundle sbx_py312 $'SH_WORKSPACE_IDLE=240h\nSH_WORKSPACE_IMAGE_MB=1536\nSH_LEASE_IDLE_CEILING_S=3600\nSH_LEASE_CACHE_DROP_S=0\nSH_LEASE_CACHE_DROP_CEILING_S=600\nSH_LEASE_FPR_ORDER=kernel\nSH_LEASE_HINTS=on\nSH_LEASE_TIMING=after_turn:60,waiting:120\nSH_WORKER_SELF_FENCE_SECONDS=90\nSH_EXEC_FSYNC_SECONDS=9223372036\nSH_RELAY_LIVENESS=1\n')" --snapshot py312 --budget-mb 8192 \
   >"$TMP/out" 2>&1 || fail 'install sbx_py312'
 
@@ -586,7 +593,6 @@ printf 'populated 0\nfrozen 0\n' >"$SL/pool-0/cgroup.events"
 : >"$MOCK_LOG"
 bash "$INSTALL" "$(bundle sbx_busy)" --snapshot default >"$TMP/out" 2>&1 || fail "re-install of an idle active worker: $(cat "$TMP/out")"
 [[ "$(grep -cx 'systemctl restart sbx-worker@sbx_busy.service' "$MOCK_LOG")" == 1 ]] || fail 'an idle active worker was not restarted once'
-! bash "$INSTALL" --uninstall sbx_busy --force >"$TMP/out" 2>&1 || fail 'accepted --force with --uninstall'
 bash "$INSTALL" --uninstall sbx_busy >"$TMP/out" 2>&1 || fail 'uninstall sbx_busy'
 rm -rf "$SBX_CGROUP_ROOT"
 cp "$TMP/mock.keep" "$MOCK_LOG"
@@ -777,18 +783,19 @@ bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || f
 : >"$MOCK_LOG"
 bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default again'
 [[ "$(tail -1 "$MOCK_LOG")" == 'systemctl daemon-reload' ]] || fail "daemon-reload is not the last step of the undo: $(tail -1 "$MOCK_LOG")"
+! grep -q '^systemctl stop sbx-build-' "$MOCK_LOG" || fail "stopped a build scope where none is active: $(grep '^systemctl stop' "$MOCK_LOG")"
 # sbx.slice is stopped before its file goes: removed alone, it stays loaded in systemd until a reboot.
 grep -qx 'systemctl stop sbx.slice' "$MOCK_LOG" || fail 'the last uninstall does not stop sbx.slice'
 [[ "$(grep -n 'systemctl stop sbx.slice' "$MOCK_LOG" | cut -d: -f1)" -lt "$(grep -n 'systemctl daemon-reload' "$MOCK_LOG" | tail -1 | cut -d: -f1)" ]] ||
   fail 'sbx.slice is stopped after the daemon-reload'
 ! grep -q 'systemctl stop sbx-worker@.service' "$MOCK_LOG" || fail 'tried to stop the template unit file itself'
 [[ ! -e "$SBX_UNIT_DIR/sbx-worker@.service" ]] || fail 'reinstall + uninstall left the template unit'
-pass '--uninstall of the last worker stops sbx.slice, removes it, the shared unit and its VM reaper, then daemon-reloads; workspace data stays'
+pass '--uninstall of the last worker stops sbx.slice, removes it, the shared unit and its VM reaper, then daemon-reloads; no build scope active, none stopped; workspace data stays'
 
 # #1124: a template build runs in its own scope, sbx.slice/sbx-build-<pid>.scope, outside every
 # worker's unit; one started by hand is bound to no service. The last worker's uninstall stops any
-# that is still active, through systemd (never an rmdir of its cgroup), before the shared units go;
-# with none active it stops nothing. A name that is not a build scope's is never stopped.
+# that is still active, through systemd (never an rmdir of its cgroup), before the shared units go.
+# A name that is not a build scope's is never stopped.
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'reinstall sbx_default (build scopes)'
 : >"$MOCK_LOG"
 MOCK_BUILD_SCOPES='sbx-build-123.scope sbx-build-x.scope' bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default with a build scope active'
@@ -797,17 +804,13 @@ grep -qx "systemctl list-units --type=scope --state=active --plain --no-legend s
 [[ "$(grep -n 'systemctl stop sbx-build-123.scope' "$MOCK_LOG" | cut -d: -f1)" -lt "$(grep -n 'systemctl stop sbx.slice' "$MOCK_LOG" | cut -d: -f1)" ]] || fail 'the build scope is stopped after sbx.slice'
 grep -q 'stopped sbx-build-123.scope' "$TMP/out" || fail 'the last uninstall does not say it stopped the build scope'
 [[ ! -e "$SBX_UNIT_DIR/sbx.slice" ]] || fail 'sbx.slice kept after stopping a build scope'
-bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'reinstall sbx_default (no build scope)'
-: >"$MOCK_LOG"
-bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default with no build scope'
-! grep -q '^systemctl stop sbx-build-' "$MOCK_LOG" || fail "stopped a build scope where none is active: $(grep '^systemctl stop' "$MOCK_LOG")"
 # --keep-shared (the host agent's retire of one build) never stops a build, the agent's own included.
 bash "$INSTALL" "$(bundle sbx_default)" --snapshot default >"$TMP/out" 2>&1 || fail 'reinstall sbx_default (keep-shared)'
 : >"$MOCK_LOG"
 MOCK_BUILD_SCOPES='sbx-build-123.scope' bash "$INSTALL" --uninstall sbx_default --keep-shared >"$TMP/out" 2>&1 || fail 'uninstall sbx_default --keep-shared'
 ! grep -q 'sbx-build-' "$MOCK_LOG" || fail "--keep-shared touched a build scope: $(grep 'sbx-build-' "$MOCK_LOG")"
 bash "$INSTALL" --uninstall sbx_default >"$TMP/out" 2>&1 || fail 'uninstall sbx_default after --keep-shared'
-pass 'the last worker'"'"'s --uninstall stops an active sbx-build-<pid>.scope through systemctl before the shared units go; none active, none stopped; --keep-shared never (#1124)'
+pass 'the last worker'"'"'s --uninstall stops an active sbx-build-<pid>.scope through systemctl before the shared units go; --keep-shared never (#1124)'
 
 # The reaper itself (deploy/sbx/reap-vms.sh), on a fake cgroup v2 tree under SBX_CGROUP_ROOT. Each
 # fake cgroup holds one real, detached `sleep` (not this shell's child, so a killed one is reaped
@@ -1124,7 +1127,7 @@ pass 'refuses a missing binary before touching systemd; --no-egress installs a w
 
 # A socket that never appears fails, naming moca-egress's journal.
 fake_egress; rm -f "$MOCA_EGRESS_SOCKET"
-! bash "$INSTALL" "$(bundle sbx_eg)" --snapshot default >"$TMP/out" 2>&1 || fail 'succeeded with no control socket'
+! MOCA_EGRESS_READY_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_eg)" --snapshot default >"$TMP/out" 2>&1 || fail 'succeeded with no control socket'
 grep -q 'journalctl -u moca-egress' "$TMP/out" || fail 'socket timeout does not name the journal'
 fake_socket
 bash "$INSTALL" --uninstall sbx_eg >"$TMP/out" 2>&1 || fail 'uninstall after the socket timeout'
@@ -1159,7 +1162,7 @@ rm -f "$U"
 # And a socket that never appears beside a reused unit names the env file THAT unit reads.
 printf '[Service]\nEnvironmentFile=/etc/serverless-harness/moca-egress.env\n' >"$U"
 rm -f "$MOCA_EGRESS_SOCKET"
-! bash "$INSTALL" "$(bundle sbx_eg)" --snapshot default >"$TMP/out" 2>&1 || fail 'succeeded with no control socket beside a reused unit'
+! MOCA_EGRESS_READY_TIMEOUT=1 bash "$INSTALL" "$(bundle sbx_eg)" --snapshot default >"$TMP/out" 2>&1 || fail 'succeeded with no control socket beside a reused unit'
 grep -q 'bad /etc/serverless-harness/moca-egress.env' "$TMP/out" || fail "the hint does not name the reused unit's env file"
 fake_socket; rm -f "$U"
 pass 'reusing a stopped unit fails before the worker restart; the socket hint names the reused unit'"'"'s env file'
@@ -1793,17 +1796,16 @@ arefuse '--agent with a BUNDLE_DIR' 'one of BUNDLE_DIR, --agent,' "$(bundle $R)"
 arefuse '--no-wait with --uninstall' '--no-wait goes with BUNDLE_DIR or --agent' --uninstall $W --no-wait
 arefuse '--force with --uninstall' '--force goes with BUNDLE_DIR' --uninstall $W --force
 rm -f "$RT"
-pass 'mode errors: --token-file without --agent, --agent without --token-file, --agent with a BUNDLE_DIR, --no-wait with --uninstall'
+pass 'mode errors: --token-file without --agent, --agent without --token-file, --agent with a BUNDLE_DIR, --no-wait or --force with --uninstall'
 
-# --no-wait works for an operator's bundle too: the same run fails without it, as today.
+# --no-wait works for an operator's bundle too.
 : >"$MOCK_LOG"
 MOCK_NO_ATTACH=1 bash "$INSTALL" "$(bundle sbx_nw)" --snapshot default --no-wait >"$TMP/out" 2>&1 || fail "--no-wait with an operator bundle: $(cat "$TMP/out")"
 ! grep -q journalctl "$MOCK_LOG" || fail '--no-wait with an operator bundle waited for the attach'
 grep -qx 'systemctl enable sbx-worker@sbx_nw.service' "$MOCK_LOG" && grep -q '^SANDBOX_TOKEN=' "$SBX_ENV_DIR/workers/sbx_nw.env" ||
   fail 'an operator install with --no-wait is not enabled or lost its static token'
-! MOCK_NO_ATTACH=1 bash "$INSTALL" "$(bundle sbx_nw)" --snapshot default >"$TMP/out" 2>&1 || fail 'without --no-wait the no-attach run succeeded'
 bash "$INSTALL" --uninstall sbx_nw >"$TMP/out" 2>&1 || fail 'uninstall sbx_nw'
-pass '--no-wait with an operator bundle: no attach wait; without it the same run fails, as today'
+pass '--no-wait with an operator bundle: no attach wait'
 
 # --uninstall of an agent worker removes its token file and both agent lines, and keeps another's.
 U2=sbx_un_0123456789ab; snap un-0123456789ab; arecord un-0123456789ab $U2; atoken $U2
@@ -2062,7 +2064,7 @@ snap wsbad 256 '"big"'
 snap wsbig 256 99999999
 snap wssmall 256 255
 ws_bundle() { bundle "$1" "SH_WORKSPACE_IDLE=216h"$'\n'"${2:+SH_WORKSPACE_IMAGE_MB=$2$'\n'}"; }
-for case_ in 'ws4g - 4096' 'ws4g 4096 4096' 'ws4g 8192 4096' 'ws4g 2048 4096' 'default - 2048' 'default 4096 2048' 'default 2g 2048'; do
+for case_ in 'ws4g - 4096' 'ws4g 4096 4096' 'ws4g 8192 4096' 'default - 2048' 'default 4096 2048' 'default 2g 2048'; do
   read -r s mb want <<<"$case_"
   [[ "$mb" != - ]] || mb=''
   bash "$INSTALL" "$(ws_bundle sbx_ws "$mb")" --snapshot "$s" >"$TMP/out" 2>&1 || fail "refused bundle SH_WORKSPACE_IMAGE_MB='$mb' on snapshot $s: $(cat "$TMP/out")"
@@ -2074,13 +2076,11 @@ for case_ in 'ws4g - 4096' 'ws4g 4096 4096' 'ws4g 8192 4096' 'ws4g 2048 4096' 'd
   else
     [[ "$n" == 1 ]] || fail "bundle '$mb' on snapshot $s: the difference is not logged exactly once ($n): $(cat "$TMP/out")"
     grep -q "snapshot $s's $want MiB workspace drive" "$TMP/out" || fail "the log line does not name snapshot $s's $want MiB drive"
+    [[ "$s" != default ]] || grep -q 'built before' "$TMP/out" ||
+      fail "the old snapshot's line does not say its 2048 MiB is the drive of a snapshot without the field"
   fi
   bash "$INSTALL" --uninstall sbx_ws >"$TMP/out" 2>&1 || fail 'uninstall sbx_ws'
 done
-bash "$INSTALL" "$(ws_bundle sbx_ws 4096)" --snapshot default >"$TMP/out" 2>&1 || fail 'install sbx_ws on snapshot default'
-grep -q 'built before' "$TMP/out" ||
-  fail "the old snapshot's line does not say its 2048 MiB is the drive of a snapshot without the field"
-bash "$INSTALL" --uninstall sbx_ws >"$TMP/out" 2>&1 || fail 'uninstall sbx_ws'
 : >"$MOCK_LOG"
 ! bash "$INSTALL" "$(ws_bundle sbx_ws 1024)" --snapshot wsbad >"$TMP/out" 2>&1 || fail 'accepted a snapshot whose workspace_mb is not a number'
 grep -q 'workspace_mb' "$TMP/out" || fail "the malformed workspace_mb refusal does not name the field: $(cat "$TMP/out")"

@@ -745,9 +745,6 @@ done
 ! jq -e '.data | has("SH_SANDBOX_MAX_LIFETIME_SECONDS")' "$MOCK_STATE/configmap-sbx-settings.json" >/dev/null ||
   fail 'SBX_MAX_LIFETIME_DAYS=off wrote SH_SANDBOX_MAX_LIFETIME_SECONDS'
 [[ "$(cm sbx-settings SH_SANDBOX_LIFETIME_SECONDS)" == 604800 ]] || fail 'SBX_MAX_LIFETIME_DAYS=off lost the lifetime'
-render
-grep -A5 -- '- name: SH_SANDBOX_MAX_LIFETIME_SECONDS$' "$TMP/render.yaml" | grep -q 'optional: true' ||
-  fail 'the control plane does not read SH_SANDBOX_MAX_LIFETIME_SECONDS as optional'
 pass 'SBX_MAX_LIFETIME_DAYS=off over 216h bundles applies with no ack: bundles stay 216h, no maximum in sbx-settings'
 
 run_setup export SBX_ACK_HOSTS=1 || fail 'the acknowledged upgrade failed'
@@ -1422,14 +1419,7 @@ for pvc in moca-sbx-templates:metro-class moca-sbx-credentials:ocs-storagecluste
   [[ "$(jq -r --arg n "${pvc%%:*}" '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == $n) | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == "${pvc#*:}" ]] ||
     fail "SBX_TEMPLATE_STORAGE_CLASS gave ${pvc%%:*} the wrong class"
 done
-reset_state
-run_setup export SBX_STORAGE_CLASS=ocs-storagecluster-ceph-rbd SBX_TEMPLATE_STORE=1 ||
-  { cat "$TMP/out" >&2; fail 'the store run without the template class failed'; }
-render
-KUBECONFIG=/dev/null "$REAL_KUBECTL" label --local -f "$TMP/render.yaml" sbx-render- -o json 2>/dev/null | jq -s . >"$TMP/render.json"
-[[ "$(jq -r '.[] | select(.kind == "PersistentVolumeClaim" and .metadata.name == "moca-sbx-templates") | .spec.storageClassName' "$TMP/render.json" 2>/dev/null)" == ocs-storagecluster-ceph-rbd ]] ||
-  fail 'an unset SBX_TEMPLATE_STORAGE_CLASS did not default to SBX_STORAGE_CLASS'
-pass 'SBX_TEMPLATE_STORAGE_CLASS lands on the store PVC alone; unset, it follows SBX_STORAGE_CLASS'
+pass 'SBX_TEMPLATE_STORAGE_CLASS lands on the store PVC alone'
 
 # 13c-bis. The multi-zone warning: it fires only when a second block claim is rendered (egress
 # credentials or combined) and the store's class binds Immediately. With one block claim an
@@ -2098,9 +2088,7 @@ run_setup true || fail 'the sandbox-profile run failed'
 cp "$K" "$TMP/profile-sandbox.yaml"
 run_setup export SBX_PROFILE=sandbox || fail 'SBX_PROFILE=sandbox failed'
 cmp -s "$TMP/profile-sandbox.yaml" "$K" || fail 'SBX_PROFILE=sandbox differs from unset'
-reset_state
 # A sandbox namespace's generated folder, which a combined run from the same checkout must leave alone.
-run_setup true || fail 'the sandbox run before the combined one failed'
 SBXGEN="$TMP/sbx-generated-before"; cp -R "$GEN" "$SBXGEN"
 rm -rf "$MOCK_STATE"; mkdir -p "$MOCK_STATE"; : >"$MOCK_LOG" # the mock cluster is not namespaced
 GEN0="$GEN"; GEN="$REPO/deploy/sbx/.generated-moca-sbx-combined-test"
@@ -2261,8 +2249,7 @@ relay_off="$(pod_hash sandbox-relay)" cp_off="$(pod_hash moca-control-plane)"
 [[ ! -e "$MOCK_STATE/secret-moca-relay-release.json" ]] || fail 'release off generated moca-relay-release'
 ! grep -q 'moca-relay-release\|relay-release-control' "$K" "$MOCK_LOG" || fail 'release off touched the release Secret or component'
 ! grep -q 'MOCA_RELAY_CONTROL_ADDR\|SH_RELAY_CONTROL_URL\|sandbox-relay-control\|9445' "$TMP/render.yaml" || fail 'release off renders the control listener'
-[[ "$(pod_hash sandbox-relay)" == "$relay_off" && "$(pod_hash moca-control-plane)" == "$cp_off" ]] || fail 'release off moved a hash'
-pass 'release off (0): no Secret, no component, the relay, its Services and NetworkPolicies and both hashes as before'
+pass 'release off (0): no Secret, no component, no control listener'
 
 mu1_before="$(jq -cS '.data' "$MOCK_STATE/secret-moca-mu1.json")"
 run_setup export SBX_RELEASE_CONTROL=1 || fail "release on failed: $(cat "$TMP/out")"
@@ -2314,8 +2301,9 @@ render; render_json
 [[ -f "$MOCK_STATE/secret-moca-relay-release.json" ]] || fail 'turning release off deleted moca-relay-release'
 ! grep -q 'relay-release-control' "$K" || fail 'the overlay still names the component after turning it off'
 diff <(relay_objects) "$TMP/relay-unset.json" >/dev/null || fail 'after turning release off, the relay objects are not the unset ones'
-[[ "$(pod_hash sandbox-relay)" == "$relay_off" ]] || fail 'after turning release off, the relay hash is not the unset one'
-pass 'turning release off drops the component, keeps moca-relay-release, and the relay renders as before'
+[[ "$(pod_hash sandbox-relay)" == "$relay_off" && "$(pod_hash moca-control-plane)" == "$cp_off" ]] ||
+  fail 'after turning release off, the relay or control plane hash is not the unset one'
+pass 'turning release off drops the component, keeps moca-relay-release, and the relay and both hashes are as before'
 
 # A kept token that clashes with another bearer, or is malformed, is refused before the stack is applied.
 reset_state

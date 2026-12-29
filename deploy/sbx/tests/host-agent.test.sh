@@ -2646,11 +2646,8 @@ grep -q 'systemctl start sbx-worker@sbx_op_1.service' "$MOCK_LOG" || fail 'the p
 grep -q '"startQueued":1' "$TMP/out" || fail 'the install was not queued'
 pass "installs a run worker it doesn't have, counted as a start"
 
-# 32. with SBX_AGENT_INSTALL=0, or a worker_tokens_off answer, no install is tried (§10)
+# 32. with a worker_tokens_off answer, no install is tried (§10; SBX_AGENT_INSTALL=0 is case 30)
 ai_setup false
-SBX_AGENT_INSTALL=0 wo || fail 'the SBX_AGENT_INSTALL=0 run failed'
-[[ ! -e "$TMP/state/token-requests" ]] && ! grep -q '^install-host ' "$MOCK_LOG" || fail 'SBX_AGENT_INSTALL=0 tried an install'
-jq -e '.event == "refused" and .code == "not_installed"' "$W" >/dev/null || fail 'SBX_AGENT_INSTALL=0 is not not_installed'
 printf 403 >"$TMP/state/token-status"; echo '{"error":"worker_tokens_off","message":"this deployment does not issue worker tokens"}' >"$TMP/state/token-answer"
 ai || fail 'the worker_tokens_off run failed'
 grep -q '^install-host ' "$MOCK_LOG" && fail 'installed with worker tokens off'
@@ -2659,7 +2656,7 @@ jq -e --arg h "$HA" '.event == "refused" and .buildId == $h and .code == "worker
 [[ "$(reports)" == refused ]] || fail "worker_tokens_off reported more than a refusal: $(reports)"
 [[ ! -e "$TF" && ! -e "$TMP/srv/install-failed/$WA" ]] || fail 'worker_tokens_off wrote a token or a back-off'
 grep -q '"errors":0' "$TMP/out" || fail 'worker_tokens_off counted an error'
-pass 'with SBX_AGENT_INSTALL=0, or a worker_tokens_off answer, no install is tried'
+pass 'with a worker_tokens_off answer, no install is tried'
 
 # 33. refuses no_record when no template record matches
 ai_setup false
