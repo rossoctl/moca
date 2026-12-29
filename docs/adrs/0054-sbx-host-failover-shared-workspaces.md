@@ -1,6 +1,6 @@
 # ADR-0054: Sandboxes fail over between microVM hosts: shared workspaces, templates copied to every host, fencing by waiting
 
-- **Status:** Proposed <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
+- **Status:** Accepted <!-- Proposed → Accepted → Superseded by ADR-NNNN / Deprecated -->
 - **Date:** 2026-12-22
 - **Deciders:** MOCA team
 - **Spec:** [`../specs/2026-12-22-sbx-host-failover-design.md`](../specs/2026-12-22-sbx-host-failover-design.md)
@@ -207,9 +207,18 @@ move of its sandboxes off the per-host static-token workers. What it decided, an
   since a token minted before the undo still routes to it. It is the plan's one worker change; the
   relay and the proto do not change.
 
-What remains: the migration end to end runs at the failover release gate, on an isolated two-host
-stack, with the crash and drain runs; until then it is verified by its tests and the move script's
-live run on CephFS (spec §9.6). Status stays Proposed.
+What remained, the migration end to end, ran at the failover release gate with the crash and drain
+runs (below).
+
+**Amendment (2026-12-29): the release gate passed; Accepted.** The two-host runs (spec §9.7) passed
+every acceptance on two hosts sharing a CephFS, with two fixes the gate found and that merged with
+it: a shared host renews an agent-installed worker's token before it starts it, since a worker
+stopped by a release, a drain or a takeover kept a token at an epoch the relay refuses once the
+build moves back (rossoctl/moca#1459); and a host that loses its shared root is found and taken over
+when no worker's fence says so, with `recovering` now counted lost (rossoctl/moca#1461, API 1.69.0).
+Acceptance 1 is met at the default `T_fence`: 426 s against the 450 s budget. One condition the gate
+added: a host with `SBX_SHARED` on CephFS needs a kernel whose CephFS client does not lose sparse
+writes (Ubuntu 24.04's GA 6.8 kernel does; its 7.0 HWE kernel does not; spec §9.7).
 
 ## Consequences
 

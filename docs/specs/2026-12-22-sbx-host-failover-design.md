@@ -1,7 +1,8 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
 Version: 0.17 — December 28, 2026
-Status: Draft, for review. Plans 1–5, 4b and 4c are built: the worker (plan 1, rossoctl/moca#1443,
+Status: Implemented; live acceptance passed at the failover release gate, 2026-12-28 (§9.7);
+ADR-0054 Accepted. Plans 1–5, 4b and 4c are built: the worker (plan 1, rossoctl/moca#1443,
 measured in §9.3), the ownership record and the relay's epoch check (plan 2, §6.2), the
 distribution copy, the probe restore, tokens for assigned holders and placement's pin to the owner
 (plan 3, §5, §6.2), crash takeover (plan 4, §6.4, §7), its safety gaps (plan 4b: the
