@@ -218,8 +218,8 @@ func earlierDeadline(a, b time.Time) time.Time {
 }
 
 // CapabilityLeaseHintsV1 is the reserved Hello capability of a worker that reads lease
-// hints. The relay sends LeaseHint frames, and the session fields of keepalives, only to a
-// worker that advertises it (packages/sandbox-relay, LEASE_HINTS_CAPABILITY).
+// hints. The relay sends LeaseHint frames only to a worker that advertises it
+// (packages/sandbox-relay, LEASE_HINTS_CAPABILITY); keepalive request bytes go to every worker.
 const CapabilityLeaseHintsV1 = "sbx:lease-hints-v1"
 
 const (

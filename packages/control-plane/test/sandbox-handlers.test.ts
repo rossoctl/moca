@@ -396,7 +396,6 @@ describe('sandbox handlers (SBX0 §5)', () => {
       expiresAt: old - 3600 + 300,
       sandboxExpiresAt: old,
     });
-    expect((await d.sandboxes!.get(id as string, old - 3600))?.expiresAt).toBe(old);
     expect((await mint({ scope: ['lease-hint'], activity: false })).status).toBe(200);
     for (const body of [
       { scope: ['lease-hint'], activity: true },

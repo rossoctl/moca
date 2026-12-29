@@ -211,6 +211,11 @@ func TestLeaseHintMalformedAndUnknownKind(t *testing.T) {
 	if got := p.LeaseHint("k", b); got != HintApplied {
 		t.Fatalf("hint with a foreign sandbox_id = %s, want %s on the frame's workspace", got, HintApplied)
 	}
+	// A newer client's field (99, varint 1) is skipped, not malformed.
+	b = append(mustMarshal(t, &pb.LeaseHintRequest{SessionId: "s2", Kind: turnEnd, Seq: 1}), 0x98, 0x06, 0x01)
+	if got := p.LeaseHint("k", b); got != HintApplied {
+		t.Fatalf("hint with an unknown field = %s, want %s", got, HintApplied)
+	}
 }
 
 func TestLeaseHintsOffRecordsNothing(t *testing.T) {

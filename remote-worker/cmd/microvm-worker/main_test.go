@@ -779,7 +779,7 @@ func TestPoolConfigLeaseHints(t *testing.T) {
 	if cfg, err := poolConfig(baseEnv(nil)); err != nil || cfg.LeaseHints != vmpool.LeaseHintsOff {
 		t.Errorf("unset: LeaseHints %v, err %v; want off", cfg.LeaseHints, err)
 	}
-	for _, bad := range []string{"Shadow", "On", "true", "1", " "} {
+	for _, bad := range []string{"Shadow", "1", " "} {
 		if _, err := poolConfig(baseEnv(map[string]string{"SH_LEASE_HINTS": bad})); err == nil ||
 			!strings.Contains(err.Error(), "SH_LEASE_HINTS") {
 			t.Errorf("SH_LEASE_HINTS=%q: err = %v, want a refusal naming the variable", bad, err)

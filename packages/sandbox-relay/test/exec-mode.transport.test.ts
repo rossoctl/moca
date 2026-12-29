@@ -534,7 +534,7 @@ describe('Exec.session_id (lease hints §2)', () => {
     expect(w.execs.map((e) => e.sessionId)).toEqual(['session-1', '']);
   });
 
-  it('refuses a session id over 128 bytes or holding a NUL, as LeaseHint does; the worker sees neither', async () => {
+  it('refuses a session id over 128 bytes or holding a NUL, as LeaseKeepalive does; the worker sees neither', async () => {
     const r = await relay();
     const w = await worker(r.attach, 'sbx_default');
     const run = (sessionId: string, reqId: number) =>
