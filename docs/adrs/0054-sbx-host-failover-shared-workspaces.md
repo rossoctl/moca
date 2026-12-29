@@ -110,7 +110,7 @@ What remains: bytes already handed to TCP before the cut, on an OSD path that st
 MDS path held, are a narrowed runbook warning rather than a term in `T_fence`; and a freeze of the
 worker process alone (a `SIGSTOP` or a debugger) leaves its VMs writing, so operators must never
 stop or trace a shared worker, and detecting it from the host is plan 4c's, with the maintenance
-drain. Status stays Proposed.
+drain. Status stays Proposed (superseded by the 2026-12-29 amendment below: Accepted).
 
 ### Amended (spec v0.15, 2026-12-26): host failover plan 4c
 
@@ -162,7 +162,7 @@ agent re-sends its failure) and counts the move's due time again from its own fi
 
 What remains: the two-host live run of a drain is deferred to the failover release gate, with the
 crash acceptance; the default template stays on its hosts until it is copied builds. Status stays
-Proposed.
+Proposed (superseded by the 2026-12-29 amendment below: Accepted).
 
 ### Amended (spec v0.16, 2026-12-27): host failover plan 5
 

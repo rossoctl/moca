@@ -2122,7 +2122,7 @@ toWorker, toBuild, ownerEpoch, graceSeconds, since, attempt, state, undo, keys?,
 
 ## 12. ADR
 
-[ADR-0054](../adrs/0054-sbx-host-failover-shared-workspaces.md), Proposed, records: workspaces
+[ADR-0054](../adrs/0054-sbx-host-failover-shared-workspaces.md), Accepted, records: workspaces
 shared, templates copied; per-build ownership with an epoch and fence-by-waiting instead of Ceph
 eviction; fsync before an exec is reported done; the change to self-serve spec §3.2 (tokens for every
 holder, not only the builder). Its v0.14 note records plan 4b: a fence with storage in doubt
@@ -2132,7 +2132,9 @@ epoch-checked move on the host's attested stop, with no fence wait, and the host
 stopped shared worker and cuts the mount under it, which closes v0.14's known limit. Its v0.16 note
 records plan 5: the default template is a replica set of store builds kept apart by a preference on
 every move, migrated from the per-host static workers by a per-worker drain and move with the
-records rewritten after the files, and a moved build's owner gets its egress credentials.
+records rewritten after the files, and a moved build's owner gets its egress credentials. Its
+2026-12-29 note (spec v0.17) records the release gate (§9.7): every acceptance passed with the two
+fixes it found (#1459, #1461), and the ADR is Accepted.
 
 ## 13. Calls made in this design (for review)
 
