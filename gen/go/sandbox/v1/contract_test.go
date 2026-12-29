@@ -174,6 +174,8 @@ func TestLeaseOneofMembersRoundTrip(t *testing.T) {
 		&ServerFrame{})
 	roundTrip(t, &ServerFrame{Msg: &ServerFrame_Keepalive{Keepalive: &LeaseKeepaliveFrame{WorkspaceKey: "k"}}},
 		&ServerFrame{})
+	roundTrip(t, &ServerFrame{Msg: &ServerFrame_Hint{Hint: &LeaseHintFrame{WorkspaceKey: "k", Hint: []byte{1}}}},
+		&ServerFrame{})
 }
 
 // Level-2 process kinds (SBX0.3 plan 5), additive. An Exec from a client that predates
