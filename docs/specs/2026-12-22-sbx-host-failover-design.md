@@ -1,6 +1,6 @@
 # SBX0 — A sandbox survives the loss of its host — Design
 
-Version: 0.16 — December 27, 2026
+Version: 0.17 — December 28, 2026
 Status: Draft, for review. Plans 1–5, 4b and 4c are built: the worker (plan 1, rossoctl/moca#1443,
 measured in §9.3), the ownership record and the relay's epoch check (plan 2, §6.2), the
 distribution copy, the probe restore, tokens for assigned holders and placement's pin to the owner
@@ -13,8 +13,9 @@ template as a replica set of store builds, its migration from the per-host stati
 anti-affinity on every move, the one-build move, the egress credentials of a moved build, and the
 clear of a sticky `incompatible` copy; §5, §6.4, §6.5, §7, §10 item 6). Every rollout item is built.
 Plan 4c's live run of the watch is §9.5 and plan 5's of the move script on CephFS is §9.6; the
-two-host runs (plan 4's crash acceptance, plan 4c's drain, plan 5's migration end to end) are
-deferred to the failover release gate.
+two-host runs at the failover release gate (plan 4's crash acceptance, plan 4c's drain, plan 5's
+migration end to end) are §9.7: every acceptance passes with its fixes (rossoctl/moca#1459,
+rossoctl/moca#1461).
 v0.2 records the fencing experiment (§9.1) and the snapshot portability and copy cost experiments
 (§9.2): Ceph evicts a partitioned client at `session_timeout`
 when another client wants its caps, so the takeover target is about 100 s (§6.4; 190 s at v0.10, 220 s since v0.13); and an fsync that
@@ -125,6 +126,12 @@ migration, and `install-host.sh` refuses one with `SBX_SHARED` set (§6.2, §6.5
 refuses an Exec, retryably, for a key an undo moved out of its root, for a token's longest life
 (§10 item 6): the plan's one Go change. The live run of the move script on CephFS is §9.6; the
 migration end to end is deferred to the release gate. API 1.68.0.
+v0.17, from the failover release gate (§9.7): the two-host runs, live. Every acceptance passes
+with two fixes the gate found: a worker's token renewed before a start on a shared host
+(rossoctl/moca#1459), and a lost root found with no fence reporting it, `recovering` counted lost
+(rossoctl/moca#1461, API 1.69.0). §1.2's open decision answered: the budget is met at the default
+`T_fence`, by 24 s. A kernel CephFS client bug (Ubuntu 24.04's 6.8) that loses sparse writes is
+recorded; a shared host needs a kernel without it.
 Milestone: **Host failover**, an increment of
 [SBX0](2026-10-15-sbx0-internal-sandbox-service-design.md), to be registered in
 [the milestone registry](README.md).
@@ -194,7 +201,7 @@ should run on another host, against the same files.
    pass follows. At the default that is about 441 s before the new host starts the worker, leaving
    about 9 s of the 7 minutes 30 seconds (15 s before v0.14 added `T_freeze`).
 
-   **Open decision (for the operator and the maintainer): acceptance 1 is at risk as built.** The
+   **Open decision (for the operator and the maintainer), answered by the release gate (§9.7): met at the default `T_fence`, 426 s, by 24 s.** As written before the run: acceptance 1 is at risk as built. The
    9 s left at the 336 s default does not count the client: `mocactl` sleeps the Retry-After,
    which is the seconds to `until` plus 30, so its first retry comes about 30 s after the takeover
    is due, and it then waits for a cold restore. So at the default the 7 minutes 30 seconds is more
@@ -225,7 +232,7 @@ should run on another host, against the same files.
    refused before it starts and sent again after the move. A build no other host can take is held
    running on A, not stopped, and the operator view says why. As built (v0.16), the default
    template's sandboxes move too, once migrated to its replica set (§10 item 6). The two-host live
-   run of this acceptance is deferred to the failover release gate, with acceptance 1's (§9.5).
+   run of this acceptance passed at the failover release gate (§9.7).
 5. **Lease and process mode.** A sandbox in lease mode on A runs per-Exec on B after the move and
    the user is told the session was reset (§7). After a drain every file is kept: as built (v0.15),
    for a lease whose guest sync and host fsync returned within the drain's bound, which ends
@@ -1726,10 +1733,10 @@ each acted on at `SBX_SHARED_STOPPED_S` (10 s) and not before, with the gate clo
 both cgroups empty after it, the cut answered 0 or 32 and the request filed, then a recovery; and a
 5 s stop, which must not be acted on.
 
-**Deferred to the failover release gate: the two-host drain** (plan 4c Task 11 Part B, §1.2
+**Run at the failover release gate (§9.7): the two-host drain** (plan 4c Task 11 Part B, §1.2
 acceptance 4 and 5), a drain that moves a real build between two hosts with Execs in flight. It
-runs once, on a two-host stack, with plan 4's crash acceptance (§1.2 acceptance 1), which has not
-run live either. Until then the drain is verified by its tests only.
+ran on the gate's two-host stack, with plan 4's crash acceptance (§1.2 acceptance 1); both passed
+(§9.7).
 
 ### 9.6 The workspace move script on CephFS, live (plan 5)
 
@@ -1760,12 +1767,97 @@ and one key with an old mtime (2026-12-01).
   for them, or an old root on the same mount as the shared root, where every key is a rename.
 - Cleanup: the test tree removed, the mounts gone, the pods deleted, and the cluster healthy.
 
-**Deferred to the failover release gate: the migration end to end** (plan 5 Task 13 Part B): a
+**Run at the failover release gate (§9.7): the migration end to end** (plan 5 Task 13 Part B): a
 replica set built on two hosts, both per-host default workers migrated with sandboxes and an open
 lease, an undo, the flip, a create's spread, and a drain that then moves a migrated default
-sandbox. It runs once, on an isolated two-host stack, never on a deployment's production hosts,
-before plan 4's crash and plan 4c's drain runs, which then use the migrated replicas. Until then
-the migration is verified by its tests and Part A.
+sandbox. It ran on the gate's isolated two-host stack, never on a deployment's production hosts,
+before plan 4's crash and plan 4c's drain runs, which then used the migrated replicas; it passed
+(§9.7).
+
+### 9.7 The release gate: two hosts, live (2026-12-28)
+
+**The rig.** Two nested KVM virtual machines (`hf-a`, `hf-b`; 16 vCPUs, 48 GiB, Ubuntu 24.04 on
+the 7.0 HWE kernel, Firecracker nested inside) on one bare-metal host that also ran a single-node
+MicroCeph (squid 19.2.3, three loop OSDs, one CephFS; `session_timeout` 60 s, `session_autoclose`
+300 s, `mds_session_blocklist_on_timeout` true). Each VM was its own kernel CephFS client. The
+isolated stack (Valkey, the relay and the control plane from `main` at a9a02e24, three TLS fronts,
+test users) ran on the bare-metal host, with `SH_FAILOVER=1` and `SH_WORKER_TOKENS=1`; `T_fence`
+336 s. Both hosts' agents were installed from that commit with `SBX_SHARED` on the CephFS,
+`SBX_AGENT_INSTALL=1` and the three `SBX_CEPH_*`. A crash was `kill -9` of a VM's qemu (its kernel,
+its Ceph session and every process at once); a partition, an nft rule on the bare-metal host's bridge
+dropping one VM's packets to the stack's ports or to Ceph's.
+
+**Results.** With the fixes below (rossoctl/moca#1459, rossoctl/moca#1461) every acceptance passes:
+
+| Run                                          | Acceptance | Result                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Plan 5 Part B: the default template migrated | §10 item 6 | Pass. The replica set built and copied both ways in 278 s; `hf5_default_2` migrated with an Exec in flight (it finished) in 85 s, drained at +24 s; undo 100 s, redo 105 s; `hf5_default_1` in 96 s under a create loop (a create during it waited the 503 and landed on the replica); the flip, the spread over both replicas, retirement (`template_retired` naming `default`); every checksum equal                   |
+| Plan 4c Part B: the drain                    | 4, 5       | Pass. A 20 s Exec finished, a 200 s one was cut after the 60 s grace; released to the other host at epoch + 1 84 s after the drain (bound: grace + 90 = 150 s), no `orphanAt`; the first Exec there waited 15 s for the worker; a lease ended `host_drained`, every file kept, one written just before the drain with no sync included. An `admin move` back answered its first Exec 49 s after the request (with #1459) |
+| Crash, idle sandbox                          | 1          | Pass (with #1459). Power-off to the next Exec answered: **426 s**, inside the 450 s budget. Silent at +52 s, `orphanAt` at about +56 s, moved at +415 s (`T_fence` from the mark), worker attached about +421 s. Ceph blocklisted the dead client. Every file of the last finished Exec there                                                                                                                            |
+| Crash mid-exec                               | 2          | Pass. The Exec in flight failed (`worker disconnected; the command may have partly run`); the next ran on the other host at +424 s on a clean filesystem (the guest logged `EXT4-fs (vdb): recovery complete`), earlier files intact; the interrupted one's file absent (allowed: partly there or not)                                                                                                                   |
+| Partition: the stack cut, CephFS kept        | 3          | Pass. The worker self-fenced at 60 s (`relay lost for 1m0s`, its VMs killed, exit 75); moved at +399 s; after the heal its re-attach was refused (epoch) and it wrote nothing to the shared root (it adopts the root only after an accepted attach)                                                                                                                                                                      |
+| Partition: CephFS cut, the stack kept        | 3          | **Failed twice, passed with #1461.** Moved at +415 s, the next Exec on the other host at +430 s; after the heal the recovery remounted and the root read `ok`, the build staying moved                                                                                                                                                                                                                                   |
+| Lease after a crash                          | 5          | As designed: `host_moved`, "Files are kept as of the session's last end"; both of the lease's files were lost, the one the guest `sync`ed included (the drives are Firecracker `Unsafe`: a guest sync reaches the dead host's page cache only). Only a lease's end makes its files durable; the user docs must say so                                                                                                    |
+
+**Acceptance 1's open decision (§1.2) is answered by the measurement:** at the default `T_fence`
+(336 s) the 7 min 30 s budget is met, by 24 s, because `mocactl`'s retry landed right after the
+move. The margin is thin: a mint that waits out `until` plus 30 s, or a slower cold start, misses
+it. Keep the budget and the default; the `mocactl` retry at `until` (§1.2's third option) is the
+cheap way to widen the margin.
+
+**Found, not fixed here: a kernel CephFS client that loses sparse writes** (Ubuntu 24.04's GA
+kernel, 6.8.0-155). A file written as data extents with holes between them, which is how GNU `cp -a`
+copies a sparse image from a local filesystem (`copy_file_range` there is `EXDEV`), had whole tails
+of 4 MiB RADOS objects never stored: they read back as zeros from every client and from `rados`
+itself. `cp --sparse=never`, `cat` and `dd` were correct, and so was the same test from 7.0 kernels.
+moca failed safe for snapshots: every host's probe refused the bad published copy (`hash_mismatch`,
+`rootfs drifted`). A workspace, which Firecracker writes the same way, is not verified, so a shared
+host on such a kernel can lose users' files. The rig moved its VMs to the 7.0 HWE kernel. A shared
+host needs a kernel without this bug; a host check is follow-up work.
+
+**What the gate found in moca, and fixed:**
+
+1. **A host given back a build it ran before restarts its worker on a stale token**
+   (rossoctl/moca#1459). A drain, a release or a takeover stops the worker but leaves it installed
+   with its token, whose owner epoch the relay then refuses
+   (`worker token epoch is below the ownership record's`); the agent minted only at install and at
+   half life. It broke an `admin move` back (622 s to the first Exec) and a crash takeover onto a
+   host that held the build during an earlier drain (acceptance 1 failed: 21 refused attaches, the
+   Exec gave up after 10 min). Fixed: on a shared host the agent renews an agent-installed worker's
+   token before it starts it.
+2. **A storage loss that no fence reports was never found** (rossoctl/moca#1461), the CephFS cut.
+   The worker's fence began (`storage lost`), the agent's drain sweep stopped it mid-fence (its
+   `drain_sweep` reads a fencing worker's `{"undone":false}` as a drain with no drain file), the
+   shutdown path skips fencing, and the process hung in D state on the dead mount. The agent's
+   `check` probed only a root not already `ok`, so the host reported `ok` for 25 minutes and its
+   build never moved; Ceph blocklisted its client, and after the heal nothing remounted it. Fixed:
+   `check` probes an `ok` root too and closes the gate when the failure holds
+   `SBX_SHARED_PROBE_FAIL_S` (20 s), whatever worker is left; a worker stopped during its fence
+   waits for the fence's own exit.
+3. **`recovering` cleared the orphan mark** (rossoctl/moca#1461, API 1.69.0). With 2 fixed, a remount
+   that keeps failing is asked again every `SBX_SHARED_RETRY_S`, and the host alternated
+   `unreachable` and `recovering` (13 recoveries in 25 minutes); each `recovering` report cleared
+   `orphanAt`, so `T_fence` never ran out. Fixed: `recovering` is lost, as §6.4 now says.
+
+**Smaller findings, not fixed here:**
+
+- An undo answers `undone` before the old worker has attached again: an Exec in that window fails
+  (`no live worker`, exit 125) instead of waiting; a redo at once is refused `not_running` until
+  the host next reports the worker running.
+- An Exec sent in the relay's detection window (the first 20 s after a crash) reaches the dead
+  worker and fails (`worker disconnected; the command may have partly run`) instead of waiting for
+  the takeover.
+- A fenced worker on the old host is restarted by systemd (`Restart=on-failure`) and keeps
+  re-attaching, refused, until someone stops it: the agent does not stop a worker whose build
+  another host now owns.
+- The agent's drain sweep stops a worker that is fencing (see 2); with #1461 the fence completes
+  all the same.
+- A spread of 8 creates over two replicas once went 8 and 0 (the hash of 8 random ids; both members
+  active): eight creates are too few to judge a spread.
+
+**Not tested here:** a real power cut (a VM kill drops the host's page cache as a power cut does,
+but not its disk controller's); a multi-node Ceph; egress credentials (off on the rig, so the
+moved-egress lookup of API 1.68.0 rests on its unit tests).
 
 ## 10. Rollout
 
