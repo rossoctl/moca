@@ -351,7 +351,10 @@ export function hintSessions(
 export const liveSessions = (root: string, sandboxId: string, probe: ProcessProbe) =>
   hintSessions(root, sandboxId, probe).live;
 
-/** `sbx get`'s row and `sbx doctor`'s detail for the live sessions (`parents`: each `ppid`). */
+/**
+ * `sbx get`'s row and `sbx doctor`'s detail for the live sessions (`procOf`: each record's `ppid`,
+ * and its current parent, `now N`, when they differ).
+ */
 export function hintSessionsText(live: HintSessionRecord[], procOf?: ProcOf): string {
   const parent = (r: HintSessionRecord, now = procOf?.(r.pid)?.ppid) =>
     now === undefined || now === r.ppid ? `parent ${r.ppid}` : `parent ${r.ppid}, now ${now}`;
