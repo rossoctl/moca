@@ -159,7 +159,6 @@ if [[ -n "$in" ]]; then
   [[ ! -e "$MOCK_STATE/sparse-step-fail" || "$in" != */.sparse-probe-* ]] || exit 1
   [[ -n "$of" && "$in" != /dev/null ]] || exit 0
   if [[ -e "$MOCK_STATE/sparse-bad" && "$in" == */.sparse-probe-* ]]; then head -c 8192 /dev/zero >"$of"; exit 0; fi
-  [[ ! -e "$MOCK_STATE/sparse-step-fail" || "$in" != */.sparse-probe-* ]] || exit 1
   if [[ " $* " == *" count=1 "* ]]; then head -c 8192 "$in" >"$of"; else cat "$in" >"$of"; fi
   exit 0
 fi
@@ -732,7 +731,13 @@ sr check || fail "check exited $?"
 [[ "$(state)" == ok && -f "$SBX_SHARED_STATE/.sparse-ok" && "$(sparse_runs)" == 1 ]] || fail "a passing sparse probe: $(state), runs $(sparse_runs)"
 : >"$MOCK_LOG"; sr check || fail "check exited $?"
 [[ "$(state)" == ok && "$(sparse_runs)" == 0 ]] || fail "the sparse probe ran again after a pass this boot: $(sparse_runs)"
-ls "$SBX_SHARED" | grep -q sparse && fail "the sparse probe left a file under SBX_SHARED: $(ls -a "$SBX_SHARED")"
+leftover="$(find "$SBX_SHARED" -maxdepth 1 -name '*sparse*' -print -quit)"
+[[ -z "$leftover" ]] || fail "the sparse probe left a file under SBX_SHARED: $leftover"
+# Each run's scratch names are its own (PR #1474 review): an abandoned probe that finishes later
+# never touches the next run's files.
+rm -f "$SBX_SHARED_STATE/.sparse-ok"; sr check; rm -f "$SBX_SHARED_STATE/.sparse-ok"; sr check
+names="$(sed -n 's|^dd if=\([^ ]*/\.sparse-probe-[^ ]*\) iflag=nocache count=0.*|\1|p' "$MOCK_LOG" | sort -u | wc -l | tr -d ' ')"
+[[ "$names" == 2 ]] || fail "two sparse probe runs did not use their own scratch names ($names distinct): $(grep 'sparse-probe' "$MOCK_LOG")"
 # A bad kernel, no state yet: stale, sparse_read, never ok.
 setup; rm -f "$SBX_SHARED_STATE"/recover-*; touch "$MOCK_STATE/sparse-bad"
 sr check || fail "check exited $?"

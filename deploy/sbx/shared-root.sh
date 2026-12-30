@@ -499,13 +499,17 @@ SPARSE_WHY="sparse_read: a buffered read of a sparse file under SBX_SHARED retur
 # makes the root stale, SPARSE_WHY), 2 inconclusive (a step failed or it did not answer within
 # SBX_SHARED_PROBE_S: nothing recorded, the next check tries again).
 sparse_ok() {
-  local rc=0
+  # Each run's scratch names are its own (PR #1474 review): run_bounded abandons a probe past its
+  # bound, which may still finish later, and with shared names it would read or remove the files of
+  # the retry and make it report a mismatch on healthy storage.
+  local rc=0 tag="$$.$RANDOM"
   [[ ! -e "$STATE/.sparse-ok" ]] || return 0
-  run_bounded "$PROBE_S" /dev/null sparse_body "$SBX_SHARED/.sparse-probe-$SBX_HOST_ID" "$STATE/.sparse-want" "$STATE/.sparse-got" || rc=$?
+  run_bounded "$PROBE_S" /dev/null sparse_body "$SBX_SHARED/.sparse-probe-$SBX_HOST_ID.$tag" \
+    "$STATE/.sparse-want.$tag" "$STATE/.sparse-got.$tag" || rc=$?
   case "$rc" in
   0) date +%s >"$STATE/.sparse-ok"; return 0 ;;
   1) return 1 ;;
-  *) log check why "the sparse read probe did not finish (exit $rc): tried again at the next check"; return 2 ;;
+  *) log "$MODE" why "the sparse read probe did not finish (exit $rc): tried again at the next check"; return 2 ;;
   esac
 }
 
