@@ -103,8 +103,8 @@ func TestFenceWaitingOnStorageStopsAtAFreeze(t *testing.T) {
 	}
 }
 
-// readClock is an injected boottime that tells the test of each read, so it can advance the clock
-// only once the watch has read it for a tick (the gap is computed in the same critical section).
+// readClock is an injected boottime that tells the test of each read once the read has its value,
+// so an advance on the signal is never seen by the read it follows.
 type readClock struct {
 	ns    atomic.Int64
 	reads chan struct{}
@@ -117,11 +117,12 @@ func newReadClock() *readClock {
 }
 
 func (c *readClock) now() time.Duration {
+	v := time.Duration(c.ns.Load())
 	select {
 	case c.reads <- struct{}{}:
 	default:
 	}
-	return time.Duration(c.ns.Load())
+	return v
 }
 
 func (c *readClock) advance(d time.Duration) { c.ns.Add(int64(d)) }
