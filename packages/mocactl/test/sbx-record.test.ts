@@ -220,6 +220,7 @@ describe('mocactl sbx --record F', () => {
     const deps = { home, fetchImpl: cp.fetchImpl };
     for (const argv of [
       ['token', SBX],
+      ['auth', 'token'],
       ['login'],
       ['logout'],
       ['credentials', 'list'],

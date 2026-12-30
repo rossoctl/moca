@@ -142,7 +142,18 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       ],
       ...['doctor', 'rm', 'logout'],
       // By hand, credentials, templates, then the admins' commands.
-      ...['create', 'get', 'mode', 'reset', 'proc', 'token', 'env', 'egress', 'credentials'],
+      ...[
+        'create',
+        'get',
+        'mode',
+        'reset',
+        'proc',
+        'token',
+        'auth',
+        'env',
+        'egress',
+        'credentials',
+      ],
       // (the admins' `templates transfer` and `quota` are in the one templates line).
       ...['templates', 'quota', 'settings', 'policy', 'hosts', 'admin'],
     ]);
@@ -3120,6 +3131,64 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(msg).toContain(`is for ${OTHER}, left in place`);
       expect(msg).toContain(`mocactl sbx logout --control-plane-url '${OTHER}'`);
     });
+
+    it("auth token prints sbx-auth.json's API token, not auth.json's (--json: token, expiresAt, subject)", async () => {
+      const { home, env, paths, io } = setup();
+      saveAuth(paths, { ...LOGIN, controlPlaneUrl: MOCA_URL, apiToken: 'api-moca' });
+      const cp = fakeCp({});
+      const deps = { home, fetchImpl: cp.fetchImpl };
+      expect(await sbxMain(['auth', 'token'], env, io, deps)).toBe(0);
+      expect(await sbxMain(['auth', 'token', '--json'], env, io, deps)).toBe(0);
+      expect(io.outs).toEqual([
+        'api-1\n',
+        JSON.stringify({ token: 'api-1', expiresAt: LOGIN.expiresAt, subject: 'github:1' }) + '\n',
+      ]);
+      expect(cp.calls).toEqual([]);
+    });
+
+    it('auth token refreshes an expired login first, keeping the rotated refresh token', async () => {
+      const { home, env, paths, io } = setup({ expired: true });
+      const cp = fakeCp({
+        'POST /v1/auth/token': () => ({ status: 200, body: loginBody('api-2', 'github:1') }),
+      });
+      expect(await sbxMain(['auth', 'token'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(0);
+      expect(io.outs).toEqual(['api-2\n']);
+      expect(loadAuth(sbxPaths(paths), URL_)?.refreshToken).toBe('mrt_api-2');
+    });
+
+    it('auth token exits 3 with no login, printing nothing', async () => {
+      const { home, env, io } = setup({ loggedIn: false });
+      expect(await sbxMain(['auth', 'token'], env, io, { home })).toBe(3);
+      expect(io.errs.join('\n')).toContain('run `mocactl sbx login`');
+      expect(io.outs).toEqual([]);
+    });
+
+    it.each<[string, number, Handler]>([
+      [
+        'a refused refresh (403 not_enrolled)',
+        1,
+        () => ({ status: 403, body: { error: 'not_enrolled', message: 'not enrolled' } }),
+      ],
+      ['an unreachable control plane', 4, () => new TypeError('fetch failed')],
+    ])('auth token on %s exits %i, printing nothing', async (_what, code, answer) => {
+      const { home, env, io } = setup({ expired: true });
+      const cp = fakeCp({ 'POST /v1/auth/token': answer });
+      expect(await sbxMain(['auth', 'token'], env, io, { home, fetchImpl: cp.fetchImpl })).toBe(
+        code,
+      );
+      expect(io.outs).toEqual([]);
+    });
+
+    it.each([[['auth']], [['auth', 'nope']], [['auth', 'token', 'x']]])(
+      'refuses %j (exit 2), before any request',
+      async (argv) => {
+        const { home, env, io } = setup();
+        const cp = fakeCp({});
+        expect(await sbxMain(argv, env, io, { home, fetchImpl: cp.fetchImpl })).toBe(2);
+        expect(io.errs[0]).toContain('sbx: auth takes one subcommand, token');
+        expect(cp.calls).toEqual([]);
+      },
+    );
 
     it('logout with no login says so and exits 0, asking nothing', async () => {
       const { home, env, io } = setup({ loggedIn: false });

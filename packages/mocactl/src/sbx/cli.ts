@@ -37,6 +37,7 @@ import {
   cmdLogin,
   cmdLoginTestUser,
   cmdLogout,
+  cmdAuthToken,
   cmdLs,
   cmdOwners,
   cmdRm,
@@ -417,6 +418,8 @@ a sandbox by hand: create one, its lease and processes, a direct client:
   mocactl sbx token [SANDBOX] [--renew-every S] [--json]
                                                  print a fresh sandbox token (15 minutes by default);
                                                  --renew-every: a new line every S seconds until stopped
+  mocactl sbx auth token [--json]                print the sbx login's API token, refreshing it
+                                                 if needed
   mocactl sbx env [SANDBOX]                      shell exports for a direct sandbox/v1 client
   mocactl sbx egress [SANDBOX] [--json | --ndjson | --verify]
                                                  what the sandbox reached through its host's egress
@@ -809,8 +812,9 @@ admins only:
                                                  copy is listed to HOST again, and HOST is a move
                                                  target once its probe passes. Without --yes,
                                                  what it would do. Any admin
---record F (every command that calls the API but token, login, logout and credentials): one
-NDJSON line per HTTP attempt appended to F (0600), with no token, host or free text in it.
+--record F (every command that calls the API but token, auth token, login, logout and
+credentials): one NDJSON line per HTTP attempt appended to F (0600), with no token, host or free
+text in it.
 MOCACTL_DEBUG=http (every command): each HTTP call's method, URL, status and time on stderr, with
 no header or body; stdout (--json too) is unchanged. A call made again within one command ends in
 [try N], counted per run: the same command run twice starts again at 1.
@@ -855,6 +859,7 @@ const SBX_SUMMARIES: Record<string, string> = {
   reset: "end a sandbox's lease",
   proc: 'start, list, read the logs of and stop tracked processes',
   token: 'print a sandbox token',
+  auth: "print the sbx login's API token",
   env: 'shell exports for a direct sandbox/v1 client',
   egress: 'what a sandbox reached through its egress proxy',
   credentials: 'list, add, scope or delete them',
@@ -938,7 +943,7 @@ function sbxCommandUsage(words: string[], opts: { forError?: boolean } = {}): st
     opts.forError
       ? undefined
       : 'MOCACTL_DEBUG=http: print each HTTP call (method, URL, status, time) to stderr.',
-    words[0] === 'login' || words[0] === 'logout' ? SBX_CONTROL_PLANE_NOTE : undefined,
+    ['login', 'logout', 'auth'].includes(words[0]!) ? SBX_CONTROL_PLANE_NOTE : undefined,
     words[0] === 'policy' && words[1] !== undefined && words[1] !== 'apply'
       ? "A policy write reads the policy, prints what changes and the control plane's dry run, then\n" +
         'writes only if the policy is still the one read (exit 1, nothing written, if it changed).\n' +
@@ -1227,7 +1232,7 @@ const OWN_LOGIN = new Set(['login', 'logout', 'doctor']);
  * The commands `--record F` is refused on: a token printed on purpose, the login itself, and
  * credentials, whose secrets are the request.
  */
-const NO_RECORD = new Set(['token', 'login', 'logout', 'credentials']);
+const NO_RECORD = new Set(['token', 'auth', 'login', 'logout', 'credentials']);
 /** The `templates` owner's and admin's subcommands (lifecycle spec §5.1-§5.2). */
 const TEMPLATE_ADMIN_SUBS = ['tag', 'untag', 'edit', 'transfer', 'promote'];
 /** The `templates` subcommands; their arguments are checked one by one in sbxMain (`quota`: one
@@ -1579,6 +1584,7 @@ async function sbxMainWith(
   const known = [
     'login',
     'logout',
+    'auth',
     'templates',
     'hosts',
     'create',
@@ -2227,9 +2233,14 @@ async function sbxMainWith(
   }
   // `run` takes everything after the command (after `--`) as CMD; `put` exactly one PATH; `pull`
   // any number of PATHs; rm, token, env and egress at most one ID; every other command no argument.
+  if (command === 'auth' && (arg !== 'token' || extra.length > 0)) {
+    io.err(`sbx: auth takes one subcommand, token\n${usage}`);
+    return SBX_EXIT.usage;
+  }
   const argsOk =
     // run quotes its CMD; claude and codex forward their own flags and prompt to the child.
     command === 'run' ||
+    command === 'auth' ||
     command === 'pull' ||
     // proc's arguments are its subcommand's: parseProcArgs checks them.
     command === 'proc' ||
@@ -2668,6 +2679,8 @@ async function sbxMainWith(
     }
     case 'logout':
       return cmdLogout(ctx);
+    case 'auth':
+      return cmdAuthToken(ctx);
     case 'quota':
       return cmdQuota(ctx);
     case 'settings':

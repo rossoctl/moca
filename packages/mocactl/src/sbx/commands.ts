@@ -411,6 +411,13 @@ export async function cmdLoginTestUser(
   }
 }
 
+/** `mocactl sbx auth token`: print the sbx login's API token, which openSbx has refreshed if needed. */
+export function cmdAuthToken(c: SbxCtx): number {
+  const { apiToken, expiresAt, subject } = c.rt.auth!;
+  c.io.out((c.json ? JSON.stringify({ token: apiToken, expiresAt, subject }) : apiToken) + '\n');
+  return SBX_EXIT.ok;
+}
+
 /**
  * `mocactl sbx logout`: revoke the login's refresh token at the control plane (best effort), then
  * delete `sbx-auth.json`. A login there for another sandbox control plane is left in place and
