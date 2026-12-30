@@ -351,13 +351,16 @@ export function hintSessions(
 export const liveSessions = (root: string, sandboxId: string, probe: ProcessProbe) =>
   hintSessions(root, sandboxId, probe).live;
 
-/** `sbx get`'s row and `sbx doctor`'s detail for the live sessions. */
-export function hintSessionsText(live: HintSessionRecord[]): string {
-  const one = (r: HintSessionRecord) =>
-    `${r.sessionId}${r.agent ? ` (${sanitizeCell(r.agent)})` : ''}`;
+/** `sbx get`'s row and `sbx doctor`'s detail for the live sessions (`parents`: each `ppid`). */
+export function hintSessionsText(live: HintSessionRecord[], parents = false): string {
+  const one = (r: HintSessionRecord) => {
+    const notes = [r.agent ? sanitizeCell(r.agent) : '', parents ? `parent ${r.ppid}` : ''];
+    const note = notes.filter(Boolean).join(', ');
+    return `${r.sessionId}${note ? ` (${note})` : ''}`;
+  };
   if (live.length === 0) return 'none (no live `sbx mcp` here: `sbx hint` sends nothing)';
   if (live.length === 1) return one(live[0]!);
-  return `${live.length} live (${live.map(one).join(', ')}): \`sbx hint\` sends nothing unless --session names one`;
+  return `${live.length} live (${live.map(one).join(', ')}): \`sbx hint\` sends nothing unless --session or --agent-pid names one`;
 }
 
 /** The sessions as `sbx get --json` has them. */
@@ -368,28 +371,32 @@ export const hintSessionsJson = (live: HintSessionRecord[]) =>
 export const HINT_BUDGET_MS = 5_000;
 
 /**
- * Which session `sbx hint` names, or why it names none. With `agentPid` (a hook's agent, 0 when not
- * found), only the live record whose parent it is, even the only live one (spec §3.3).
+ * Which session `sbx hint` names, or why it names none. With `agentPid` (the agent's process; the
+ * hook passes 0 when it found none), only the live record whose current parent it is, even the only
+ * live one (spec §3.3).
  */
 export function pickSession(
   live: HintSessionRecord[],
   session: string | undefined,
   agentPid?: number,
+  procOf: ProcOf = realProcOf,
 ): HintSessionRecord | string {
   if (session !== undefined) {
     const r = live.find((x) => x.sessionId === session);
     return r ?? `no live \`sbx mcp\` has session ${sanitizeRemote(session)}`;
   }
   if (agentPid !== undefined) {
-    const mine = agentPid > 0 ? live.filter((r) => r.ppid === agentPid) : [];
+    if (agentPid === 0) return 'the hook found no agent process';
+    // The current parent too: an `sbx mcp` its agent left behind is reparented.
+    const mine = live.filter((r) => r.ppid === agentPid && procOf(r.pid)?.ppid === agentPid);
     if (mine.length === 1) return mine[0]!;
     return mine.length === 0
-      ? "this hook's agent has no live `sbx mcp` here"
-      : `this hook's agent has ${mine.length} live \`sbx mcp\` here`;
+      ? `process ${agentPid} has no live \`sbx mcp\` here`
+      : `process ${agentPid} has ${mine.length} live \`sbx mcp\` here`;
   }
   if (live.length === 1) return live[0]!;
   if (live.length === 0) return 'no live `sbx mcp` here';
-  return `${live.length} live \`sbx mcp\` sessions here; name one with --session`;
+  return `${live.length} live \`sbx mcp\` sessions here; name one with --session or --agent-pid`;
 }
 
 /** `p`, or a rejection once `signal` aborts first (what `p` was doing is left to finish). */
@@ -448,8 +455,8 @@ export function recordHint(
     seq: number;
     at_unix_ms: number;
     outcome: 'sent' | 'skipped' | 'lost';
-    /** `hook`: sent for `sbx hook`, which passed its agent. */
-    via?: 'hook';
+    /** `hook`: sent for `sbx hook`, which passed its agent; `agent-pid`: another sender's. */
+    via?: 'hook' | 'agent-pid';
     /** The agent's hook event that sent it (`Stop`, `Interrupt`). */
     hook_event?: string;
     error?: string;

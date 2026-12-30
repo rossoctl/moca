@@ -573,14 +573,14 @@ function hintSessionsCheck(s: { live: HintSessionRecord[]; stale: number }): Doc
     : '';
   const fix = [
     s.live.length > 1
-      ? 'close the other agent windows here, or have the sender pass --session'
+      ? 'close the other agent windows here, or have the sender pass --session or --agent-pid'
       : '',
     s.stale ? 'remove the stale records once their agents have exited' : '',
   ].filter(Boolean);
   return {
     name: 'hint sessions',
     ok: true,
-    detail: hintSessionsText(s.live) + stale,
+    detail: hintSessionsText(s.live, true) + stale,
     ...(fix.length ? { warn: true, fix: fix.join('; ') } : {}),
   };
 }
