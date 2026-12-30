@@ -775,6 +775,13 @@ check() {
       fi
       return 0
     fi
+    # Read again after the sparse probe, as after the probe above: the first check of a boot holds
+    # here up to SBX_SHARED_PROBE_S, and a worker's fence that unlinked ok and filed its request
+    # meanwhile decides (PR #1474 review).
+    if [[ -n "$(requests)" || "$(current_state)" != "$s" ]]; then
+      log check why 'the requests or the state changed while it probed: the gate stays shut until the recovery runs'
+      return 0
+    fi
     if [[ "$s" == ok ]]; then log check state ok; return 0; fi
     set_state ok '' || true
     return 0

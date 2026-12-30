@@ -1141,8 +1141,7 @@ returns other bytes there, though the stored data is right: Ubuntu 24.04's GA 6.
 (6.8.0-155, [Launchpad #2144592](https://bugs.launchpad.net/bugs/2144592)); its 7.0 HWE kernel
 (`linux-generic-hwe-24.04`) does not. On such a kernel a guest reading its `workspace.img` sees a
 broken filesystem and can write the damage back, so the root goes `stale` with the reason
-`sparse_read: ... Upgrade the kernel and reboot`, and no shared worker starts there. With nothing
-running on the mount (no state yet, no shared worker) it goes `stale` at once. With the gate open or
+`sparse_read: ... Upgrade the kernel and reboot`, and no shared worker starts there. With no state file and no shared worker running, it goes `stale` at once. With the gate open or
 a shared worker still running, the mount is live: the check closes the gate (`unreachable`, the same
 reason) and asks for a recovery, which cuts the mount and stops the writers like any other, and its
 own probe then ends it `stale`, so a `stale` host never still writes to the shared root. Upgrade the

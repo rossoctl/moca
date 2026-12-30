@@ -159,6 +159,10 @@ if [[ -n "$in" ]]; then
   [[ ! -e "$MOCK_STATE/sparse-step-fail" || "$in" != */.sparse-probe-* ]] || exit 1
   [[ -n "$of" && "$in" != /dev/null ]] || exit 0
   if [[ -e "$MOCK_STATE/sparse-bad" && "$in" == */.sparse-probe-* ]]; then head -c 8192 /dev/zero >"$of"; exit 0; fi
+  # $MOCK_STATE/request-during-sparse: a worker's fence files its request while the sparse probe runs.
+  if [[ -e "$MOCK_STATE/request-during-sparse" && "$in" == */.sparse-probe-* ]]; then
+    printf '{"worker":"w9","reason":"storage lost","at":1}' >"$SBX_SHARED_STATE/recover-w9"
+  fi
   if [[ " $* " == *" count=1 "* ]]; then head -c 8192 "$in" >"$of"; else cat "$in" >"$of"; fi
   exit 0
 fi
@@ -771,8 +775,12 @@ sr check || fail "check exited $?"
 [[ "$(state)" == ok && ! -e "$SBX_SHARED_STATE/.sparse-ok" ]] && grep -q 'the sparse read probe did not finish' "$TMP/out" || fail "an inconclusive sparse probe: $(state)"
 rm -f "$MOCK_STATE/sparse-step-fail"; : >"$MOCK_LOG"; sr check || fail "check exited $?"
 [[ "$(state)" == ok && -f "$SBX_SHARED_STATE/.sparse-ok" && "$(sparse_runs)" == 1 ]] || fail "the sparse probe was not tried again after an inconclusive run: $(sparse_runs)"
-rm -f "$MOCK_STATE/sparse-bad"
-pass 'check and recover: the sparse read probe runs once per boot (a pass recorded); a kernel that returns other bytes for sparse data makes the root stale, sparse_read: at once from a check with nothing running, through a recovery (its cut first) when the gate is open or a shared worker runs; an inconclusive run opens nothing new, records nothing and is retried'
+# A request filed while the sparse probe runs (a worker's fence): the gate stays shut (PR #1474 review).
+rm -f "$MOCK_STATE/sparse-bad"; setup; rm -f "$SBX_SHARED_STATE"/recover-*; touch "$MOCK_STATE/request-during-sparse"
+sr check || fail "check exited $?"
+[[ "$(state)" != ok && -f "$SBX_SHARED_STATE/recover-w9" ]] && grep -q 'changed while it probed' "$TMP/out" || fail "a request filed during the sparse probe was missed: $(state), $(ls "$SBX_SHARED_STATE" | tr '\n' ' ')"
+rm -f "$MOCK_STATE/request-during-sparse"
+pass 'check and recover: the sparse read probe runs once per boot (a pass recorded); a kernel that returns other bytes for sparse data makes the root stale, sparse_read: at once from a check with nothing running, through a recovery (its cut first) when the gate is open or a shared worker runs; an inconclusive run opens nothing new, records nothing and is retried; a request filed during the probe keeps the gate shut'
 
 # A worker's fence unlinked ok and filed its request (exit 76): check, finding no state or
 # unreachable, never reopens the gate while any request waits, however healthy the mount probes.
