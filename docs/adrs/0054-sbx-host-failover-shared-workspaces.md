@@ -218,7 +218,7 @@ build moves back (rossoctl/moca#1459); and a host that loses its shared root is 
 when no worker's fence says so, with `recovering` now counted lost (rossoctl/moca#1461, API 1.69.0).
 Acceptance 1 is met at the default `T_fence`: 426 s against the 450 s budget. One condition the gate
 added: a host with `SBX_SHARED` on CephFS needs a kernel whose CephFS client does not lose sparse
-writes (Ubuntu 24.04's GA 6.8 kernel does; its 7.0 HWE kernel does not; spec §9.7).
+writes (Ubuntu 24.04's GA 6.8 kernel loses them; its 7.0 HWE kernel does not; spec §9.7).
 
 ## Consequences
 
