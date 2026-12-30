@@ -759,12 +759,20 @@ check() {
     rm -f "$STATE/.probe-failed"
     printf '%s\n' "$SRC" >"$STATE/.source"
     # The sparse read probe, once per boot, before the gate opens and on a gate already open (a host
-    # whose agent was upgraded with its gate open): a failure makes the root stale (#1470).
+    # whose agent was upgraded with its gate open): a failure makes the root stale (#1470). With the
+    # gate open or a shared worker left, the mount is live and its workers may run on it: the gate
+    # closes and a recovery is asked for (PR #1474 review), so its cut stops the writers before the
+    # builds move, as for a failed probe; the recovery's own sparse probe then ends it stale.
     local src=0
     sparse_ok || src=$?
     if ((src == 1)); then
-      set_state stale "$SPARSE_WHY" || true
-      log check state stale why "$SPARSE_WHY"
+      if [[ "$s" == ok || -n "$(shared_left)" ]]; then
+        set_state unreachable "$SPARSE_WHY" || true
+        ask_recovery "$SPARSE_WHY" "$(date +%s)"
+      else
+        set_state stale "$SPARSE_WHY" || true
+        log check state stale why "$SPARSE_WHY"
+      fi
       return 0
     fi
     if [[ "$s" == ok ]]; then log check state ok; return 0; fi
@@ -815,12 +823,17 @@ check() {
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   if [[ -n "$MP" ]] || ((now - last >= RETRY_S)); then
     echo "$now" >"$STATE/.retry"
-    # Written whole under a name recover-* does not match, then renamed, so the path unit and the
-    # recovery never read a partial request.
-    jq -nc --arg r "check: $why" --argjson at "$now" '{worker: "", reason: $r, at: $at}' >"$STATE/.recover-agent-check.tmp"
-    mv -f "$STATE/.recover-agent-check.tmp" "$STATE/recover-agent-check"
-    log check why 'a recovery is asked for' request "$STATE/recover-agent-check"
+    ask_recovery "$why" "$now"
   fi
+}
+
+# ask_recovery WHY NOW: file the check's recovery request, recover-agent-check. Written whole under a
+# name recover-* does not match, then renamed, so the path unit and the recovery never read a
+# partial request.
+ask_recovery() {
+  jq -nc --arg r "check: $1" --argjson at "$2" '{worker: "", reason: $r, at: $at}' >"$STATE/.recover-agent-check.tmp"
+  mv -f "$STATE/.recover-agent-check.tmp" "$STATE/recover-agent-check"
+  log check why 'a recovery is asked for' request "$STATE/recover-agent-check"
 }
 
 # --- watch ------------------------------------------------------------------------------------------

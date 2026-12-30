@@ -738,16 +738,28 @@ leftover="$(find "$SBX_SHARED" -maxdepth 1 -name '*sparse*' -print -quit)"
 rm -f "$SBX_SHARED_STATE/.sparse-ok"; sr check; rm -f "$SBX_SHARED_STATE/.sparse-ok"; sr check
 names="$(sed -n 's|^dd if=\([^ ]*/\.sparse-probe-[^ ]*\) iflag=nocache count=0.*|\1|p' "$MOCK_LOG" | sort -u | wc -l | tr -d ' ')"
 [[ "$names" == 2 ]] || fail "two sparse probe runs did not use their own scratch names ($names distinct): $(grep 'sparse-probe' "$MOCK_LOG")"
-# A bad kernel, no state yet: stale, sparse_read, never ok.
+# A bad kernel, no state yet and no shared worker running: stale, sparse_read, never ok.
 setup; rm -f "$SBX_SHARED_STATE"/recover-*; touch "$MOCK_STATE/sparse-bad"
+for id in w1 w2 w3; do echo 'populated 0' >"$CG/sbx.slice/sbx-$id.slice/cgroup.events"; done
 sr check || fail "check exited $?"
 [[ "$(state)" == stale && "$(reason stale)" == sparse_read:* && ! -e "$SBX_SHARED_STATE/.sparse-ok" ]] || fail "a bad kernel opened the gate: $(state)"
+[[ ! -e "$SBX_SHARED_STATE/recover-agent-check" ]] || fail 'a bad kernel with nothing running asked for a recovery'
 grep -q 'Upgrade the kernel and reboot' "$SBX_SHARED_STATE/stale" || fail 'the stale reason does not say what to do'
-# A bad kernel under a gate already open (an agent upgraded with its gate open): stale.
+# No state yet, but a shared worker running (an agent upgraded with its workers up): the mount is
+# live, so the gate stays shut, unreachable, and a recovery is asked for (PR #1474 review).
+setup; rm -f "$SBX_SHARED_STATE"/recover-*; touch "$MOCK_STATE/sparse-bad"
+sr check || fail "check exited $?"
+[[ "$(state)" == unreachable && "$(reason unreachable)" == sparse_read:* && -f "$SBX_SHARED_STATE/recover-agent-check" ]] || fail "a bad kernel with a shared worker running: $(state)"
+# A bad kernel under a gate already open: the gate closes, unreachable, a recovery is asked for; the
+# recovery cuts the mount and stops the writers, and its own sparse probe ends it stale, sparse_read.
 setup; rm -f "$SBX_SHARED_STATE"/recover-*; sr check; [[ "$(state)" == ok ]] || fail "setup: $(state)"
 rm -f "$SBX_SHARED_STATE/.sparse-ok"; touch "$MOCK_STATE/sparse-bad"
 sr check || fail "check exited $?"
-[[ "$(state)" == stale && "$(reason stale)" == sparse_read:* ]] || fail "a bad kernel under an open gate left it open: $(state)"
+[[ "$(state)" == unreachable && "$(reason unreachable)" == sparse_read:* && ! -e "$SBX_SHARED_STATE/ok" && -f "$SBX_SHARED_STATE/recover-agent-check" ]] ||
+  fail "a bad kernel under an open gate: $(state), request $(ls "$SBX_SHARED_STATE" | tr '\n' ' ')"
+: >"$MOCK_LOG"; sr recover || fail "recover exited $?"
+[[ -n "$(line_of "umount -f $MP")" ]] && grep -q 'systemctl stop --no-block sbx-worker@w1.service' "$MOCK_LOG" || fail "the recovery did not cut and stop the writers: $(cat "$MOCK_LOG")"
+[[ "$(state)" == stale && "$(reason stale)" == sparse_read:* ]] || fail "the recovery after a sparse failure did not end stale: $(state)"
 # A bad kernel found by a recovery: stale, not ok.
 setup; echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"; touch "$MOCK_STATE/sparse-bad"
 sr recover || fail "recover exited $?"
@@ -760,7 +772,7 @@ sr check || fail "check exited $?"
 rm -f "$MOCK_STATE/sparse-step-fail"; : >"$MOCK_LOG"; sr check || fail "check exited $?"
 [[ "$(state)" == ok && -f "$SBX_SHARED_STATE/.sparse-ok" && "$(sparse_runs)" == 1 ]] || fail "the sparse probe was not tried again after an inconclusive run: $(sparse_runs)"
 rm -f "$MOCK_STATE/sparse-bad"
-pass 'check and recover: the sparse read probe runs once per boot (a pass recorded); a kernel that returns other bytes for sparse data makes the root stale, sparse_read, from a check (no state or ok) and a recovery; an inconclusive run opens nothing new, records nothing and is retried'
+pass 'check and recover: the sparse read probe runs once per boot (a pass recorded); a kernel that returns other bytes for sparse data makes the root stale, sparse_read: at once from a check with nothing running, through a recovery (its cut first) when the gate is open or a shared worker runs; an inconclusive run opens nothing new, records nothing and is retried'
 
 # A worker's fence unlinked ok and filed its request (exit 76): check, finding no state or
 # unreachable, never reopens the gate while any request waits, however healthy the mount probes.
