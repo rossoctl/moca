@@ -42,6 +42,7 @@ import {
   hintSessionsText,
   type HintSessionRecord,
   type ProcessProbe,
+  type ProcOf,
 } from './hint.js';
 
 /**
@@ -472,7 +473,7 @@ export async function runDoctor(
   piVersion: () => Promise<string | undefined> | string | undefined = installedPiVersion,
   agentop: AgentopExec = runAgentop,
   /** The binding's root, for the live `sbx mcp` sessions `sbx hint` can name. */
-  hints?: { root: string; probe: ProcessProbe },
+  hints?: { root: string; probe: ProcessProbe; procOf: ProcOf },
 ): Promise<DoctorCheck[]> {
   const out: DoctorCheck[] = [];
   const login = await loginCheck(c);
@@ -508,7 +509,8 @@ export async function runDoctor(
   }
   if (id && live) out.push(...(await execChecks(c, id, factory)));
   if (id) out.push(recorderCheck(c, id));
-  if (id && hints) out.push(hintSessionsCheck(hintSessions(hints.root, id, hints.probe)));
+  if (id && hints)
+    out.push(hintSessionsCheck(hintSessions(hints.root, id, hints.probe), hints.procOf));
   const hooksAt = hints?.root ?? root;
   if (hooksAt && readBindingFile(join(hooksAt, '.sbx', 'sandbox.json'))?.leaseHints === true) {
     out.push(
@@ -567,7 +569,10 @@ function leaseHooksCheck(
  * The live sessions `sbx hint` names: two or more is a warning, as it then sends nothing; so is a
  * stale record (its process gone, or in another PID namespace), which nothing removes.
  */
-function hintSessionsCheck(s: { live: HintSessionRecord[]; stale: number }): DoctorCheck {
+function hintSessionsCheck(
+  s: { live: HintSessionRecord[]; stale: number },
+  procOf: ProcOf,
+): DoctorCheck {
   const stale = s.stale
     ? `; ${s.stale} stale ${s.stale === 1 ? 'record' : 'records'} in .sbx/run (no such process here)`
     : '';
@@ -580,7 +585,7 @@ function hintSessionsCheck(s: { live: HintSessionRecord[]; stale: number }): Doc
   return {
     name: 'hint sessions',
     ok: true,
-    detail: hintSessionsText(s.live, true) + stale,
+    detail: hintSessionsText(s.live, procOf) + stale,
     ...(fix.length ? { warn: true, fix: fix.join('; ') } : {}),
   };
 }
@@ -594,7 +599,7 @@ export async function cmdDoctor(
   claudeVersion?: () => Promise<string | undefined> | string | undefined,
   piVersion?: () => Promise<string | undefined> | string | undefined,
   agentop?: AgentopExec,
-  hints?: { root: string; probe: ProcessProbe },
+  hints?: { root: string; probe: ProcessProbe; procOf: ProcOf },
 ): Promise<number> {
   const checks = await runDoctor(c, root, id, factory, claudeVersion, piVersion, agentop, hints);
   const ok = checks.every((k) => k.ok);

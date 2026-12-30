@@ -352,9 +352,11 @@ export const liveSessions = (root: string, sandboxId: string, probe: ProcessProb
   hintSessions(root, sandboxId, probe).live;
 
 /** `sbx get`'s row and `sbx doctor`'s detail for the live sessions (`parents`: each `ppid`). */
-export function hintSessionsText(live: HintSessionRecord[], parents = false): string {
+export function hintSessionsText(live: HintSessionRecord[], procOf?: ProcOf): string {
+  const parent = (r: HintSessionRecord, now = procOf?.(r.pid)?.ppid) =>
+    now === undefined || now === r.ppid ? `parent ${r.ppid}` : `parent ${r.ppid}, now ${now}`;
   const one = (r: HintSessionRecord) => {
-    const notes = [r.agent ? sanitizeCell(r.agent) : '', parents ? `parent ${r.ppid}` : ''];
+    const notes = [r.agent ? sanitizeCell(r.agent) : '', procOf ? parent(r) : ''];
     const note = notes.filter(Boolean).join(', ');
     return `${r.sessionId}${note ? ` (${note})` : ''}`;
   };

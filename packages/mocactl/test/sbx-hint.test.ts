@@ -274,6 +274,13 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     expect(await w.run(['hint', 'turn-end', '--agent-pid', '4000'])).toBe(0);
     expect(w.io.errs).toEqual([expect.stringMatching(/process 4000 has no live `sbx mcp` here$/)]);
     expect(w.conn.hints).toEqual([]);
+    // doctor names the current parent beside the recorded one, so the miss is explained.
+    w.io.outs.length = 0;
+    await w.run(['doctor', '--sandbox', SBX, '--json']);
+    const d = JSON.parse(w.io.outs.join('')) as { checks: { name: string; detail: string }[] };
+    expect(d.checks.find((c) => c.name === 'hint sessions')!.detail).toContain(
+      `${S1} (parent 4000, now 1)`,
+    );
   });
 
   const nothing: [string, Partial<Parameters<typeof world>[0]>, string[], RegExp][] = [

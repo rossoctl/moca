@@ -108,6 +108,7 @@ import {
   monotonicUs,
   pickSession,
   realProbe,
+  realProcOf,
   recordHint,
   sendHint,
   SESSION_ID_RE,
@@ -2655,7 +2656,7 @@ async function sbxMainWith(
   /** Where `get` and `doctor` look for the live `sbx mcp` sessions: the binding root, when it binds this sandbox. */
   const hintsAt = (r: string | undefined) =>
     r !== undefined && id !== undefined && readBoundSandbox(r) === id
-      ? { root: r, probe: deps.probe ?? realProbe }
+      ? { root: r, probe: deps.probe ?? realProbe, procOf: deps.procOf ?? realProcOf }
       : undefined;
   // claude and codex pass an explicit sandbox on to the `sbx mcp` they start: as the id it resolved
   // to, which codex's TOML can carry only because an id needs no escaping.
