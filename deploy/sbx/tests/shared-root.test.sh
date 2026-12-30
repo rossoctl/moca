@@ -150,6 +150,19 @@ if [[ -p "$MOCK_STATE/probe-hang" ]]; then
   exec 3<>"$MOCK_STATE/never.$$"
   read -r -u 3 _
 fi
+# The sparse read probe's steps: a copy from if= to of= (count=1: its first 8 KiB), the page-cache
+# drop (if= alone, count=0) and the extension (if=/dev/null) do what dd does; with
+# $MOCK_STATE/sparse-bad, a read of a .sparse-probe- file returns zeros (the 6.8 short-read bug).
+in=''
+for a in "$@"; do [[ "$a" != if=* ]] || in="${a#if=}"; done
+if [[ -n "$in" ]]; then
+  [[ ! -e "$MOCK_STATE/sparse-step-fail" || "$in" != */.sparse-probe-* ]] || exit 1
+  [[ -n "$of" && "$in" != /dev/null ]] || exit 0
+  if [[ -e "$MOCK_STATE/sparse-bad" && "$in" == */.sparse-probe-* ]]; then head -c 8192 /dev/zero >"$of"; exit 0; fi
+  [[ ! -e "$MOCK_STATE/sparse-step-fail" || "$in" != */.sparse-probe-* ]] || exit 1
+  if [[ " $* " == *" count=1 "* ]]; then head -c 8192 "$in" >"$of"; else cat "$in" >"$of"; fi
+  exit 0
+fi
 cat >"$of"
 MOCK
 # sleep: the recovery's poll between two looks at the cgroups. Returns at once, after moving the fake
@@ -707,6 +720,42 @@ rm -rf "$SBX_SHARED_STATE/armed"
 sr recover || fail "recover exited $?"
 [[ "$(state)" == ok && "$(requests_left)" == 0 ]] || fail "the retried recovery: $(state), $(requests_left) requests"
 pass 'the recovery marker: written whole by every run before any ok, kept once there, and ok is never written without it; a marker that cannot be written is unreachable, marker_failed, and a recovery keeps its requests'
+
+# The sparse read probe (#1470; release gate, spec §9.7): once per boot, before the gate opens and
+# on a gate already open. A pass is recorded ($STATE/.sparse-ok) and not run again; a kernel whose
+# CephFS client returns other bytes for a sparse file's data (the 6.8 netfs short-read bug) makes
+# the root stale, sparse_read, from a check (no state, or ok) and from a recovery; a probe that does
+# not finish changes nothing, records nothing, and is tried again.
+sparse_runs() { grep -c 'dd if=.*/\.sparse-probe-.* iflag=nocache count=0' "$MOCK_LOG" || true; }
+setup; rm -f "$SBX_SHARED_STATE"/recover-*
+sr check || fail "check exited $?"
+[[ "$(state)" == ok && -f "$SBX_SHARED_STATE/.sparse-ok" && "$(sparse_runs)" == 1 ]] || fail "a passing sparse probe: $(state), runs $(sparse_runs)"
+: >"$MOCK_LOG"; sr check || fail "check exited $?"
+[[ "$(state)" == ok && "$(sparse_runs)" == 0 ]] || fail "the sparse probe ran again after a pass this boot: $(sparse_runs)"
+ls "$SBX_SHARED" | grep -q sparse && fail "the sparse probe left a file under SBX_SHARED: $(ls -a "$SBX_SHARED")"
+# A bad kernel, no state yet: stale, sparse_read, never ok.
+setup; rm -f "$SBX_SHARED_STATE"/recover-*; touch "$MOCK_STATE/sparse-bad"
+sr check || fail "check exited $?"
+[[ "$(state)" == stale && "$(reason stale)" == sparse_read:* && ! -e "$SBX_SHARED_STATE/.sparse-ok" ]] || fail "a bad kernel opened the gate: $(state)"
+grep -q 'Upgrade the kernel and reboot' "$SBX_SHARED_STATE/stale" || fail 'the stale reason does not say what to do'
+# A bad kernel under a gate already open (an agent upgraded with its gate open): stale.
+setup; rm -f "$SBX_SHARED_STATE"/recover-*; sr check; [[ "$(state)" == ok ]] || fail "setup: $(state)"
+rm -f "$SBX_SHARED_STATE/.sparse-ok"; touch "$MOCK_STATE/sparse-bad"
+sr check || fail "check exited $?"
+[[ "$(state)" == stale && "$(reason stale)" == sparse_read:* ]] || fail "a bad kernel under an open gate left it open: $(state)"
+# A bad kernel found by a recovery: stale, not ok.
+setup; echo '{"since":5,"reason":""}' >"$SBX_SHARED_STATE/ok"; touch "$MOCK_STATE/sparse-bad"
+sr recover || fail "recover exited $?"
+[[ "$(state)" == stale && "$(reason stale)" == sparse_read:* ]] || fail "a recovery on a bad kernel: $(state)"
+# A probe that does not finish: the gate opens on the regular probe, nothing is recorded, and the next
+# check runs it again.
+setup; rm -f "$SBX_SHARED_STATE"/recover-*; touch "$MOCK_STATE/sparse-step-fail"
+sr check || fail "check exited $?"
+[[ "$(state)" == ok && ! -e "$SBX_SHARED_STATE/.sparse-ok" ]] && grep -q 'the sparse read probe did not finish' "$TMP/out" || fail "an inconclusive sparse probe: $(state)"
+rm -f "$MOCK_STATE/sparse-step-fail"; : >"$MOCK_LOG"; sr check || fail "check exited $?"
+[[ "$(state)" == ok && -f "$SBX_SHARED_STATE/.sparse-ok" && "$(sparse_runs)" == 1 ]] || fail "the sparse probe was not tried again after an inconclusive run: $(sparse_runs)"
+rm -f "$MOCK_STATE/sparse-bad"
+pass 'check and recover: the sparse read probe runs once per boot (a pass recorded); a kernel that returns other bytes for sparse data makes the root stale, sparse_read, from a check (no state or ok) and a recovery; an inconclusive run opens nothing new, records nothing and is retried'
 
 # A worker's fence unlinked ok and filed its request (exit 76): check, finding no state or
 # unreachable, never reopens the gate while any request waits, however healthy the mount probes.

@@ -1814,7 +1814,11 @@ itself. `cp --sparse=never`, `cat` and `dd` were correct, and so was the same te
 moca failed safe for snapshots: every host's probe refused the bad published copy (`hash_mismatch`,
 `rootfs drifted`). A workspace, which Firecracker writes the same way, is not verified, so a shared
 host on such a kernel can lose users' files. The rig moved its VMs to the 7.0 HWE kernel. A shared
-host needs a kernel without this bug; a host check is follow-up work.
+host needs a kernel without this bug. Since rossoctl/moca#1470 the host checks it itself: a sparse
+read probe, once per boot, makes the root `stale` (`sparse_read`) on a kernel that returns the
+wrong bytes. Validated on 6.8.0-155 (fails 3 of 3) and 7.0.0-56 (passes 3 of 3). The stored data
+was right all along (an `O_DIRECT` read sees it): the bug is the 6.8 netfs short read on a buffered
+read whose tail is a hole ([Launchpad #2144592](https://bugs.launchpad.net/bugs/2144592)).
 
 **What the gate found in moca, and fixed:**
 
