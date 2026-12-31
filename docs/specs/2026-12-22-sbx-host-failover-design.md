@@ -1851,10 +1851,14 @@ read whose tail is a hole ([Launchpad #2144592](https://bugs.launchpad.net/bugs/
 
 - An undo answers `undone` before the old worker has attached again: an Exec in that window fails
   (`no live worker`, exit 125) instead of waiting; a redo at once is refused `not_running` until
-  the host next reports the worker running.
+  the host next reports the worker running. The Exec is fixed (rossoctl/moca#1471): the relay's
+  `no live worker` refusal routes nothing, so `mocactl` sends such an Exec once more after a fresh
+  mint, which waits for the worker to be attached. The redo's refusal stands: an admin asks again.
 - An Exec sent in the relay's detection window (the first 20 s after a crash) reaches the dead
   worker and fails (`worker disconnected; the command may have partly run`) instead of waiting for
-  the takeover.
+  the takeover. Not fixed: with no "started" frame on the wire, nothing tells an Exec the worker
+  never took from one it ran, so a retry could run a command twice (rossoctl/moca#1480 proposes an
+  `accepted` frame).
 - A fenced worker on the old host is restarted by systemd (`Restart=on-failure`) and keeps
   re-attaching, refused, until someone stops it: the agent does not stop a worker whose build
   another host now owns.

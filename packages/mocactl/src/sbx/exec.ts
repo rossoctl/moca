@@ -493,8 +493,8 @@ export async function openExec(
     ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
   });
   const tag = execTagger(ctx.execRecord, id);
-  // A draining worker's refusal (decision 9), or a shared-workspace worker's before its Adopt
-  // (host failover §6.2): the command never started, so it is sent once more, after a fresh
+  // A draining worker's refusal (decision 9), a shared-workspace worker's before its Adopt
+  // (host failover §6.2), or the relay's with no worker attached (#1471): the command never started, so it is sent once more, after a fresh
   // mint, which waits for the worker to be attached again (§7.4). Both tries are one Exec of the
   // command's: one correlation id, each attempt recorded once under it, as the connection's own
   // retry after a token refusal is.
@@ -574,19 +574,23 @@ export const EXIT_KILLED = 124;
  */
 export const EXIT_BUSY = 75;
 
-/** grpc-js's status.UNAVAILABLE (mocactl does not depend on grpc-js). */
+/** grpc-js's status.UNAVAILABLE and status.UNKNOWN (mocactl does not depend on grpc-js). */
 const GRPC_UNAVAILABLE = 14;
+const GRPC_UNKNOWN = 2;
 
 /**
  * Whether an Exec was refused before its command started by a draining worker
  * (`worker_stopping:`) or by a shared-workspace worker whose Adopt has not returned
- * (`worker_starting:`), each of which the relay sends as UNAVAILABLE: safe to send once more
- * after a fresh mint.
+ * (`worker_starting:`), each of which the relay sends as UNAVAILABLE, or by the relay itself for a
+ * sandbox with no worker attached (`no live worker for sandbox`, UNKNOWN with no event: it routed
+ * nothing; an undo's restart or a takeover's start, #1471): safe to send once more after a fresh
+ * mint, which waits for the worker to be attached.
  */
 export function workerRefusedRetryable(err: unknown): boolean {
-  if (!(err instanceof ExecMachineryError) || err.grpcCode !== GRPC_UNAVAILABLE || err.mayHaveRun)
-    return false;
+  if (!(err instanceof ExecMachineryError) || err.mayHaveRun) return false;
   const wire = err.wire ?? '';
+  if (err.grpcCode === GRPC_UNKNOWN) return wire.startsWith('no live worker for sandbox ');
+  if (err.grpcCode !== GRPC_UNAVAILABLE) return false;
   return wire.startsWith('worker_stopping:') || wire.startsWith('worker_starting:');
 }
 
