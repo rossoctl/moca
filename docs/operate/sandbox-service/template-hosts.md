@@ -1615,7 +1615,9 @@ attested, and the build serves from its new owner. Builds already moved stay whe
 An agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
 once to every running shared worker, so none is left refusing everything; a worker the answer also
 lists in `preempt` is left to preemption until it no longer does (a drain-if-idle mark refuses work
-too, and undoes itself).
+too, and undoes itself). A worker whose self-fence has fired answers `{"undone":false,"state":"fencing"}`
+and is never stopped by the undo or that sweep: its fence ends it (a stop mid-fence skips the fence's
+flush), and its drain file is kept for a later pass.
 
 ### The agent's lines
 
