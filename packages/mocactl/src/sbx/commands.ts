@@ -858,7 +858,7 @@ export async function createWaitingForActivation(
         throw err;
       const left = ACTIVATION_WAIT_MS - Math.max(slept, c.rt.now() - start);
       if (left <= 0) throw gaveUp(err, c.rt.now(), undefined, undefined, given.template);
-      const waitMs = retryWaitMs(err, left);
+      const waitMs = retryWaitMs(err, left, c.rt.now());
       // no_active_slot's message says why; template_not_active's says only the readiness.
       const why = err.code === 'template_not_active' ? whyUnavailable(err.reason) : '';
       // A stuck reason this mocactl does not know is named as sent: sanitized as the message is.

@@ -1862,7 +1862,7 @@ export async function cmdActivate(
         const left = end - Math.max(start + slept, c.rt.now());
         if (left <= 0)
           return timedOut(c, lost ? `${id}'s host` : `an active slot for ${id}`, timeoutS);
-        const waitMs = retryWaitMs(err, left);
+        const waitMs = retryWaitMs(err, left, c.rt.now());
         await c.rt.sleep(waitMs, c.signal);
         slept += waitMs;
         if (c.signal?.aborted) throw err;

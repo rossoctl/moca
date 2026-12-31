@@ -355,6 +355,7 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     const MINT = `POST /v1/sandboxes/${SBX}/token`;
     /** grpc-js's status.UNAVAILABLE. */
     const GRPC_UNAVAILABLE = 14;
+    const GRPC_UNKNOWN = 2;
     const ACTIVATING = "template 't1' is activating; its worker is starting";
     /** A mint answered by `answers` in turn (the last one repeats), counted. */
     function minting(
@@ -912,6 +913,67 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       expect(m.mints()).toBe(2);
       expect(x.callIds[1]).toBe(x.callIds[0]);
       expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+    });
+
+    // The relay's own refusal for a sandbox with no worker attached (an undo's restart, a
+    // takeover's start; #1471): it routes nothing, so nothing ran, and the fresh mint waits for
+    // the worker to be attached. Only as sent before any event (UNKNOWN, not may-have-run).
+    it('retries an Exec the relay refused with no live worker once, after a mint that waits for the worker', async () => {
+      const NO_WORKER = "no live worker for sandbox 'sbx_w'";
+      const noWorker = (mayHaveRun = false, code = GRPC_UNKNOWN) =>
+        new ExecMachineryError(
+          `sandbox failure: UNKNOWN: ${NO_WORKER}`,
+          code,
+          'machinery',
+          mayHaveRun,
+          NO_WORKER,
+        );
+      {
+        const { home, env, io } = setup();
+        const m = minting([minted, refused('template_not_active', ACTIVATING, '2'), minted]);
+        const x = execs(async (n) => {
+          if (n === 1) throw noWorker();
+          return {
+            stdout: Buffer.from('ran\n'),
+            stderr: Buffer.alloc(0),
+            exitCode: 0,
+            truncated: false,
+            lease: [],
+          };
+        });
+        const k = clock();
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+            sleep: k.sleep,
+            now: k.now,
+          }),
+        ).toBe(0);
+        expect(x.sent()).toBe(2);
+        expect(m.mints()).toBe(3);
+        expect(k.slept).toEqual([2_000]);
+        expect(x.callIds[1]).toBe(x.callIds[0]);
+        expect(Buffer.concat(io.outB).toString()).toBe('ran\n');
+      }
+      // Not after the command may have run, nor as another code: sent once.
+      for (const err of [noWorker(true), noWorker(false, GRPC_UNAVAILABLE)]) {
+        const { home, env, io } = setup();
+        const m = minting([minted]);
+        const x = execs(async () => {
+          throw err;
+        });
+        expect(
+          await sbxMain(['run', '--sandbox', SBX, '--', 'true'], env, io, {
+            home,
+            fetchImpl: m.cp.fetchImpl,
+            execFactory: x.execFactory,
+          }),
+        ).toBe(125);
+        expect(x.sent()).toBe(1);
+        expect(m.mints()).toBe(1);
+      }
     });
   });
 
@@ -1786,6 +1848,46 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
       "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:15:00Z; retrying in 7 s",
       "sbx: the sandbox's host is unavailable, and no other host can take it over yet: no other host holds a verified copy; retrying in 30 s",
       "sbx: the sandbox's host is being drained for maintenance; its move, due at 1970-01-01T00:10:00Z, is overdue; retrying in 1 s",
+    ]);
+  });
+
+  it("waits a takeover's 503 to its `until`, then 5 s for 60 s, not the server's `until` plus 30 (#1471)", async () => {
+    const { home, env, io } = setup();
+    const answers = [
+      // At 0 s: due at 300 s, the server's Retry-After 300 + 30.
+      hostUnavailable({ until: 300 }, '330'),
+      // At 300 s and 305 s: just due, Retry-After 1 + 30.
+      hostUnavailable({ until: 300 }, '31'),
+      hostUnavailable({ until: 300 }, '31'),
+      // At 310 s, one due at 200 s: 110 s overdue, past the window, so its Retry-After.
+      hostUnavailable({ until: 200 }, '31'),
+      // A drain's and a migration's `until` are not a takeover's: their Retry-After as sent.
+      hostUnavailable({ draining: true, until: 2000 }, '5'),
+      hostUnavailable({ migrating: true, until: 2000 }, '5'),
+    ];
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => answers[n++] ?? { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    const s = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(s.id).toBe(SBX);
+    expect(slept).toEqual([300_000, 5_000, 5_000, 31_000, 5_000, 5_000]);
+    // Inside the 60 s past `until` it is being taken over now (said once); past them, overdue.
+    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox')).slice(0, 3)).toEqual([
+      "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:05:00Z; retrying in 300 s",
+      "sbx: the sandbox's host is unavailable; another host is taking it over now (due at 1970-01-01T00:05:00Z); retrying in 5 s",
+      "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:03:20Z, is overdue; retrying in 31 s",
     ]);
   });
 

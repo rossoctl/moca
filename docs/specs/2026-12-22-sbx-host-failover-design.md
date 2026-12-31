@@ -1804,7 +1804,10 @@ dropping one VM's packets to the stack's ports or to Ceph's.
 (336 s) the 7 min 30 s budget is met, by 24 s, because `mocactl`'s retry landed right after the
 move. The margin is thin: a mint that waits out `until` plus 30 s, or a slower cold start, misses
 it. Keep the budget and the default; the `mocactl` retry at `until` (§1.2's third option) is the
-cheap way to widen the margin.
+cheap way to widen the margin. Done (rossoctl/moca#1471): `mocactl`'s mint, create and activation
+waits end a takeover's wait at `until`, then ask again every 5 s for 60 s past it (the move's
+sweep, the new host's wanted pass and the worker's start) before the server's Retry-After holds
+again; a drain's or a migration's wait is unchanged.
 
 **Found, not fixed here: a kernel CephFS client that loses sparse writes** (Ubuntu 24.04's GA
 kernel, 6.8.0-155). A file written as data extents with holes between them, which is how GNU `cp -a`
@@ -1848,10 +1851,14 @@ read whose tail is a hole ([Launchpad #2144592](https://bugs.launchpad.net/bugs/
 
 - An undo answers `undone` before the old worker has attached again: an Exec in that window fails
   (`no live worker`, exit 125) instead of waiting; a redo at once is refused `not_running` until
-  the host next reports the worker running.
+  the host next reports the worker running. The Exec is fixed (rossoctl/moca#1471): the relay's
+  `no live worker` refusal routes nothing, so `mocactl` sends such an Exec once more after a fresh
+  mint, which waits for the worker to be attached. The redo's refusal stands: an admin asks again.
 - An Exec sent in the relay's detection window (the first 20 s after a crash) reaches the dead
   worker and fails (`worker disconnected; the command may have partly run`) instead of waiting for
-  the takeover.
+  the takeover. Not fixed: with no "started" frame on the wire, nothing tells an Exec the worker
+  never took from one it ran, so a retry could run a command twice (rossoctl/moca#1480 proposes an
+  `accepted` frame).
 - A fenced worker on the old host is restarted by systemd (`Restart=on-failure`) and keeps
   re-attaching, refused, until someone stops it: the agent does not stop a worker whose build
   another host now owns.

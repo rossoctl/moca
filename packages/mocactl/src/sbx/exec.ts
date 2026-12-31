@@ -23,7 +23,7 @@ import type { SandboxApiClient, SbxToken } from './api.js';
 import { failed, type ExecRecordTarget, type SbxCtx } from './commands.js';
 import { sleep as timerSleep } from '../core/time.js';
 import { recordCall } from './recorder.js';
-import { takeoverText, whyUnavailable } from './unavailable.js';
+import { TAKEOVER_DUE_WINDOW_S, takeoverText, whyUnavailable } from './unavailable.js';
 
 /**
  * A connection's lease calls (spec §8.3), as `SandboxExecConn` has them: an abort of `signal`
@@ -167,9 +167,34 @@ const mintWaits = (err: unknown): err is ApiError =>
   (err instanceof ApiError && err.status === 409 && MINT_WAITS.has(err.code)) ||
   hostUnavailableWaits(err);
 
-/** One wait after a refusal, ms: its Retry-After (at least 1 s, default 30), within `leftMs`. */
-export const retryWaitMs = (err: ApiError, leftMs: number): number =>
-  Math.min(Math.max(1, err.retryAfterS ?? RETRY_DEFAULT_S) * 1000, leftMs);
+/** A crash takeover's re-ask once it is due, s: a drain's and a migration's Retry-After. */
+const TAKEOVER_DUE_RETRY_S = 5;
+
+/**
+ * One wait after a refusal, ms: its Retry-After (at least 1 s, default 30), within `leftMs`. A
+ * crash takeover's wait (`503 host_unavailable` with `until`, not stuck, draining or migrating)
+ * ends at `until`, and for TAKEOVER_DUE_WINDOW_S after it re-asks every TAKEOVER_DUE_RETRY_S: the server's
+ * Retry-After is `until` plus 30 s, so a client sleeping it asks again about 30 s after the move is
+ * due (host failover §1.2's third option, release gate 2026-12-28, rossoctl/moca#1471). Given no
+ * `nowMs`, the Retry-After alone.
+ */
+export const retryWaitMs = (err: ApiError, leftMs: number, nowMs?: number): number => {
+  let ms = Math.max(1, err.retryAfterS ?? RETRY_DEFAULT_S) * 1000;
+  if (
+    nowMs !== undefined &&
+    err.code === 'host_unavailable' &&
+    err.until !== undefined &&
+    err.stuck === undefined &&
+    !err.draining &&
+    !err.migrating
+  ) {
+    const toUntil = err.until * 1000 - nowMs;
+    if (toUntil > 0) ms = Math.min(ms, Math.max(1000, toUntil));
+    else if (-toUntil < TAKEOVER_DUE_WINDOW_S * 1000)
+      ms = Math.min(ms, TAKEOVER_DUE_RETRY_S * 1000);
+  }
+  return Math.min(ms, leftMs);
+};
 
 /**
  * The line for `503 host_unavailable`, on each wait and on giving up (takeoverText): drained, the
@@ -325,7 +350,7 @@ export function sandboxTokenFn(
         if (!mintWaits(err)) throw err;
         const left = budget - Math.max(slept, now() - start);
         if (left <= 0) throw slept > 0 ? gaveUp(err, now()) : err;
-        const waitMs = retryWaitMs(err, left);
+        const waitMs = retryWaitMs(err, left, now());
         if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err, now()), waitMs);
         else {
           // The why beside the message: memory short, stopped for a system-wide template (§7.4).
@@ -462,9 +487,10 @@ export async function openExec(
     ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
   });
   const tag = execTagger(ctx.execRecord, id);
-  // A draining worker's refusal (decision 9), or a shared-workspace worker's before its Adopt
-  // (host failover §6.2): the command never started, so it is sent once more, after a fresh
-  // mint, which waits for the worker to be attached again (§7.4). Both tries are one Exec of the
+  // A draining worker's refusal (decision 9), a shared-workspace worker's before its Adopt
+  // (host failover §6.2), or the relay's with no worker attached (#1471): the command never
+  // started, so it is sent once more, after a fresh mint, which waits for the worker to be attached
+  // again (§7.4). Both tries are one Exec of the
   // command's: one correlation id, each attempt recorded once under it, as the connection's own
   // retry after a token refusal is.
   const exec: Exec = async (command, opts) => {
@@ -543,19 +569,23 @@ export const EXIT_KILLED = 124;
  */
 export const EXIT_BUSY = 75;
 
-/** grpc-js's status.UNAVAILABLE (mocactl does not depend on grpc-js). */
+/** grpc-js's status.UNAVAILABLE and status.UNKNOWN (mocactl does not depend on grpc-js). */
 const GRPC_UNAVAILABLE = 14;
+const GRPC_UNKNOWN = 2;
 
 /**
  * Whether an Exec was refused before its command started by a draining worker
  * (`worker_stopping:`) or by a shared-workspace worker whose Adopt has not returned
- * (`worker_starting:`), each of which the relay sends as UNAVAILABLE: safe to send once more
- * after a fresh mint.
+ * (`worker_starting:`), each of which the relay sends as UNAVAILABLE, or by the relay itself for a
+ * sandbox with no worker attached (`no live worker for sandbox`, UNKNOWN with no event: it routed
+ * nothing; an undo's restart or a takeover's start, #1471): safe to send once more after a fresh
+ * mint, which waits for the worker to be attached.
  */
 export function workerRefusedRetryable(err: unknown): boolean {
-  if (!(err instanceof ExecMachineryError) || err.grpcCode !== GRPC_UNAVAILABLE || err.mayHaveRun)
-    return false;
+  if (!(err instanceof ExecMachineryError) || err.mayHaveRun) return false;
   const wire = err.wire ?? '';
+  if (err.grpcCode === GRPC_UNKNOWN) return wire.startsWith('no live worker for sandbox ');
+  if (err.grpcCode !== GRPC_UNAVAILABLE) return false;
   return wire.startsWith('worker_stopping:') || wire.startsWith('worker_starting:');
 }
 
