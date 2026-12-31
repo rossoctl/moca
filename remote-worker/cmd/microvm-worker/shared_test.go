@@ -996,8 +996,12 @@ func TestFenceBeforeThePoolExistsKillsItOnArrival(t *testing.T) {
 	}
 	lf2.fence(storageLost)
 	<-r2.exited
-	if got := r2.p.callList(); !slices.Equal(got, []string{"kill", "close", "unlink ok", "cut /srv/other", "request"}) {
-		t.Fatalf("calls = %q, want kill, close, the set mount cut, request", got)
+	// The cut runs on its own goroutine beside the request (storageInDoubt steps 2 and 3), so the
+	// two land in either order, both after the gate's unlink.
+	got := r2.p.callList()
+	if len(got) != 5 || !slices.Equal(got[:3], []string{"kill", "close", "unlink ok"}) ||
+		!slices.Contains(got[3:], "cut /srv/other") || !slices.Contains(got[3:], "request") {
+		t.Fatalf("calls = %q, want kill, close, unlink ok, then the set mount cut and request", got)
 	}
 }
 
