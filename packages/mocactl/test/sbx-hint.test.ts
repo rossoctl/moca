@@ -22,6 +22,7 @@ import {
   makeProcOf,
   nearestAgent,
   type ProcInfo,
+  type ProcOf,
   liveSessions,
   makeProbe,
   publishSession,
@@ -94,6 +95,8 @@ function world(
   o: {
     records?: HintSessionRecord[];
     probe?: ProcessProbe;
+    /** Each process's current parent (default: each record's `ppid`). */
+    procOf?: ProcOf;
     mint?: Handler;
     answer?: () => Error | undefined;
     loggedIn?: boolean;
@@ -120,6 +123,12 @@ function world(
     fetchImpl: o.fetchWrap ? o.fetchWrap(cp.fetchImpl) : cp.fetchImpl,
     execFactory: conn.factory,
     probe: o.probe ?? RUNNING,
+    procOf:
+      o.procOf ??
+      ((pid: number) => {
+        const r = o.records?.find((x) => x.pid === pid);
+        return r && { ppid: r.ppid, comm: 'mocactl' };
+      }),
     monotonicUs: () => 123_456_789_000n,
     now: () => clock++,
     hintBudget: () => budget,
@@ -220,22 +229,58 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
     expect(w.hintLines().at(-1)).not.toHaveProperty('hook_event');
     w.io.errs.length = 0;
     const both = world({ records: [rec(S1), { ...two[1]!, ppid: 4000 }] });
-    expect(await both.run(['hint', 'turn-end', '--agent-pid', '4000'])).toBe(0);
+    expect(
+      await both.run(['hint', 'turn-end', '--agent-pid', '4000', '--hook-event', 'Stop']),
+    ).toBe(0);
     expect(both.io.errs).toEqual([
-      expect.stringMatching(/this hook's agent has 2 live `sbx mcp` here$/),
+      expect.stringMatching(/process 4000 has 2 live `sbx mcp` here$/),
     ]);
   });
 
   it("a hook's hint never reaches the one live session of another agent", async () => {
     const w = world({ records: [rec(S1)] });
-    for (const pid of ['900', '0']) {
+    const cases: [string, RegExp][] = [
+      ['900', /process 900 has no live `sbx mcp` here$/],
+      ['0', /the hook found no agent process$/],
+    ];
+    for (const [pid, why] of cases) {
       w.io.errs.length = 0;
-      expect(await w.run(['hint', 'turn-end', '--agent-pid', pid])).toBe(0);
-      expect(w.io.errs).toEqual([
-        expect.stringMatching(/this hook's agent has no live `sbx mcp` here$/),
-      ]);
+      expect(await w.run(['hint', 'turn-end', '--agent-pid', pid, '--hook-event', 'Stop'])).toBe(0);
+      expect(w.io.errs).toEqual([expect.stringMatching(why)]);
+      expect(w.hintLines().at(-1)).toMatchObject({ via: 'hook', outcome: 'skipped' });
     }
     expect(w.conn.hints).toEqual([]);
+  });
+
+  it("--agent-pid, from a sender outside the agent, names the session of that process's sbx mcp", async () => {
+    const w = world({
+      records: [rec(S1), rec(S2, { pid: 4343, ppid: 5000, startTime: 'Mon Dec 21 09:05:00 2026' })],
+    });
+    expect(await w.run(['hint', 'turn-start', '--agent-pid', '5000'])).toBe(0);
+    expect(w.conn.hints).toMatchObject([{ sessionId: S2, kind: 'turn-start' }]);
+    // Not the hook's: doctor's last hook hint does not count it.
+    expect(w.hintLines().at(-1)).toMatchObject({ session: S2, outcome: 'sent', via: 'agent-pid' });
+    const one = world({ records: [rec(S1)] });
+    expect(await one.run(['hint', 'turn-end', '--agent-pid', '900'])).toBe(0);
+    expect(one.io.errs).toEqual([
+      'sbx hint: turn-end not sent: process 900 has no live `sbx mcp` here',
+    ]);
+    expect(one.hintLines().at(-1)).toMatchObject({ via: 'agent-pid', outcome: 'skipped' });
+    expect(one.conn.hints).toEqual([]);
+  });
+
+  it('--agent-pid matches nothing once its sbx mcp has another parent (its agent gone)', async () => {
+    const w = world({ records: [rec(S1)], procOf: () => ({ ppid: 1, comm: 'mocactl' }) });
+    expect(await w.run(['hint', 'turn-end', '--agent-pid', '4000'])).toBe(0);
+    expect(w.io.errs).toEqual([expect.stringMatching(/process 4000 has no live `sbx mcp` here$/)]);
+    expect(w.conn.hints).toEqual([]);
+    // doctor names the current parent beside the recorded one, so the miss is explained.
+    w.io.outs.length = 0;
+    await w.run(['doctor', '--sandbox', SBX, '--json']);
+    const d = JSON.parse(w.io.outs.join('')) as { checks: { name: string; detail: string }[] };
+    expect(d.checks.find((c) => c.name === 'hint sessions')!.detail).toContain(
+      `${S1} (parent 4000, now 1)`,
+    );
   });
 
   const nothing: [string, Partial<Parameters<typeof world>[0]>, string[], RegExp][] = [
@@ -244,7 +289,7 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       'two live records',
       { records: [rec(S1), rec(S2, { pid: 4343, startTime: 'Mon Dec 21 09:05:00 2026' })] },
       [],
-      /2 live `sbx mcp` sessions here; name one with --session$/,
+      /2 live `sbx mcp` sessions here; name one with --session or --agent-pid$/,
     ],
     [
       'a reused pid (another start time)',
@@ -393,14 +438,15 @@ describe('mocactl sbx hint (lease hints spec §3.3)', () => {
       [['hint', 'turn-over'], /hint takes one KIND: turn-start, turn-end.*\(got 'turn-over'\)$/],
       [['hint'], /hint takes one KIND/],
       [['hint', 'turn-end', '--json'], /Unknown option '--json'/],
-      [['hint', 'turn-end', '--seq', '1e3'], /--seq, --at-ms and --agent-pid take a whole number$/],
+      [['hint', 'turn-end', '--seq', '1e3'], /--seq and --at-ms take a whole number$/],
+      [['hint', 'turn-end', '--at-ms', '1.5'], /--seq and --at-ms take a whole number$/],
+      ...['4,5', '0'].map((pid): [string[], RegExp] => [
+        ['hint', 'turn-end', '--agent-pid', pid],
+        /--agent-pid takes a process id \(1 or more\)$/,
+      ]),
       [
-        ['hint', 'turn-end', '--at-ms', '1.5'],
-        /--seq, --at-ms and --agent-pid take a whole number$/,
-      ],
-      [
-        ['hint', 'turn-end', '--agent-pid', '4,5'],
-        /--seq, --at-ms and --agent-pid take a whole number$/,
+        ['hint', 'turn-end', '--session', S1, '--agent-pid', '4000'],
+        /pass --session or --agent-pid, not both$/,
       ],
     ];
     for (const [args, why] of cases) {
@@ -616,11 +662,11 @@ describe('the session records (lease hints spec §3.3)', () => {
 describe('sbx get and sbx doctor name the live hint sessions', () => {
   const cases: [string, HintSessionRecord[], RegExp, boolean][] = [
     ['none', [], /none \(no live `sbx mcp` here: `sbx hint` sends nothing\)/, false],
-    ['one', [rec(S1, { agent: 'claude-code' })], new RegExp(`${S1} \\(claude-code\\)`), false],
+    ['one', [rec(S1, { agent: 'claude-code' })], new RegExp(`${S1} \\(claude-code`), false],
     [
       'two',
       [rec(S1), rec(S2, { pid: 4343, startTime: 'Mon Dec 21 09:05:00 2026' })],
-      /2 live \(.*\): `sbx hint` sends nothing unless --session names one/,
+      /2 live \(.*\): `sbx hint` sends nothing unless --session or --agent-pid names one/,
       true,
     ],
   ];
@@ -633,6 +679,7 @@ describe('sbx get and sbx doctor name the live hint sessions', () => {
         .split('\n')
         .find((l) => l.startsWith('hint session'));
       expect(row).toMatch(text);
+      expect(row).not.toMatch(/parent/);
       w.io.outs.length = 0;
       expect(await w.run(['get', SBX, '--json'])).toBe(0);
       const j = JSON.parse(w.io.outs.join('')) as { hintSessions: { sessionId: string }[] };
@@ -646,6 +693,10 @@ describe('sbx get and sbx doctor name the live hint sessions', () => {
       const check = d.checks.find((c) => c.name === 'hint sessions')!;
       expect(check).toMatchObject({ ok: true });
       expect(check.detail).toMatch(text);
+      // Each sbx mcp's parent, for a sender's --agent-pid.
+      for (const r of records) {
+        expect(check.detail).toMatch(new RegExp(`${r.sessionId} \\([^)]*parent ${r.ppid}\\)`));
+      }
       expect(check.warn === true).toBe(warn);
     });
   }
@@ -657,7 +708,9 @@ describe('sbx get and sbx doctor name the live hint sessions', () => {
       checks: { name: string; warn?: boolean; detail: string }[];
     };
     const check = d.checks.find((c) => c.name === 'hint sessions')!;
-    expect(check.detail).toMatch(new RegExp(`^${S1}; 1 stale record in \\.sbx/run`));
+    expect(check.detail).toMatch(
+      new RegExp(`^${S1} \\(parent 4000\\); 1 stale record in \\.sbx/run`),
+    );
     expect(check.warn).toBe(true);
   });
 });

@@ -109,6 +109,7 @@ An agent hook reports where the session is in its turn:
 ```bash
 mocactl sbx hint turn-end || true   # also turn-start, waiting-on-user, session-end
 mocactl sbx hint turn-end --session ms_…
+mocactl sbx hint turn-end --agent-pid "$AGENT_PID"
 ```
 
 (`|| true` keeps a hook quiet with a mocactl that predates `sbx hint`.)
@@ -116,6 +117,11 @@ mocactl sbx hint turn-end --session ms_…
 - It names the session of the one live `sbx mcp` in this repository, or `--session`'s. With none,
   or two or more, it sends nothing and says so on stderr; `mocactl sbx get` and `mocactl sbx doctor`
   show the live sessions.
+- A sender outside the agent runs `sbx hint` in the agent process's working directory with
+  `--agent-pid "$AGENT_PID"`: the hint goes to the session of the `sbx mcp` whose current parent is
+  that process; with none or several it sends nothing. It always exits 0, with the reason on
+  stderr. Pass `--session` or `--agent-pid`, not both. A mocactl from before this flag was public
+  logs such a hint as the hook's; one from before `sbx hook` refuses the flag and sends nothing.
 - Each hint is sent once, on a hint-only token minted for it. From control plane 1.25.0 the mint
   is not counted as use; an older one counts it.
 - The whole command takes at most 5 s. A hint not sent (a usage error, no login, an older relay, no

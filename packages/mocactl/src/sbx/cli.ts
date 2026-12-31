@@ -108,11 +108,13 @@ import {
   monotonicUs,
   pickSession,
   realProbe,
+  realProcOf,
   recordHint,
   sendHint,
   SESSION_ID_RE,
   type HintSessionRecord,
   type ProcessProbe,
+  type ProcOf,
 } from './hint.js';
 import { leaseHintsEnv, readImages } from './mcp.js';
 import { cmdHook, type HookDeps } from './hook.js';
@@ -283,12 +285,14 @@ a repository's sandbox, in the order you use it:
                                                  MOCACTL_SBX_READ_IMAGES=0: read describes an
                                                  image instead of sending it, for a model that
                                                  takes no images)
-  mocactl sbx hint turn-start|turn-end|waiting-on-user|session-end [--session S] [--sandbox SANDBOX]
+  mocactl sbx hint turn-start|turn-end|waiting-on-user|session-end [--session S | --agent-pid PID] [--sandbox SANDBOX]
                                                  tell the lease where the agent's turn is (for
-                                                 agent hooks): the one live sbx mcp here, or
-                                                 --session S's; nothing with none or several; at
-                                                 most 5 s; always exits 0, saying why on stderr
-                                                 (--sandbox: the sandbox whose lease it is)
+                                                 agent hooks): the one live sbx mcp here,
+                                                 --session S's, or the one whose current parent
+                                                 is --agent-pid PID; nothing with none or
+                                                 several; at most 5 s; always exits 0, saying why
+                                                 on stderr (--sandbox: the sandbox whose lease it
+                                                 is)
   mocactl sbx hook EVENT --agent claude-code [--sandbox SANDBOX]
                                                  an agent hook's command (sbx up --lease-hints
                                                  installs it): reads the hook's JSON on stdin,
@@ -1007,6 +1011,8 @@ export interface SbxDeps {
   onTerminate?: OnTerminate;
   /** Whether a session record's process runs, and its start time (default: `ps`). */
   probe?: ProcessProbe;
+  /** A process's current parent, for `hint --agent-pid` (default: `/proc` or `ps`). */
+  procOf?: ProcOf;
   /** The host's monotonic clock in µs: a hint's `seq` (default process.hrtime). */
   monotonicUs?: () => bigint;
   /** `hint`'s whole budget (default HINT_BUDGET_MS from its start); tests abort their own. */
@@ -2650,7 +2656,7 @@ async function sbxMainWith(
   /** Where `get` and `doctor` look for the live `sbx mcp` sessions: the binding root, when it binds this sandbox. */
   const hintsAt = (r: string | undefined) =>
     r !== undefined && id !== undefined && readBoundSandbox(r) === id
-      ? { root: r, probe: deps.probe ?? realProbe }
+      ? { root: r, probe: deps.probe ?? realProbe, procOf: deps.procOf ?? realProcOf }
       : undefined;
   // claude and codex pass an explicit sandbox on to the `sbx mcp` they start: as the id it resolved
   // to, which codex's TOML can carry only because an id needs no escaping.
@@ -3047,12 +3053,12 @@ const HINT_OPTIONS = {
   sandbox: { type: 'string' },
   'control-plane-url': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
+  'agent-pid': { type: 'string' },
   // `sbx hook`'s, to its detached `sbx hint` (always the same binary): internal.
   seq: { type: 'string' },
   'at-ms': { type: 'string' },
   agent: { type: 'string' },
   conversation: { type: 'string' },
-  'agent-pid': { type: 'string' },
   'hook-event': { type: 'string' },
 } satisfies ParseArgsConfig['options'];
 /** A decimal integer JS holds exactly, or undefined. */
@@ -3065,10 +3071,10 @@ const HINT_GIT_MS = 2_000;
 
 /**
  * `mocactl sbx hint KIND` (lease hints spec §3.3): one hint on the direct path, for the session of
- * the one live `sbx mcp` record here (or `--session`'s). A hook's call: it exits 0 on every
- * outcome, with one stderr line when nothing was sent, and all of it (the login and its refresh,
- * a name's lookup, the mint and the call) within one budget from its start. `seq` and
- * `at_unix_ms` are stamped first.
+ * the one live `sbx mcp` record here (or `--session`'s, or `--agent-pid`'s child).
+ * A hook's call: it exits 0 on every outcome, with one stderr line when nothing was sent, and all
+ * of it (the login and its refresh, a name's lookup, the mint and the call) within one budget from
+ * its start. `seq` and `at_unix_ms` are stamped first.
  */
 async function sbxHint(
   argv: string[],
@@ -3092,7 +3098,7 @@ async function sbxHint(
   let sbxId: string | undefined;
   let session: string | null = null;
   let live: number | undefined;
-  let via: 'hook' | undefined;
+  let via: 'hook' | 'agent-pid' | undefined;
   let hookEvent: string | undefined;
   /** Ends the command: says why nothing was sent (unless already said), records it; exit 0. */
   const done = (
@@ -3149,17 +3155,24 @@ async function sbxHint(
     kind = positionals[1]!;
     // A hook's stamps, taken when the hook ran, in place of this command's.
     const handed = { seq: exactInt(values.seq), atMs: exactInt(values['at-ms']) };
-    const agentPid = exactInt(values['agent-pid']);
     if (
       (values.seq !== undefined && handed.seq === undefined) ||
-      (values['at-ms'] !== undefined && handed.atMs === undefined) ||
-      (values['agent-pid'] !== undefined && agentPid === undefined)
+      (values['at-ms'] !== undefined && handed.atMs === undefined)
     ) {
-      return done('skipped', ': --seq, --at-ms and --agent-pid take a whole number');
+      return done('skipped', ': --seq and --at-ms take a whole number');
+    }
+    const agentPid = exactInt(values['agent-pid']);
+    // Only the hook (its internal --hook-event marks it) may pass 0: it found no agent.
+    const fromHook = agentPid !== undefined && values['hook-event'] !== undefined;
+    if (values['agent-pid'] !== undefined && !((agentPid ?? 0) > 0 || fromHook)) {
+      return done('skipped', ': --agent-pid takes a process id (1 or more)');
+    }
+    if (agentPid !== undefined && values.session !== undefined) {
+      return done('skipped', ': pass --session or --agent-pid, not both');
     }
     if (handed.seq !== undefined) seq = BigInt(handed.seq);
     if (handed.atMs !== undefined) atUnixMs = handed.atMs;
-    if (agentPid !== undefined) via = 'hook';
+    if (agentPid !== undefined) via = fromHook ? 'hook' : 'agent-pid';
     if (
       via &&
       values['hook-event'] !== undefined &&
@@ -3185,7 +3198,7 @@ async function sbxHint(
     const pick = (x: string): HintSessionRecord | string => {
       const found = root ? hintSessions(root, x, probe).live : [];
       live = found.length;
-      return pickSession(found, values.session, agentPid);
+      return pickSession(found, values.session, agentPid, deps.procOf);
     };
     let rec: HintSessionRecord | undefined;
     if (byName === undefined) {

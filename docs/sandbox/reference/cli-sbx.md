@@ -115,12 +115,14 @@ a repository's sandbox, in the order you use it:
                                                  MOCACTL_SBX_READ_IMAGES=0: read describes an
                                                  image instead of sending it, for a model that
                                                  takes no images)
-  mocactl sbx hint turn-start|turn-end|waiting-on-user|session-end [--session S] [--sandbox SANDBOX]
+  mocactl sbx hint turn-start|turn-end|waiting-on-user|session-end [--session S | --agent-pid PID] [--sandbox SANDBOX]
                                                  tell the lease where the agent's turn is (for
-                                                 agent hooks): the one live sbx mcp here, or
-                                                 --session S's; nothing with none or several; at
-                                                 most 5 s; always exits 0, saying why on stderr
-                                                 (--sandbox: the sandbox whose lease it is)
+                                                 agent hooks): the one live sbx mcp here,
+                                                 --session S's, or the one whose current parent
+                                                 is --agent-pid PID; nothing with none or
+                                                 several; at most 5 s; always exits 0, saying why
+                                                 on stderr (--sandbox: the sandbox whose lease it
+                                                 is)
   mocactl sbx hook EVENT --agent claude-code [--sandbox SANDBOX]
                                                  an agent hook's command (sbx up --lease-hints
                                                  installs it): reads the hook's JSON on stdin,
