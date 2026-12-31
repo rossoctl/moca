@@ -73,6 +73,13 @@ export const DRAIN_HOLD: Record<string, string> = {
 };
 
 /** `2027-01-15T08:10:00Z`: an epoch-seconds time, to the second. */
+/**
+ * How long past a crash takeover's `until` it is still landing, s, not overdue: the move lands at
+ * the sweep after it (up to 15 s), the new host starts the worker at its next wanted pass (up to
+ * 15 s), then the worker attaches. Inside it the waits ask every 5 s (exec.ts retryWaitMs).
+ */
+export const TAKEOVER_DUE_WINDOW_S = 60;
+
 const isoS = (s: number): string => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
@@ -84,8 +91,9 @@ const isoS = (s: number): string => new Date(s * 1000).toISOString().replace(/\.
  *   past it, or once the server says `migration_overdue`);
  * - drained for maintenance (plan 4c D7): the move is due by `until`, and overdue past it or once
  *   the server says `drain_overdue`. Never "taken over": the build moves, its host is not lost;
- * - lost (host failover §6.4): another host is due to take it over at `until`, or that is overdue
- *   once passed (the move lands at the sweep's next tick);
+ * - lost (host failover §6.4): another host is due to take it over at `until`, is taking it over
+ *   for TAKEOVER_DUE_WINDOW_S after it (the move lands at the sweep's next tick, then the worker
+ *   starts), and that is overdue past the window;
  * - stuck: why no other host can take it over (STUCK; a reason not known here is named as sent).
  */
 export function takeoverText(
@@ -123,7 +131,9 @@ export function takeoverText(
   if (t.until !== undefined)
     return t.until * 1000 > nowMs
       ? `${head}; another host is due to take it over at ${isoS(t.until)}`
-      : `${head}; its takeover by another host, due at ${isoS(t.until)}, is overdue`;
+      : nowMs - t.until * 1000 < TAKEOVER_DUE_WINDOW_S * 1000
+        ? `${head}; another host is taking it over now (due at ${isoS(t.until)})`
+        : `${head}; its takeover by another host, due at ${isoS(t.until)}, is overdue`;
   if (t.stuck === undefined) return head;
   return `${head}, and no other host can take it over yet: ${STUCK[t.stuck] ?? t.stuck}`;
 }

@@ -1883,9 +1883,11 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     );
     expect(s.id).toBe(SBX);
     expect(slept).toEqual([300_000, 5_000, 5_000, 31_000, 5_000, 5_000]);
-    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox')).slice(0, 2)).toEqual([
+    // Inside the 60 s past `until` it is being taken over now (said once); past them, overdue.
+    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox')).slice(0, 3)).toEqual([
       "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:05:00Z; retrying in 300 s",
-      "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:05:00Z, is overdue; retrying in 5 s",
+      "sbx: the sandbox's host is unavailable; another host is taking it over now (due at 1970-01-01T00:05:00Z); retrying in 5 s",
+      "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:03:20Z, is overdue; retrying in 31 s",
     ]);
   });
 

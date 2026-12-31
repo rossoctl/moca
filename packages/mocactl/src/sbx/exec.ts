@@ -23,7 +23,7 @@ import type { SandboxApiClient, SbxToken } from './api.js';
 import { failed, type ExecRecordTarget, type SbxCtx } from './commands.js';
 import { sleep as timerSleep } from '../core/time.js';
 import { recordCall } from './recorder.js';
-import { takeoverText, whyUnavailable } from './unavailable.js';
+import { TAKEOVER_DUE_WINDOW_S, takeoverText, whyUnavailable } from './unavailable.js';
 
 /**
  * A connection's lease calls (spec §8.3), as `SandboxExecConn` has them: an abort of `signal`
@@ -169,12 +169,6 @@ const mintWaits = (err: unknown): err is ApiError =>
 
 /** A crash takeover's re-ask once it is due, s: a drain's and a migration's Retry-After. */
 const TAKEOVER_DUE_RETRY_S = 5;
-/**
- * How long past `until` a takeover is re-asked every TAKEOVER_DUE_RETRY_S, s: the move lands at the
- * sweep after it (up to 15 s), the new host starts the worker at its next wanted pass (up to 15 s),
- * then the worker attaches. Later, the takeover is overdue and the server's Retry-After holds.
- */
-const TAKEOVER_DUE_WINDOW_S = 60;
 
 /**
  * One wait after a refusal, ms: its Retry-After (at least 1 s, default 30), within `leftMs`. A
@@ -494,8 +488,9 @@ export async function openExec(
   });
   const tag = execTagger(ctx.execRecord, id);
   // A draining worker's refusal (decision 9), a shared-workspace worker's before its Adopt
-  // (host failover §6.2), or the relay's with no worker attached (#1471): the command never started, so it is sent once more, after a fresh
-  // mint, which waits for the worker to be attached again (§7.4). Both tries are one Exec of the
+  // (host failover §6.2), or the relay's with no worker attached (#1471): the command never
+  // started, so it is sent once more, after a fresh mint, which waits for the worker to be attached
+  // again (§7.4). Both tries are one Exec of the
   // command's: one correlation id, each attempt recorded once under it, as the connection's own
   // retry after a token refusal is.
   const exec: Exec = async (command, opts) => {
