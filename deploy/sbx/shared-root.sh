@@ -475,6 +475,44 @@ probe() {
   run_bounded "$PROBE_S" /dev/null probe_body "$SBX_SHARED/.probe-$SBX_HOST_ID-agent" "probe $SBX_HOST_ID $(date +%s) $$"
 }
 
+# sparse_body FILE WANT GOT: a sparse file's data, read back from storage, is what was written (#1470;
+# the failover release gate, spec §9.7). 8 KiB at the start of a 4 MiB object with a hole after it,
+# fsynced, its pages dropped from the page cache (POSIX_FADV_DONTNEED, dd iflag=nocache) and read
+# back buffered. A CephFS client with the 6.8 netfs short-read bug (Ubuntu 24.04's GA kernel) returns
+# other bytes there, though the stored data is right (an O_DIRECT read sees it), so a guest reading
+# its workspace image sees a broken filesystem and can write the damage back. WANT and GOT are
+# host-local scratch files. Exit 0 equal, 1 different, 2 a step failed.
+sparse_body() {
+  local f="$1" w="$2" g="$3" rc=0
+  head -c 8192 /dev/urandom >"$w" &&
+    dd if="$w" of="$f" bs=8192 conv=fsync status=none &&
+    truncate -s 8M "$f" && dd if=/dev/null of="$f" bs=1 seek=8388608 conv=notrunc,fsync status=none &&
+    dd if="$f" iflag=nocache count=0 status=none &&
+    dd if="$f" of="$g" bs=8192 count=1 status=none || rc=2
+  ((rc == 2)) || cmp -s "$w" "$g" || rc=1
+  rm -f -- "$f" "$w" "$g"
+  return "$rc"
+}
+SPARSE_WHY="sparse_read: a buffered read of a sparse file under SBX_SHARED returned other data than was written: this kernel's CephFS client has the netfs short-read bug (Ubuntu 24.04's GA 6.8 kernel; its 7.0 HWE kernel does not). Upgrade the kernel and reboot"
+# sparse_ok: the sparse read probe, once per boot ($STATE/.sparse-ok, on tmpfs, records a pass; a
+# reboot, the only way to another kernel, clears it). 0 passed (now or before), 1 failed (the caller
+# makes the root stale, SPARSE_WHY), 2 inconclusive (a step failed or it did not answer within
+# SBX_SHARED_PROBE_S: nothing recorded, the next check tries again).
+sparse_ok() {
+  # Each run's scratch names are its own (PR #1474 review): run_bounded abandons a probe past its
+  # bound, which may still finish later, and with shared names it would read or remove the files of
+  # the retry and make it report a mismatch on healthy storage.
+  local rc=0 tag="$$.$RANDOM"
+  [[ ! -e "$STATE/.sparse-ok" ]] || return 0
+  run_bounded "$PROBE_S" /dev/null sparse_body "$SBX_SHARED/.sparse-probe-$SBX_HOST_ID.$tag" \
+    "$STATE/.sparse-want.$tag" "$STATE/.sparse-got.$tag" || rc=$?
+  case "$rc" in
+  0) date +%s >"$STATE/.sparse-ok"; return 0 ;;
+  1) return 1 ;;
+  *) log "$MODE" why "the sparse read probe did not finish (exit $rc): tried again at the next check"; return 2 ;;
+  esac
+}
+
 # mount_root: mount the shared root by the provisioner's script, or the fstab (step 6). Sets WHY on a
 # failure: mount_refused, mount_failed or no_mount_config.
 WHY=''
@@ -653,9 +691,16 @@ recover() {
     return 0
   fi
 
-  # 7. The probe decides.
+  # 7. The probe decides; the sparse read probe too (a kernel that returns the wrong bytes: stale,
+  # a reboot onto another kernel is the way out). Inconclusive, the gate opens and a check retries it.
   if ! probe; then
     finish stale "probe_failed: the fresh mount at $MP did not write, fsync and read back within ${PROBE_S}s"
+    return 0
+  fi
+  local src=0
+  sparse_ok || src=$?
+  if ((src == 1)); then
+    finish stale "$SPARSE_WHY"
     return 0
   fi
 
@@ -713,6 +758,30 @@ check() {
     fi
     rm -f "$STATE/.probe-failed"
     printf '%s\n' "$SRC" >"$STATE/.source"
+    # The sparse read probe, once per boot, before the gate opens and on a gate already open (a host
+    # whose agent was upgraded with its gate open): a failure makes the root stale (#1470). With the
+    # gate open or a shared worker left, the mount is live and its workers may run on it: the gate
+    # closes and a recovery is asked for (PR #1474 review), so its cut stops the writers before the
+    # builds move, as for a failed probe; the recovery's own sparse probe then ends it stale.
+    local src=0
+    sparse_ok || src=$?
+    if ((src == 1)); then
+      if [[ "$s" == ok || -n "$(shared_left)" ]]; then
+        set_state unreachable "$SPARSE_WHY" || true
+        ask_recovery "$SPARSE_WHY" "$(date +%s)"
+      else
+        set_state stale "$SPARSE_WHY" || true
+        log check state stale why "$SPARSE_WHY"
+      fi
+      return 0
+    fi
+    # Read again after the sparse probe, as after the probe above: the first check of a boot holds
+    # here up to SBX_SHARED_PROBE_S, and a worker's fence that unlinked ok and filed its request
+    # meanwhile decides (PR #1474 review).
+    if [[ -n "$(requests)" || "$(current_state)" != "$s" ]]; then
+      log check why 'the requests or the state changed while it probed: the gate stays shut until the recovery runs'
+      return 0
+    fi
     if [[ "$s" == ok ]]; then log check state ok; return 0; fi
     set_state ok '' || true
     return 0
@@ -761,12 +830,17 @@ check() {
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   if [[ -n "$MP" ]] || ((now - last >= RETRY_S)); then
     echo "$now" >"$STATE/.retry"
-    # Written whole under a name recover-* does not match, then renamed, so the path unit and the
-    # recovery never read a partial request.
-    jq -nc --arg r "check: $why" --argjson at "$now" '{worker: "", reason: $r, at: $at}' >"$STATE/.recover-agent-check.tmp"
-    mv -f "$STATE/.recover-agent-check.tmp" "$STATE/recover-agent-check"
-    log check why 'a recovery is asked for' request "$STATE/recover-agent-check"
+    ask_recovery "$why" "$now"
   fi
+}
+
+# ask_recovery WHY NOW: file the check's recovery request, recover-agent-check. Written whole under a
+# name recover-* does not match, then renamed, so the path unit and the recovery never read a
+# partial request.
+ask_recovery() {
+  jq -nc --arg r "check: $1" --argjson at "$2" '{worker: "", reason: $r, at: $at}' >"$STATE/.recover-agent-check.tmp"
+  mv -f "$STATE/.recover-agent-check.tmp" "$STATE/recover-agent-check"
+  log check why 'a recovery is asked for' request "$STATE/recover-agent-check"
 }
 
 # --- watch ------------------------------------------------------------------------------------------

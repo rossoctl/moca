@@ -742,7 +742,7 @@ store build's sandbox from the host its ownership record names, whichever host t
 crash takeover, a drain or a move; the host it moved from, the one that built it included, is
 refused, and so is a host that only holds a copy. Before 1.68.0 only the building host was
 admitted, so an egress sandbox that moved lost its credentials. It still needs one egress CA
-across the hosts (item 2 below).
+across the hosts (item 3 below).
 
 ### Before you turn it on
 
@@ -750,9 +750,13 @@ across the hosts (item 2 below).
    `host-agent.env`, the same storage on each ([Distribution copies](#distribution-copies-publish-and-copy)),
    and the builds copied: `GET /v1/templates/{id}/builds/{build}`'s `heldBy` lists more than one
    host. A build that only its own host holds has nowhere to go.
-2. **One egress CA across the hosts**, for egress builds: a snapshot runs only where its egress CA
+2. **A kernel whose CephFS client reads sparse files right.** Not Ubuntu 24.04's GA 6.8 kernel: use
+   its HWE kernel (`linux-generic-hwe-24.04`, 7.0). The host checks this itself once per boot and
+   refuses the root (`stale`, `sparse_read`) on a kernel that fails
+   ([the sparse read probe](#shared-root-recovery)).
+3. **One egress CA across the hosts**, for egress builds: a snapshot runs only where its egress CA
    is the host's, so a host with another CA never holds the copy.
-3. **The CephFS session settings, on every host.** The agent can't read them: a KVM host has no
+4. **The CephFS session settings, on every host.** The agent can't read them: a KVM host has no
    Ceph CLI or keyring, and a kernel mount shows none of them. Read them once, off the KVM hosts,
    with an admin credential or one with `mon 'allow r'`:
 
@@ -774,7 +778,7 @@ across the hosts (item 2 below).
    (the safety argument rests on Ceph blocklisting a timed-out client), and so does a worker's
    `SH_EXEC_FSYNC_SECONDS` that is not below `session_timeout`.
 
-4. **Upgraded workers, restarted, with their terms in their env files.** The agent reports the
+5. **Upgraded workers, restarted, with their terms in their env files.** The agent reports the
    worker's terms from `microvm-worker -fence-times` on the binary on disk, with the host bundle's
    `worker-defaults.env` and each installed worker's `/etc/sbx/workers/<id>.env`: `selfFenceS`,
    `fsyncS`, `detectS`, `flushS` and `freezeS`. An older binary prints four, and the agent then
@@ -802,7 +806,7 @@ across the hosts (item 2 below).
    running workers (it logs `start gate added to the shared worker sbx-worker@<id>`, which takes
    effect at the worker's next start), restart the workers before relying on failover.
 
-5. **The shared-root recovery on every shared host**, from `install-host.sh --host-agent` at this
+6. **The shared-root recovery on every shared host**, from `install-host.sh --host-agent` at this
    release: the script, `sbx-shared-recover.path` enabled, and each shared worker's start-gate
    drop-in. `sudo /usr/local/libexec/sbx-host-agent.sh --check` prints the shared root's state, the
    mount config and whether every shared worker has its drop-in (a FAIL names the worker).
@@ -844,9 +848,9 @@ across the hosts (item 2 below).
 heartbeat fresh`, or a FAIL that says why
      ([The stopped-worker watch](#the-stopped-worker-watch)).
 
-6. **The upgrade order: the host bundle, then the control plane, and the relay before any
+7. **The upgrade order: the host bundle, then the control plane, and the relay before any
    `SH_RELAY_LIVENESS=1`.** Upgrade each shared host's bundle (worker, agent, shared-root script and
-   units, together; then restart the workers, item 4) before the control plane.
+   units, together; then restart the workers, item 5) before the control plane.
    - **On each host, stop every shared worker, then start them all on the new binary.** Never roll
      one shared worker at a time on a shared host. A new worker's fence cuts the host's one shared
      mount, and an older worker beside it does not check the gate after its fsyncs: an fsync of the
@@ -882,7 +886,7 @@ heartbeat fresh`, or a FAIL that says why
      this release: a worker that requires the frame refuses an older relay, re-dials and never
      serves through it.
    - **The drain and the watch (API 1.67.0) keep the same order.** The host bundle first, with
-     `sbx-shared-watch.service` (item 5), and on each host every shared worker stopped, then all
+     `sbx-shared-watch.service` (item 6), and on each host every shared worker stopped, then all
      started on the new binary, as above. Then the control plane (the relay ships in the same image
      and does not change). A control plane upgraded first reads a shared host without
      `stopWatchS` as `incomplete`, so no build moves anywhere until every shared host reports it,
@@ -890,7 +894,7 @@ heartbeat fresh`, or a FAIL that says why
      agent with an older worker fails a drain `worker_too_old` and stops nothing; a new worker with
      an older agent is never asked.
 
-7. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
+8. **Every relay at this release, then `SH_FAILOVER=1` on the relay, then on the control plane.**
    Upgrade the relay to this release first: only it drops a checked session whose live writes stop
    landing (the `attach for <id> closed: ...` line under [Reading the logs](#reading-the-logs)),
    which is what makes a lapsed marker mean the old worker stopped. The control plane
@@ -903,23 +907,23 @@ heartbeat fresh`, or a FAIL that says why
    turns on the sweep. `setup.sh` does not write either yet: set them on the
    Deployments by hand. `SH_FAILOVER_MARGIN_SECONDS` (default 30) and `SH_OWNER_LIVE_SECONDS`
    (default 90, at least 90) stay at their defaults unless you have a reason.
-8. **The control plane's and the relay's clocks agree, well within 30 s.** A host's last inventory
+9. **The control plane's and the relay's clocks agree, well within 30 s.** A host's last inventory
    time is the clock of the replica that received it, and another replica's sweep compares it with
    its own. A build's live marker (`liveAt`) is the relay's clock, and the sweep compares it with
    the control plane's: the relay drops a session whose live writes stop landing after 60 s, and a
    marker holds off a move for `SH_OWNER_LIVE_SECONDS` (90 s), so a relay clock more than 30 s
    behind the control plane's lets a build be marked and moved while the relay still holds its
    worker.
-9. **No would-be target is `incompatible` for the build.** A move goes only to a host that holds a
-   verified copy, and a copy that ended `incompatible` on a host (its probe failed twice in a row,
-   or its instance type or egress CA is not the host's:
-   [Distribution copies](#distribution-copies-publish-and-copy)) is never retried there. That host
-   is no target for that build, so a build whose other hosts are all `incompatible` waits at
-   `no_failover_target`. Once the cause is fixed on a host, clear its mark
-   (`mocactl sbx admin clear-copy ID --build BUILD --host HOST --yes`,
-   [Clearing a sticky `incompatible`](#clearing-a-sticky-incompatible)): the host copies and probes
-   the build afresh, and is a target once the probe passes. A rebuild also clears it, as a new
-   build with new assignments.
+10. **No would-be target is `incompatible` for the build.** A move goes only to a host that holds a
+    verified copy, and a copy that ended `incompatible` on a host (its probe failed twice in a row,
+    or its instance type or egress CA is not the host's:
+    [Distribution copies](#distribution-copies-publish-and-copy)) is never retried there. That host
+    is no target for that build, so a build whose other hosts are all `incompatible` waits at
+    `no_failover_target`. Once the cause is fixed on a host, clear its mark
+    (`mocactl sbx admin clear-copy ID --build BUILD --host HOST --yes`,
+    [Clearing a sticky `incompatible`](#clearing-a-sticky-incompatible)): the host copies and probes
+    the build afresh, and is a target once the probe passes. A rebuild also clears it, as a new
+    build with new assignments.
 
 **A host that keeps CephFS but loses both the relay and the control plane** is the partition the
 earlier release warned about. Two ways it could write after the move are now closed:
@@ -1123,11 +1127,28 @@ one anyway.
 | `unknown`     | no state yet (before the first check), or a status that failed          | the next wanted run's check decides                                                                                                                                                                   |
 
 `stale`'s reasons: `processes_left: <units>` (a worker or its VMs outlived the wait), `cut_failed`,
-`detach_failed`, `probe_failed` and `recovery_stuck`. The control plane counts a `stale`,
+`detach_failed`, `probe_failed`, `recovery_stuck` and `sparse_read` (below). The control plane counts a `stale`,
 `unreachable` or `recovering` host as lost: its builds move after `T_fence`, and the host is no move target until
 it reports `ok`. A live run on the deployment's kernel showed `umount -f` freeing calls stuck in D
 state, so `stale` should be rare; when it comes, the host can't write to the shared root until it
 is rebooted, and nothing is lost by rebooting it: its builds have moved or will.
+
+**The sparse read probe (`sparse_read`).** Once per boot, before the gate first opens (and on a
+gate already open when the agent was upgraded), the check and the recovery write 8 KiB at the start
+of a 4 MiB object of a file under `SBX_SHARED`, leave the rest of it a hole, fsync it, drop its
+pages from the page cache and read it back. A kernel CephFS client with the netfs short-read bug
+returns other bytes there, though the stored data is right: Ubuntu 24.04's GA 6.8 kernel does
+(6.8.0-155, [Launchpad #2144592](https://bugs.launchpad.net/bugs/2144592)); its 7.0 HWE kernel
+(`linux-generic-hwe-24.04`) does not. On such a kernel a guest reading its `workspace.img` sees a
+broken filesystem and can write the damage back, so the root goes `stale` with the reason
+`sparse_read: ... Upgrade the kernel and reboot`, and no shared worker starts there. With no state file and no shared worker running, it goes `stale` at once. With the gate open or
+a shared worker still running, the mount is live: the check closes the gate (`unreachable`, the same
+reason) and asks for a recovery, which cuts the mount and stops the writers like any other, and its
+own probe then ends it `stale`, so a `stale` host never still writes to the shared root. Upgrade the
+kernel and reboot; the probe runs again at the next boot. A pass is recorded in
+`/run/sbx/shared/.sparse-ok` until the next reboot. A probe that does not finish (a step that
+failed, or no answer within `SBX_SHARED_PROBE_S`) changes nothing and is tried again at the next
+check. The release gate found the bug (host failover design §9.7, rossoctl/moca#1470).
 
 **When the gate stays shut:**
 
@@ -1526,7 +1547,7 @@ holds a build at the first of these that fails, in this order:
 | `relay_unchecked`           | no attach of it was epoch-checked by a relay at this release since its ownership record was made or moved               | run an Exec in one of its sandboxes: its next attach is checked, and the next pass releases it. An idle build that just moved, or was just healed, stays held until then. An operator-installed worker on a static relay token never is |
 | `drain_failed`              | the host's agent reported its drain of the build failed; `WHY` carries the agent's reason                               | fix the cause ([Failed drains](#failed-drains)), then change the grace, or undrain and drain again                                                                                                                                      |
 | `not_shared`                | the host does not report `limits.shared`: its workspaces are not on shared storage                                      | none: its builds can't move                                                                                                                                                                                                             |
-| `agent_too_old`             | the host's agent does not say `limits.drain` (the `DRAIN` column says `draining (agent too old)`)                       | upgrade the host bundle ([Before you turn it on](#before-you-turn-it-on), item 6)                                                                                                                                                       |
+| `agent_too_old`             | the host's agent does not say `limits.drain` (the `DRAIN` column says `draining (agent too old)`)                       | upgrade the host bundle ([Before you turn it on](#before-you-turn-it-on), item 7)                                                                                                                                                       |
 | `shared_root_not_ok`        | the host's own shared root is `recovering` or `unknown`                                                                 | wait for the recovery, or fix the root ([Shared-root recovery](#shared-root-recovery)). A host that reports `stale` or `unreachable` is lost instead: its builds move after `T_fence`                                                   |
 | `no_failover_target`        | no other fresh, shared host that is not draining holds a verified copy                                                  | wait for a copy to land ([Distribution copies](#distribution-copies-publish-and-copy)), or bring another host back; a host where the copy is `incompatible` never takes it                                                              |
 | `target_shared_root_not_ok` | every such host reports its shared root other than `ok`                                                                 | recover that host's shared root                                                                                                                                                                                                         |
