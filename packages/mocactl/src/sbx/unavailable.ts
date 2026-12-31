@@ -72,7 +72,6 @@ export const DRAIN_HOLD: Record<string, string> = {
   no_common_target: 'the builds sharing its worker have no move target in common',
 };
 
-/** `2027-01-15T08:10:00Z`: an epoch-seconds time, to the second. */
 /**
  * How long past a crash takeover's `until` it is still landing, s, not overdue: the move lands at
  * the sweep after it (up to 15 s), the new host starts the worker at its next wanted pass (up to
@@ -80,6 +79,7 @@ export const DRAIN_HOLD: Record<string, string> = {
  */
 export const TAKEOVER_DUE_WINDOW_S = 60;
 
+/** `2027-01-15T08:10:00Z`: an epoch-seconds time, to the second. */
 const isoS = (s: number): string => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /**
