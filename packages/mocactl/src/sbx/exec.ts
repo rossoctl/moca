@@ -167,9 +167,40 @@ const mintWaits = (err: unknown): err is ApiError =>
   (err instanceof ApiError && err.status === 409 && MINT_WAITS.has(err.code)) ||
   hostUnavailableWaits(err);
 
-/** One wait after a refusal, ms: its Retry-After (at least 1 s, default 30), within `leftMs`. */
-export const retryWaitMs = (err: ApiError, leftMs: number): number =>
-  Math.min(Math.max(1, err.retryAfterS ?? RETRY_DEFAULT_S) * 1000, leftMs);
+/** A crash takeover's re-ask once it is due, s: a drain's and a migration's Retry-After. */
+const TAKEOVER_DUE_RETRY_S = 5;
+/**
+ * How long past `until` a takeover is re-asked every TAKEOVER_DUE_RETRY_S, s: the move lands at the
+ * sweep after it (up to 15 s), the new host starts the worker at its next wanted pass (up to 15 s),
+ * then the worker attaches. Later, the takeover is overdue and the server's Retry-After holds.
+ */
+const TAKEOVER_DUE_WINDOW_S = 60;
+
+/**
+ * One wait after a refusal, ms: its Retry-After (at least 1 s, default 30), within `leftMs`. A
+ * crash takeover's wait (`503 host_unavailable` with `until`, not stuck, draining or migrating)
+ * ends at `until`, and for TAKEOVER_DUE_WINDOW_S after it re-asks every TAKEOVER_DUE_RETRY_S: the server's
+ * Retry-After is `until` plus 30 s, so a client sleeping it asks again about 30 s after the move is
+ * due (host failover §1.2's third option, release gate 2026-12-28, rossoctl/moca#1471). Given no
+ * `nowMs`, the Retry-After alone.
+ */
+export const retryWaitMs = (err: ApiError, leftMs: number, nowMs?: number): number => {
+  let ms = Math.max(1, err.retryAfterS ?? RETRY_DEFAULT_S) * 1000;
+  if (
+    nowMs !== undefined &&
+    err.code === 'host_unavailable' &&
+    err.until !== undefined &&
+    err.stuck === undefined &&
+    !err.draining &&
+    !err.migrating
+  ) {
+    const toUntil = err.until * 1000 - nowMs;
+    if (toUntil > 0) ms = Math.min(ms, Math.max(1000, toUntil));
+    else if (-toUntil < TAKEOVER_DUE_WINDOW_S * 1000)
+      ms = Math.min(ms, TAKEOVER_DUE_RETRY_S * 1000);
+  }
+  return Math.min(ms, leftMs);
+};
 
 /**
  * The line for `503 host_unavailable`, on each wait and on giving up (takeoverText): drained, the
@@ -325,7 +356,7 @@ export function sandboxTokenFn(
         if (!mintWaits(err)) throw err;
         const left = budget - Math.max(slept, now() - start);
         if (left <= 0) throw slept > 0 ? gaveUp(err, now()) : err;
-        const waitMs = retryWaitMs(err, left);
+        const waitMs = retryWaitMs(err, left, now());
         if (err.code === 'host_unavailable') wait.onWait?.(hostUnavailableText(err, now()), waitMs);
         else {
           // The why beside the message: memory short, stopped for a system-wide template (§7.4).

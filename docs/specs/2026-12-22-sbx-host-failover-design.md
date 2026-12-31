@@ -1804,7 +1804,10 @@ dropping one VM's packets to the stack's ports or to Ceph's.
 (336 s) the 7 min 30 s budget is met, by 24 s, because `mocactl`'s retry landed right after the
 move. The margin is thin: a mint that waits out `until` plus 30 s, or a slower cold start, misses
 it. Keep the budget and the default; the `mocactl` retry at `until` (§1.2's third option) is the
-cheap way to widen the margin.
+cheap way to widen the margin. Done (rossoctl/moca#1471): `mocactl`'s mint, create and activation
+waits end a takeover's wait at `until`, then ask again every 5 s for 60 s past it (the move's
+sweep, the new host's wanted pass and the worker's start) before the server's Retry-After holds
+again; a drain's or a migration's wait is unchanged.
 
 **Found, not fixed here: a kernel CephFS client that loses sparse writes** (Ubuntu 24.04's GA
 kernel, 6.8.0-155). A file written as data extents with holes between them, which is how GNU `cp -a`

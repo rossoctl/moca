@@ -1789,6 +1789,44 @@ describe('mocactl sbx (SBX0 §6.1, 1b subset)', () => {
     ]);
   });
 
+  it("waits a takeover's 503 to its `until`, then 5 s for 60 s, not the server's `until` plus 30 (#1471)", async () => {
+    const { home, env, io } = setup();
+    const answers = [
+      // At 0 s: due at 300 s, the server's Retry-After 300 + 30.
+      hostUnavailable({ until: 300 }, '330'),
+      // At 300 s and 305 s: just due, Retry-After 1 + 30.
+      hostUnavailable({ until: 300 }, '31'),
+      hostUnavailable({ until: 300 }, '31'),
+      // At 310 s, one due at 200 s: 110 s overdue, past the window, so its Retry-After.
+      hostUnavailable({ until: 200 }, '31'),
+      // A drain's and a migration's `until` are not a takeover's: their Retry-After as sent.
+      hostUnavailable({ draining: true, until: 2000 }, '5'),
+      hostUnavailable({ migrating: true, until: 2000 }, '5'),
+    ];
+    let n = 0;
+    const cp = fakeCp({
+      'POST /v1/sandboxes': () => answers[n++] ?? { status: 201, body: sandbox() },
+    });
+    const { rt, api } = openSbxRuntime(URL_, env, { home, fetchImpl: cp.fetchImpl });
+    const slept: number[] = [];
+    let t = 0;
+    rt.sleep = async (ms: number) => {
+      slept.push(ms);
+      t += ms;
+    };
+    rt.now = () => t;
+    const s = await createWaitingForActivation(
+      { rt, api, url: URL_, io, json: false },
+      { template: 'node22' },
+    );
+    expect(s.id).toBe(SBX);
+    expect(slept).toEqual([300_000, 5_000, 5_000, 31_000, 5_000, 5_000]);
+    expect(io.errs.filter((e) => e.startsWith('sbx: the sandbox')).slice(0, 2)).toEqual([
+      "sbx: the sandbox's host is unavailable; another host is due to take it over at 1970-01-01T00:05:00Z; retrying in 300 s",
+      "sbx: the sandbox's host is unavailable; its takeover by another host, due at 1970-01-01T00:05:00Z, is overdue; retrying in 5 s",
+    ]);
+  });
+
   it("waits out a migrating worker's 503 at the create, in the migration's words, never a takeover's (plan 5 D8)", async () => {
     const { home, env, io } = setup();
     const answers = [
