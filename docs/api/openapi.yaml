@@ -11,7 +11,7 @@
 openapi: 3.1.0
 info:
   title: MOCA control plane
-  version: 1.69.0
+  version: 1.70.0
   description: |
     Multi-user control plane: authenticated API, owned sessions, per-user credentials (MU1).
     This document covers the CONTROL PLANE's routes only. The data plane also serves `/v1` paths
@@ -6868,7 +6868,9 @@ paths:
         keeps it on another host, each with no live sandbox on its worker, and the retired ones it
         holds (§5.1), or ones an admin rejected after the fact (§5.2), with no live sandbox; a
         worker with a live sandbox is in no list (it drains first, and counts against the host's
-        `activeLimit` meanwhile). So is a worker a session pinned to its build had a turn on within
+        `activeLimit` meanwhile), but for (1.70.0) a build whose ownership record names another
+        host (a takeover or a move): one this host runs is in `stop` whatever its worker serves,
+        since the relay refuses this host's copy and the live sandbox is the owner's. So is a worker a session pinned to its build had a turn on within
         the hold, when the session's subject is enrolled for sandboxes (combined control plane spec
         §3.4: the hosts' idle limit from that turn's credential exchange). `remove` (since 1.19.0;
         §6.1 step 7): the retired builds it holds with no live sandbox and no such hold, each listed

@@ -3869,6 +3869,15 @@ dr_run || fail 'the closed undo run failed'
 grep -q "systemctl stop $UD" "$MOCK_LOG" && grep -q "systemctl start $UD" "$MOCK_LOG" || fail 'a closed worker was not stopped and started again'
 [[ ! -e "$DF" && -f "$TMP/state/active-$UD" ]] || fail 'a closed worker kept its file or is not running'
 [[ "$(jq -rs 'map(.event) | join(" ")' "$TMP/state/worker-reports")" == 'detached attached' ]] || fail "the undo's reports: $(cat "$TMP/state/worker-reports")"
+# Undrained while its fence runs: not stopped mid-fence; the file stays until the fence's exit.
+dr_setup
+printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
+dr_run || fail 'the ask before the fencing undrain failed'
+dr_answer run
+printf '{"undone":false,"state":"fencing"}' >"$TMP/state/ctl-delete-$WD"
+dr_run || fail 'the fencing undo run failed'
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'an undrain stopped a fencing worker'
+[[ -e "$DF" ]] || fail "an undrain of a fencing worker dropped its drain file"
 # After a drain_failed (the unit exited 76 and stayed failed): started again, the file gone.
 dr_setup
 printf '%s' "$DRAINING" >"$TMP/state/ctl-post-$WD"
@@ -3889,6 +3898,15 @@ grep -q "systemctl stop $UD" "$MOCK_LOG" && grep -q "systemctl start $UD" "$MOCK
 printf '{"undone":true}' >"$TMP/state/ctl-delete-$WD"
 dr_run || fail 'the lost-file run with a serving worker failed'
 grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'stopped a serving worker with no drain file'
+# A fencing worker (its fence's closed pool also answers {"undone":false}) is left to the fence's exit,
+# neither stopped as a lost drain nor started (rossoctl/moca#1471).
+dr_setup
+dr_answer run
+printf '{"undone":false,"state":"fencing"}' >"$TMP/state/ctl-delete-$WD"
+dr_run || fail 'the lost-file run with a fencing worker failed'
+grep -qxF -- "$DELETE_LINE" "$MOCK_LOG" || fail 'a fencing worker with no drain file was not asked'
+grep -q "systemctl stop $UD" "$MOCK_LOG" && fail 'the lost-drain sweep stopped a fencing worker'
+grep -q 'a drain with no drain file' "$TMP/out" && fail 'a fencing worker was logged as a drain with no drain file'
 # One the answer also lists in `preempt` (a drain-if-idle mark from a stop that failed answers
 # {"undone":false} too): left to preemption, neither sent DELETE /drain nor stopped as a lost drain.
 dr_setup

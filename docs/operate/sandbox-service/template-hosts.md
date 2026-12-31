@@ -1265,7 +1265,9 @@ A lease open on the lost host ends `host_moved` when the new host's worker start
 is told: `[sandbox] the sandbox's host went away (host_moved, HH:MM); it now runs on another host.
 /tmp, installs outside /workspace and background processes are gone. Files are kept as of the
 session's last end.` The guest's state is gone. Per-Exec writes are kept up
-to the last Exec reported done; a lease's writes since its last end may be lost. A lease whose state
+to the last Exec reported done; a lease's writes since its last end may be lost, even a file the
+guest `sync`ed: the drives are Firecracker `Unsafe` (no `cache_type`), so a guest's flush reaches
+the dead host's page cache only. Only a lease's end makes its files durable. A lease whose state
 file names no host (opened by an older worker) ends `worker_restart` instead.
 
 A build being drained ([Maintenance drain](#maintenance-drain)) answers the same 503 with

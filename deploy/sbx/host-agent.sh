@@ -1794,7 +1794,8 @@ preemption() {
 # {"undone":true} (or an HTTP error: an older worker never drained), the file goes; anything else (it
 # closed, or no answer), it is stopped (reported `detached`) and the file goes, so the start loop
 # starts it in the same run. A shared worker behind a closed gate is left to the recovery, its file
-# kept. A drain file lost (or this run's first activation after a restart of the agent): on a shared
+# kept; one answering {"undone":false,"state":"fencing"} is left to its fence's exit, its file kept,
+# and neither undo nor sweep stops it (#1471). A drain file lost (or this run's first activation after a restart of the agent): on a shared
 # host, the first activation of a run also sends DELETE /drain to each running shared `run` worker
 # with no drain file (drain_sweep), and stops one that answers {"undone":false} as above (one the
 # answer lists in `preempt` is left to preemption until it no longer does). A worker
@@ -2135,6 +2136,8 @@ drain_undo() {
     if systemctl is-active --quiet "sbx-worker@$w.service"; then
       rc=0
       out="$(drain_ctl "$w" DELETE)" || rc=$?
+      # A fencing worker is left to its fence's exit, the file kept for a later run (#1471).
+      ((rc == 0)) && jq -e '.state == "fencing"' >/dev/null 2>&1 <<<"$out" && continue
       if ! { ((rc == 22)) || { ((rc == 0)) && jq -e '.undone == true' >/dev/null 2>&1 <<<"$out"; }; }; then
         drain_stop "$w" 'drain undone: the worker had closed' || continue
       fi
@@ -2148,7 +2151,8 @@ drain_undo() {
 # worker with no drain file (see above). Reads $WORK/run.tsv. A worker the answer lists in `preempt`
 # is left to preemption: a drain-if-idle mark from an earlier ask whose stop failed also answers
 # {"undone":false}, and is no drain to undo (it undoes itself). It is swept at a later activation of
-# the run, once no `preempt` lists it.
+# the run, once no `preempt` lists it. A worker answering {"undone":false,"state":"fencing"} is left
+# to its fence's exit (#1471): its fence's closed pool is no drain, and a stop mid-fence skips it.
 drain_sweep() {
   local w b out rc skipped=''
   [[ -z "$DRAIN_SWEPT" && -n "${SBX_SHARED:-}" ]] || return 0
@@ -2160,7 +2164,7 @@ drain_sweep() {
     if grep -qxF -- "$w" "$WORK/preempt.asked"; then skipped=1; continue; fi
     rc=0
     out="$(drain_ctl "$w" DELETE)" || rc=$?
-    ((rc == 0)) && jq -e '.undone == false' >/dev/null 2>&1 <<<"$out" || continue
+    ((rc == 0)) && jq -e '.undone == false and .state != "fencing"' >/dev/null 2>&1 <<<"$out" || continue
     DL_B=("$b")
     drain_stop "$w" 'drain undone: a drain with no drain file' || true
   done <"$WORK/run.tsv"

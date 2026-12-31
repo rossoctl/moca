@@ -3015,19 +3015,29 @@ async function wantedAnswer(
         continue;
       }
       if (mine.refused) delete mine.refused[b.buildId];
+      // "Runs here" is the union placement reads: a held build marked running, or its worker in
+      // the memory report's runningWorkers.
+      const runsHere =
+        mine.running.includes(b.buildId) ||
+        (b.worker !== '' && (mine.memory?.running ?? []).includes(b.worker));
+      // Owned by another host (a takeover or a move, §6.4): this host's copy serves nothing, the
+      // relay refusing its epoch, and a fenced one restarted by systemd re-attaches, refused, until
+      // stopped (release gate 2026-12-28, #1471). Stopped busy or not: the busy worker id is the
+      // owner's copy serving the sandbox.
+      const owner = owners?.get(b.buildId)?.host;
+      if (owner !== undefined && owner !== host && runsHere) {
+        stop.push(entry);
+        continue;
+      }
       if (busy.has(b.worker)) continue;
       // Stopped when no lease is left and it is not kept active (a displaced graced worker
       // re-checked below), or when it runs here while placement keeps it on another host (one
-      // worker id on two hosts): this host's copy stops. "Runs here" is the union placement reads:
-      // a held build marked running, or its worker in the memory report's runningWorkers.
+      // worker id on two hosts): this host's copy stops.
       if (!kept.has(b.buildId) && liveLeases(b, nowS).length === 0) {
         if (p.displaced.get(b.buildId) === host) displaced.push(entry);
         else stop.push(entry);
         continue;
       }
-      const runsHere =
-        mine.running.includes(b.buildId) ||
-        (b.worker !== '' && (mine.memory?.running ?? []).includes(b.worker));
       if (runsHere) stop.push(entry);
     }
   }

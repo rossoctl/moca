@@ -1798,7 +1798,7 @@ dropping one VM's packets to the stack's ports or to Ceph's.
 | Crash mid-exec                               | 2          | Pass. The Exec in flight failed (`worker disconnected; the command may have partly run`); the next ran on the other host at +424 s on a clean filesystem (the guest logged `EXT4-fs (vdb): recovery complete`), earlier files intact; the interrupted one's file absent (allowed: partly there or not)                                                                                                                   |
 | Partition: the stack cut, CephFS kept        | 3          | Pass. The worker self-fenced at 60 s (`relay lost for 1m0s`, its VMs killed, exit 75); moved at +399 s; after the heal its re-attach was refused (epoch) and it wrote nothing to the shared root (it adopts the root only after an accepted attach)                                                                                                                                                                      |
 | Partition: CephFS cut, the stack kept        | 3          | **Failed twice, passed with #1461.** Moved at +415 s, the next Exec on the other host at +430 s; after the heal the recovery remounted and the root read `ok`, the build staying moved                                                                                                                                                                                                                                   |
-| Lease after a crash                          | 5          | As designed: `host_moved`, "Files are kept as of the session's last end"; both of the lease's files were lost, the one the guest `sync`ed included (the drives are Firecracker `Unsafe`: a guest sync reaches the dead host's page cache only). Only a lease's end makes its files durable; the user docs must say so                                                                                                    |
+| Lease after a crash                          | 5          | As designed: `host_moved`, "Files are kept as of the session's last end"; both of the lease's files were lost, the one the guest `sync`ed included (the drives are Firecracker `Unsafe`: a guest sync reaches the dead host's page cache only). Only a lease's end makes its files durable; the user docs say so (rossoctl/moca#1471)                                                                                    |
 
 **Acceptance 1's open decision (§1.2) is answered by the measurement:** at the default `T_fence`
 (336 s) the 7 min 30 s budget is met, by 24 s, because `mocactl`'s retry landed right after the
@@ -1854,9 +1854,12 @@ read whose tail is a hole ([Launchpad #2144592](https://bugs.launchpad.net/bugs/
   the takeover.
 - A fenced worker on the old host is restarted by systemd (`Restart=on-failure`) and keeps
   re-attaching, refused, until someone stops it: the agent does not stop a worker whose build
-  another host now owns.
+  another host now owns. Fixed (rossoctl/moca#1471, API 1.70.0): the wanted answer lists in `stop`
+  a build a host runs whose ownership record names another host, even while its worker id has a
+  live sandbox (the owner's).
 - The agent's drain sweep stops a worker that is fencing (see 2); with #1461 the fence completes
-  all the same.
+  all the same. Fixed (rossoctl/moca#1471): a fencing worker answers `DELETE /drain` with
+  `{"undone":false,"state":"fencing"}`, and neither the sweep nor an undrain stops it.
 - A spread of 8 creates over two replicas once went 8 and 0 (the hash of 8 random ids; both members
   active): eight creates are too few to judge a spread.
 

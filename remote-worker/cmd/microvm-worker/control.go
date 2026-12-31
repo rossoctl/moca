@@ -46,7 +46,8 @@ import (
 // restarts the grace. drained means the pool closed with every VM destroyed and the shared root
 // synced, with storage healthy throughout: any doubt is a fence (exit 76), and never drained.
 // -X DELETE undoes it while the close has not begun: {"undone":true}; after,
-// {"undone":false,"state":"draining"|"drained"}. A body that is not that JSON is 400.
+// {"undone":false,"state":"draining"|"drained"}, and once a self-fence has fired
+// {"undone":false,"state":"fencing"}. A body that is not that JSON is 400.
 
 // controlSocketEnv names the control socket. Opt-in: not derived from SANDBOX_ID.
 const controlSocketEnv = "SH_CONTROL_SOCKET"
@@ -357,6 +358,11 @@ func (d *maintDrainer) drain(grace time.Duration) any {
 func (d *maintDrainer) undo() any {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.o.fenced != nil && d.o.fenced() {
+		// A fence's closed pool is no drain to undo: `fencing` tells the agent's lost-drain sweep
+		// to leave the worker to its fence's exit (rossoctl/moca#1471).
+		return undoWire{Undone: false, State: "fencing"}
+	}
 	if d.closing {
 		state := vmpool.DrainStateDraining
 		if d.ok {
