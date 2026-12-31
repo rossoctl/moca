@@ -495,8 +495,7 @@ lease fsync's 20 s bound is below `SH_EXEC_FSYNC_SECONDS`' 30, so a lease fsync 
 the drain in 76. `DELETE /drain` undoes it before the lease ends begin (`{"undone":true}`), and
 after them answers `{"undone":false,"state":"draining"|"drained"}`; once a self-fence has fired it
 answers `{"undone":false,"state":"fencing"}`, and the host agent leaves the worker to its fence's
-exit. Any other method on `/drain` is
-405 with `Allow: POST, DELETE`.
+exit. Any other method on `/drain` is 405 with `Allow: POST, DELETE`.
 
 A shared worker's self-fence ends with one of two exit codes. **75**: the relay was lost and the
 pool close and the shared root's `syncfs` both returned within their bounds with storage healthy;

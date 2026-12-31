@@ -1791,16 +1791,17 @@ preemption() {
 # A worker with a drain file that the answer no longer lists in `drain` (an undrain, a drain_failed
 # or refused release the control plane now holds: back in `run`) is undone (drain_undo): unit not
 # active, the file goes, and the start loop starts it as any `run` worker; active, DELETE /drain:
-# {"undone":true} (or an HTTP error: an older worker never drained), the file goes; anything else (it
-# closed, or no answer), it is stopped (reported `detached`) and the file goes, so the start loop
-# starts it in the same run. A shared worker behind a closed gate is left to the recovery, its file
-# kept; one answering {"undone":false,"state":"fencing"} is left to its fence's exit, its file kept,
-# and neither undo nor sweep stops it (#1471). A drain file lost (or this run's first activation after a restart of the agent): on a shared
-# host, the first activation of a run also sends DELETE /drain to each running shared `run` worker
-# with no drain file (drain_sweep), and stops one that answers {"undone":false} as above (one the
-# answer lists in `preempt` is left to preemption until it no longer does). A worker
-# listed in both `preempt` and `drain` is drained, not preempted (the preempt ask ages out; said once
-# while it holds), nor reinstalled for changed defaults (reinstall_stale), nor started.
+# {"undone":true} (or an HTTP error: an older worker never drained), the file goes; anything else
+# (it closed, or no answer), it is stopped (reported `detached`) and the file goes, so the start
+# loop starts it in the same run. A shared worker behind a closed gate is left to the recovery, its
+# file kept; one answering {"undone":false,"state":"fencing"} is left to its fence's exit, its file
+# kept, and neither undo nor sweep stops it (#1471). A drain file lost (or this run's first
+# activation after a restart of the agent): on a shared host, the first activation of a run also
+# sends DELETE /drain to each running shared `run` worker with no drain file (drain_sweep), and
+# stops one that answers {"undone":false} as above (one the answer lists in `preempt` is left to
+# preemption until it no longer does). A worker listed in both `preempt` and `drain` is drained, not
+# preempted (the preempt ask ages out; said once while it holds), nor reinstalled for changed
+# defaults (reinstall_stale), nor started.
 DRAINED=0 DRAIN_SWEPT='' WHY=''
 DL_B=() DL_E=() DL_S=() D_ASKED='' D_NR='' D_INV='' D_PHASE='' D_DRAIN='' GATE_SINCE=''
 U_ACTIVE='' U_RESULT='' U_STATUS='' U_NR='' U_INV=''

@@ -1611,13 +1611,13 @@ on: it was never stopped. A worker asked but not yet closed is undone (`DELETE /
 again; one already closed is stopped and started again by the agent in the same pass. A release that
 arrives after the undrain is refused and changes nothing. One that the control plane was already
 checking when the undrain landed can still move the build: that is safe, since its stop was
-attested, and the build serves from its new owner. Builds already moved stay where they are.
-An agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
+attested, and the build serves from its new owner. Builds already moved stay where they are. An
+agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
 once to every running shared worker, so none is left refusing everything; a worker the answer also
 lists in `preempt` is left to preemption until it no longer does (a drain-if-idle mark refuses work
-too, and undoes itself). A worker whose self-fence has fired answers `{"undone":false,"state":"fencing"}`
-and is never stopped by the undo or that sweep: its fence ends it (a stop mid-fence skips the fence's
-flush), and its drain file is kept for a later pass.
+too, and undoes itself). A worker whose self-fence has fired answers
+`{"undone":false,"state":"fencing"}` and is never stopped by the undo or that sweep: its fence ends
+it (a stop mid-fence skips the fence's flush), and its drain file is kept for a later pass.
 
 ### The agent's lines
 
