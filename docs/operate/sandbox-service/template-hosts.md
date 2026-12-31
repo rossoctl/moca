@@ -1265,7 +1265,9 @@ A lease open on the lost host ends `host_moved` when the new host's worker start
 is told: `[sandbox] the sandbox's host went away (host_moved, HH:MM); it now runs on another host.
 /tmp, installs outside /workspace and background processes are gone. Files are kept as of the
 session's last end.` The guest's state is gone. Per-Exec writes are kept up
-to the last Exec reported done; a lease's writes since its last end may be lost. A lease whose state
+to the last Exec reported done; a lease's writes since its last end may be lost, even a file the
+guest `sync`ed: the drives are Firecracker `Unsafe` (no `cache_type`), so a guest's flush reaches
+the dead host's page cache only. Only a lease's end makes its files durable. A lease whose state
 file names no host (opened by an older worker) ends `worker_restart` instead.
 
 A build being drained ([Maintenance drain](#maintenance-drain)) answers the same 503 with
@@ -1609,11 +1611,13 @@ on: it was never stopped. A worker asked but not yet closed is undone (`DELETE /
 again; one already closed is stopped and started again by the agent in the same pass. A release that
 arrives after the undrain is refused and changes nothing. One that the control plane was already
 checking when the undrain landed can still move the build: that is safe, since its stop was
-attested, and the build serves from its new owner. Builds already moved stay where they are.
-An agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
+attested, and the build serves from its new owner. Builds already moved stay where they are. An
+agent that restarted, or lost its drain files (`$SBX_SRV/drain/<worker>`), sends `DELETE /drain`
 once to every running shared worker, so none is left refusing everything; a worker the answer also
 lists in `preempt` is left to preemption until it no longer does (a drain-if-idle mark refuses work
-too, and undoes itself).
+too, and undoes itself). A worker whose self-fence has fired answers
+`{"undone":false,"state":"fencing"}` and is never stopped by the undo or that sweep: its fence ends
+it (a stop mid-fence skips the fence's flush), and its drain file is kept for a later pass.
 
 ### The agent's lines
 

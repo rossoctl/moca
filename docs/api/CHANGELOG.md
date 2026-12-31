@@ -20,6 +20,18 @@ that shipped it ("The data plane's twin … goes to"):
 | 1.1.0                  | [1.15.0](#1150)                |
 | 1.0.0                  | the first document, 2026-10-09 |
 
+## 1.70.0
+
+A host's copy of a build another host now owns is stopped (host failover, release gate
+2026-12-28, rossoctl/moca#1471). Additive:
+
+- `GET /v1/hosts/{host}/wanted` lists in `stop` a build this host runs whose ownership record names
+  another host (a crash takeover or a move), even while its worker has a live sandbox: that
+  sandbox is served by the owner's copy, and the relay refuses this host's copy (its token's epoch
+  is below the record's). Before, a fenced worker restarted by systemd (`Restart=on-failure`) kept
+  re-attaching, refused, every 30 to 45 s until someone stopped it. A build placed on this host
+  again (a move back) is in `run` as before, its token renewed before it starts.
+
 ## 1.69.0
 
 A host whose shared root is `recovering` is lost, as `stale` and `unreachable` are (host failover,

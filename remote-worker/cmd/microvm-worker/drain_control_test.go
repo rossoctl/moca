@@ -191,6 +191,20 @@ func TestDrainRouteMethodsAndPaths(t *testing.T) {
 	}
 }
 
+// DELETE /drain on a worker whose fence has fired answers `fencing` and asks the pool nothing: the
+// agent's lost-drain sweep must not read a fence's closed pool as a drain with no drain file and
+// stop the worker mid-fence (rossoctl/moca#1471).
+func TestDrainRouteUndoFencing(t *testing.T) {
+	r := newDrainRig(t, vmpool.DrainStatus{State: vmpool.DrainStateDraining})
+	r.fenced.Store(true)
+	if got := drainReq(r.mux(), http.MethodDelete, "/drain", "").Body.String(); got != `{"undone":false,"state":"fencing"}`+"\n" {
+		t.Fatalf("undo during a fence: %q", got)
+	}
+	if r.p.undos != 0 {
+		t.Fatal("undo during a fence asked the pool")
+	}
+}
+
 // DELETE /drain undoes the drain while the close has not begun, answering what the pool did; after
 // the close it answers false with the state, and asks the pool nothing.
 func TestDrainRouteUndo(t *testing.T) {

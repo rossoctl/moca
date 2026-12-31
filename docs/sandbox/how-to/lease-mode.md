@@ -85,6 +85,12 @@ A lease ends in one of these ways, and `mocactl sbx` and its MCP server print a 
   command never is.
 - **You ended it**, with `mocactl sbx reset` or a change to `per-exec`.
 - **The worker restarted** (an upgrade, a host reboot).
+- **The host was lost** (a crash, on a deployment with host failover): another host takes the
+  sandbox over and ends the lease (`host_moved`). `/workspace` is kept as of the lease's last end,
+  or the last command run since without a lease: what the lease's commands wrote since may be lost,
+  even a file you ran `sync` on inside the guest. A guest's `sync` reaches only the host's cache,
+  which a crash loses; only a lease's end makes its files durable. To keep a result through a host
+  crash, end the lease (`mocactl sbx reset`) once it is written.
 - **Every session is past its deadline**, on a worker that acts on
   [hints](#report-the-agents-turns-sbx-hint): every session on the lease has been where it is in its
   turn (in it, after it, or waiting on you) for longer than the operator allows (`turn_end_hint`). A

@@ -2409,6 +2409,27 @@ describe('a draining host releases the builds it can move (host failover §6.5, 
   const ids = (xs: Body[] | undefined) => (xs ?? []).map((e) => e.buildId);
 
   describe('the wanted answer', () => {
+    it("stops a busy build's copy on a host its ownership record has left (a takeover), not on its owner (#1471)", async () => {
+      const { d, owners } = await draining({ drain: false });
+      // The worker serves a pinned session's turn: busy, which keeps an owner's worker running.
+      d.hosts!.markSessionUse(HASH, WORKER, NOW_S + 3600);
+      d.hosts!.get('host-1')!.running = [HASH];
+      expect(ids((await wanted(d, 'host-1')).stop)).not.toContain(HASH);
+      // A takeover moves it to host-2; host-1's fenced copy restarts and runs, refused by the relay.
+      await owners.markOrphan(HASH, 2, 1e15, 0);
+      await owners.move(HASH, 2, 'host-2', 1e15, 0, 1e15);
+      expect(await owners.get(HASH)).toEqual({ host: 'host-2', epoch: 3 });
+      const w1 = await wanted(d, 'host-1');
+      expect(ids(w1.stop)).toContain(HASH);
+      expect(ids(w1.run)).not.toContain(HASH);
+      // Not running there: nothing to stop.
+      d.hosts!.get('host-1')!.running = [];
+      expect(ids((await wanted(d, 'host-1')).stop)).not.toContain(HASH);
+      // The owner keeps it.
+      d.hosts!.get('host-2')!.running = [HASH];
+      expect(ids((await wanted(d, 'host-2')).stop)).not.toContain(HASH);
+    });
+
     it("lists a released build in `drain` with the record's epoch and the drain's grace, not in run or stop", async () => {
       const { d } = await draining();
       const w = await wanted(d, 'host-1');
